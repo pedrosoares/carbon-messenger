@@ -37,6 +37,8 @@ pub enum Action {
     ManageServer,
     /// Create, edit, reorder and delete roles, and assign roles to members.
     ManageRoles,
+    /// Time members out (moderation).
+    TimeoutMembers,
 }
 
 impl Action {
@@ -50,6 +52,7 @@ impl Action {
             Action::Invite => Permissions::CREATE_INVITE,
             Action::ManageServer => Permissions::MANAGE_SERVER,
             Action::ManageRoles => Permissions::MANAGE_ROLES,
+            Action::TimeoutMembers => Permissions::TIMEOUT_MEMBERS,
         }
     }
 }
@@ -233,6 +236,42 @@ pub fn check_grantable(actor: &RoleContext, granted: Permissions) -> Result<()> 
             missing.join(", ")
         )))
     }
+}
+
+/// The actor must hold [`Permissions::TIMEOUT_MEMBERS`] (or own the server),
+/// and the target must be a member of the server who is not the owner and
+/// sits strictly below the actor's highest role.
+///
+/// The error names the rule it broke, so a client can show the user what to
+/// do instead of a bare 403.
+pub async fn require_can_timeout(
+    state: &AppState,
+    actor_id: Uuid,
+    server_id: Uuid,
+    target_id: Uuid,
+) -> Result<RoleContext> {
+    let actor = role_context(state, actor_id, server_id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if !actor.is_owner && !actor.permissions.implies(Permissions::TIMEOUT_MEMBERS) {
+        return Err(AppError::Denied(
+            "you need the Timeout Members permission to time out members".into(),
+        ));
+    }
+    let target = role_context(state, target_id, server_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if target.is_owner {
+        return Err(AppError::Denied(
+            "the server owner cannot be timed out".into(),
+        ));
+    }
+    if !actor.is_owner && target.highest_position >= actor.highest_position {
+        return Err(AppError::Denied(
+            "that member is ranked at or above your own highest role".into(),
+        ));
+    }
+    Ok(actor)
 }
 
 /// The roles assigned to a member (not counting `@everyone`).
