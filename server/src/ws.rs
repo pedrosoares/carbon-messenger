@@ -15,10 +15,9 @@ use axum::{
     Json,
 };
 use futures_util::{SinkExt, StreamExt};
-use sqlx::Row;
 use uuid::Uuid;
 
-use crate::{auth::now_ms, state::AppState};
+use crate::state::AppState;
 
 use carbonis_protocol::ServerEvent;
 
@@ -28,17 +27,17 @@ pub struct WsQuery {
 }
 
 /// Authenticate the token from the query string. Returns the user id.
+///
+/// Accepts session tokens and bot tokens alike: a bot's live connection is
+/// authenticated exactly like a user's, and every event it receives is still
+/// gated by the membership checks made when the event was produced.
 async fn authenticate(state: &AppState, token: Option<&str>) -> Option<Uuid> {
     let token = token?;
-    let row =
-        sqlx::query("SELECT s.user_id FROM sessions s WHERE s.token = ? AND s.expires_at > ?")
-            .bind(token)
-            .bind(now_ms())
-            .fetch_optional(&state.db)
-            .await
-            .ok()??;
-    let id: String = row.try_get::<String, _>("user_id").ok()?;
-    Uuid::parse_str(&id).ok()
+    crate::auth::lookup_user_by_token(state, token)
+        .await
+        .ok()
+        .flatten()
+        .map(|(id, _)| id)
 }
 
 pub async fn ws_handler(
