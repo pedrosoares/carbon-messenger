@@ -57,9 +57,6 @@ pub struct ReplyReference {
     pub excerpt: Option<String>,
 }
 
-/// A chat message. `id` is assigned by the server and grows monotonically,
-/// which is what history pagination and catch-up order by.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 /// One emoji reaction on a message: the emoji, how many users reacted with
 /// it, and which users those are (so the client can highlight the viewer's
 /// own reactions).
@@ -70,6 +67,9 @@ pub struct Reaction {
     pub user_ids: Vec<Uuid>,
 }
 
+/// A chat message. `id` is assigned by the server and grows monotonically,
+/// which is what history pagination and catch-up order by.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: i64,
     pub channel_id: Uuid,

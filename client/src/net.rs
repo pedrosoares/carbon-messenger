@@ -250,14 +250,14 @@ async fn background(
                     }
                     WsEvent::Event(event) => {
                         // Keep the catch-up watermark fresh from live events too.
-                        if let ServerEvent::MessageCreated { channel_id, message, .. } = &event {
+                        if let ServerEvent::MessageCreated { channel_id, message, .. } = &*event {
                             if Some(*channel_id) == state.current_channel
                                 && message.id > state.last_message_id
                             {
                                 state.last_message_id = message.id;
                             }
                         }
-                        send(Event::Live(event));
+                        send(Event::Live(*event));
                     }
                     WsEvent::Disconnected => send(Event::WsDisconnected),
                 }
@@ -268,7 +268,7 @@ async fn background(
 
 enum WsEvent {
     Ready,
-    Event(ServerEvent),
+    Event(Box<ServerEvent>),
     Disconnected,
 }
 
@@ -850,7 +850,7 @@ async fn stream_ws(
         match msg {
             Ok(tungstenite::Message::Text(text)) => {
                 if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
-                    let _ = evt_tx.send(WsEvent::Event(event));
+                    let _ = evt_tx.send(WsEvent::Event(Box::new(event)));
                 }
             }
             Ok(tungstenite::Message::Close(_)) => break,

@@ -747,10 +747,11 @@ async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<
     }
     let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
     let placeholders = vec!["?"; ids.len()].join(",");
-    let mut q = sqlx::query(&format!(
+    let sql = format!(
         "SELECT message_id, emoji, user_id FROM message_reactions
          WHERE message_id IN ({placeholders}) ORDER BY created_at, rowid"
-    ));
+    );
+    let mut q = sqlx::query(&sql);
     for id in &ids {
         q = q.bind(id);
     }
@@ -813,7 +814,7 @@ async fn add_reaction(
         return Err(AppError::NotFound);
     }
     // A user cannot add the same emoji twice to one message.
-    let already: Option<i64> = sqlx::query(
+    let already = sqlx::query(
         "SELECT 1 FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
     )
     .bind(message_id)
