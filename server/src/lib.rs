@@ -1,0 +1,11 @@
+//! Carbonis server library: the HTTP API, WebSocket endpoint, storage and
+//! permission checks. The binary in `main.rs` wires this up and listens.
+
+pub mod auth;
+pub mod error;
+pub mod permissions;
+pub mod routes;
+pub mod state;
+pub mod ws;
+
+pub use state::{open_db, AppState, Hub, SharedHub};

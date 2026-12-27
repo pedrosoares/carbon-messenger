@@ -1,0 +1,99 @@
+//! Shared application state: the database pool and the live-event hub.
+
+use std::{collections::HashMap, sync::Arc};
+
+use carbonis_protocol::ServerEvent;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{Pool, Sqlite};
+use tokio::sync::{mpsc, Mutex};
+use uuid::Uuid;
+
+pub type Db = Pool<Sqlite>;
+
+/// Pushes events to the WebSocket connections of online users.
+///
+/// Each connected socket registers an unbounded channel; the hub only ever
+/// sends to channels whose owner is a member of the target server, so
+/// authorization happens before anything is queued.
+#[derive(Default)]
+pub struct Hub {
+    /// user id -> one sender per open socket
+    connections: Mutex<HashMap<Uuid, Vec<mpsc::UnboundedSender<ServerEvent>>>>,
+}
+
+impl Hub {
+    pub async fn register(&self, user_id: Uuid) -> mpsc::UnboundedReceiver<ServerEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.connections
+            .lock()
+            .await
+            .entry(user_id)
+            .or_default()
+            .push(tx);
+        rx
+    }
+
+    pub async fn unregister(&self, user_id: Uuid, rx: &mpsc::UnboundedReceiver<ServerEvent>) {
+        let mut conns = self.connections.lock().await;
+        if let Some(senders) = conns.get_mut(&user_id) {
+            // Drop the senders that belong to this receiver. An unbounded
+            // sender is only "live" while its receiver exists, so we can
+            // simply drop senders whose channel is closed.
+            senders.retain(|tx| !tx.is_closed());
+            if senders.is_empty() {
+                conns.remove(&user_id);
+            }
+        }
+        // Mark this receiver's senders closed by dropping nothing here; the
+        // receiver is dropped by the caller right after, which closes them.
+        let _ = rx;
+    }
+
+    /// Send `event` to every open socket of `user_id`.
+    pub async fn send_to_user(&self, user_id: Uuid, event: ServerEvent) {
+        let conns = self.connections.lock().await;
+        if let Some(senders) = conns.get(&user_id) {
+            for tx in senders {
+                let _ = tx.send(event.clone());
+            }
+        }
+    }
+
+    /// Send `event` to every online member of `server_id`.
+    pub async fn send_to_server(&self, _server_id: Uuid, member_ids: &[Uuid], event: ServerEvent) {
+        for user_id in member_ids {
+            self.send_to_user(*user_id, event.clone()).await;
+        }
+    }
+}
+
+pub type SharedHub = Arc<Hub>;
+
+/// Open (creating if needed) the SQLite database at `path` and run migrations.
+pub async fn open_db(path: &str) -> Result<Db, sqlx::Error> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        // WAL lets readers and the writer run concurrently, which matters
+        // with ~100 clients.
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .busy_timeout(std::time::Duration::from_secs(10));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    Ok(pool)
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: Db,
+    pub hub: SharedHub,
+}
+
+impl AppState {
+    pub fn new(db: Db, hub: SharedHub) -> Self {
+        Self { db, hub }
+    }
+}

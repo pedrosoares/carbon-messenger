@@ -1,0 +1,707 @@
+//! Everything that talks to the server: a small REST client, a WebSocket
+//! reader that reconnects, and a background task that glues them together and
+//! pushes [`Event`]s to the UI thread.
+//!
+//! The UI thread never blocks on the network. It sends [`Command`]s and drains
+//! [`Event`]s; the background task owns the HTTP client and the socket.
+
+use carbonis_protocol::{
+    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateServerRequest,
+    ErrorBody, Invite, LoginRequest, Message, MessagesResponse, RegisterRequest,
+    SendMessageRequest, Server, ServerDetail, ServerEvent, User,
+};
+use futures_util::StreamExt;
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite;
+use uuid::Uuid;
+
+use crate::config::Session;
+
+/// UI -> background.
+#[derive(Debug)]
+pub enum Command {
+    /// Validate a stored token on startup.
+    Restore { server_url: String, token: String },
+    Register {
+        server_url: String,
+        email: String,
+        password: String,
+        username: Option<String>,
+    },
+    Login {
+        server_url: String,
+        email: String,
+        password: String,
+    },
+    Logout,
+    RefreshServers,
+    OpenServer {
+        server_id: Uuid,
+    },
+    SelectChannel {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    SendMessage {
+        server_id: Uuid,
+        channel_id: Uuid,
+        content: String,
+    },
+    LoadOlder {
+        server_id: Uuid,
+        channel_id: Uuid,
+        before: i64,
+    },
+    CreateServer {
+        name: String,
+    },
+    CreateChannel {
+        server_id: Uuid,
+        name: String,
+    },
+    CreateInvite {
+        server_id: Uuid,
+    },
+    JoinInvite {
+        input: String,
+    },
+}
+
+/// Background -> UI.
+#[derive(Debug)]
+pub enum Event {
+    Authenticated {
+        user: User,
+        token: String,
+        server_url: String,
+    },
+    AuthFailed(String),
+    Servers(Vec<Server>),
+    ServerDetail(ServerDetail),
+    /// A page of the current channel. `prepend` means older history
+    /// (pagination); otherwise it is the latest page or a catch-up.
+    Messages {
+        channel_id: Uuid,
+        messages: Vec<Message>,
+        has_more: bool,
+        prepend: bool,
+    },
+    Live(ServerEvent),
+    /// The socket just (re)connected; the UI should trigger a catch-up.
+    WsReady,
+    WsDisconnected,
+    InviteCreated(Invite),
+    Error(String),
+    LoggedOut,
+}
+
+/// Handle the UI keeps to send commands.
+pub struct NetHandle {
+    pub cmd_tx: mpsc::Sender<Command>,
+}
+
+impl NetHandle {
+    pub fn send(&self, cmd: Command) {
+        // If the background task is gone, dropping is the best we can do.
+        let _ = self.cmd_tx.try_send(cmd);
+    }
+}
+
+/// Spawn the background task onto `handle` (a running Tokio runtime). Returns
+/// a handle for sending commands and the receiver for events.
+///
+/// `ctx` is used to wake the UI whenever an event is produced.
+pub fn spawn(
+    ctx: egui::Context,
+    initial: Session,
+    handle: tokio::runtime::Handle,
+) -> (NetHandle, mpsc::UnboundedReceiver<Event>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
+    let (evt_tx, evt_rx) = mpsc::unbounded_channel::<Event>();
+
+    // The WebSocket reader watches this: Some((base_url, token)) connects,
+    // None stops it.
+    let (ws_control_tx, ws_control_rx) = watch::channel::<Option<(String, String)>>(None);
+
+    handle.spawn(background(
+        ctx.clone(),
+        initial.clone(),
+        cmd_rx,
+        evt_tx.clone(),
+        ws_control_tx,
+        ws_control_rx,
+    ));
+
+    // If we have a stored token, queue a restore right away. The channel
+    // buffers it until the background task starts reading.
+    if let Some(token) = initial.token.clone() {
+        let _ = cmd_tx.try_send(Command::Restore {
+            server_url: initial.server_url.clone(),
+            token,
+        });
+    }
+
+    (NetHandle { cmd_tx }, evt_rx)
+}
+
+// ---------------------------------------------------------------------------
+// background task
+// ---------------------------------------------------------------------------
+
+struct State {
+    http: reqwest::Client,
+    base_url: String,
+    token: Option<String>,
+    current_server: Option<Uuid>,
+    current_channel: Option<Uuid>,
+    /// Highest message id seen in the current channel, for catch-up.
+    last_message_id: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn background(
+    ctx: egui::Context,
+    initial: Session,
+    mut cmd_rx: mpsc::Receiver<Command>,
+    evt_tx: mpsc::UnboundedSender<Event>,
+    ws_control_tx: watch::Sender<Option<(String, String)>>,
+    ws_control_rx: watch::Receiver<Option<(String, String)>>,
+) {
+    let http = reqwest::Client::new();
+    let mut state = State {
+        http,
+        base_url: initial.server_url.clone(),
+        token: None,
+        current_server: None,
+        current_channel: None,
+        last_message_id: 0,
+    };
+
+    // Events coming from the WebSocket reader task.
+    let (ws_evt_tx, mut ws_evt_rx) = mpsc::unbounded_channel::<WsEvent>();
+    tokio::spawn(ws_reader(ws_control_rx, ws_evt_tx));
+
+    let send = |evt: Event| {
+        ctx.request_repaint();
+        let _ = evt_tx.send(evt);
+    };
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                handle_command(&mut state, cmd, &evt_tx, &ws_control_tx, &ctx).await;
+            }
+            ws = ws_evt_rx.recv() => {
+                let Some(ws) = ws else { break };
+                match ws {
+                    WsEvent::Ready => {
+                        send(Event::WsReady);
+                        // Catch up on whatever we missed in the current channel.
+                        if let (Some(server_id), Some(channel_id)) =
+                            (state.current_server, state.current_channel)
+                        {
+                            catch_up(&state, server_id, channel_id, &evt_tx, &ctx).await;
+                        }
+                    }
+                    WsEvent::Event(event) => {
+                        // Keep the catch-up watermark fresh from live events too.
+                        if let ServerEvent::MessageCreated { channel_id, message, .. } = &event {
+                            if Some(*channel_id) == state.current_channel
+                                && message.id > state.last_message_id
+                            {
+                                state.last_message_id = message.id;
+                            }
+                        }
+                        send(Event::Live(event));
+                    }
+                    WsEvent::Disconnected => send(Event::WsDisconnected),
+                }
+            }
+        }
+    }
+}
+
+enum WsEvent {
+    Ready,
+    Event(ServerEvent),
+    Disconnected,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_command(
+    state: &mut State,
+    cmd: Command,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    ws_control_tx: &watch::Sender<Option<(String, String)>>,
+    ctx: &egui::Context,
+) {
+    let send = |evt: Event| {
+        ctx.request_repaint();
+        let _ = evt_tx.send(evt);
+    };
+
+    match cmd {
+        Command::Restore { server_url, token } => {
+            state.base_url = server_url.clone();
+            match validate_token(state, &token).await {
+                Some(user) => {
+                    state.token = Some(token.clone());
+                    let _ = ws_control_tx.send(Some((server_url.clone(), token.clone())));
+                    send(Event::Authenticated {
+                        user,
+                        token,
+                        server_url,
+                    });
+                }
+                None => send(Event::AuthFailed("session expired".into())),
+            }
+        }
+        Command::Register {
+            server_url,
+            email,
+            password,
+            username,
+        } => {
+            state.base_url = server_url;
+            let body = RegisterRequest {
+                email,
+                password,
+                username,
+            };
+            match post_json::<_, AuthResponse>(
+                &state.http,
+                &state.base_url,
+                "/api/register",
+                &body,
+                None,
+            )
+            .await
+            {
+                Ok(auth) => finish_auth(state, auth, evt_tx, ws_control_tx, ctx).await,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::Login {
+            server_url,
+            email,
+            password,
+        } => {
+            state.base_url = server_url;
+            let body = LoginRequest { email, password };
+            match post_json::<_, AuthResponse>(
+                &state.http,
+                &state.base_url,
+                "/api/login",
+                &body,
+                None,
+            )
+            .await
+            {
+                Ok(auth) => finish_auth(state, auth, evt_tx, ws_control_tx, ctx).await,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::Logout => {
+            if let Some(token) = state.token.take() {
+                let _ = post_json::<_, serde_json::Value>(
+                    &state.http,
+                    &state.base_url,
+                    "/api/logout",
+                    &serde_json::Value::Null,
+                    Some(&token),
+                )
+                .await;
+            }
+            let _ = ws_control_tx.send(None);
+            state.current_server = None;
+            state.current_channel = None;
+            state.last_message_id = 0;
+            send(Event::LoggedOut);
+        }
+        Command::RefreshServers => {
+            let Some(token) = state.token.clone() else { return };
+            match get_json::<Vec<Server>>(&state.http, &state.base_url, "/api/servers", Some(&token)).await
+            {
+                Ok(servers) => send(Event::Servers(servers)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::OpenServer { server_id } => {
+            let Some(token) = state.token.clone() else { return };
+            state.current_server = Some(server_id);
+            state.current_channel = None;
+            state.last_message_id = 0;
+            let path = format!("/api/servers/{server_id}");
+            match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(detail) => send(Event::ServerDetail(detail)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SelectChannel {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else { return };
+            state.current_server = Some(server_id);
+            state.current_channel = Some(channel_id);
+            state.last_message_id = 0;
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/messages");
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(page) => {
+                    if let Some(last) = page.messages.last() {
+                        state.last_message_id = last.id;
+                    }
+                    send(Event::Messages {
+                        channel_id,
+                        messages: page.messages,
+                        has_more: page.has_more,
+                        prepend: false,
+                    });
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadOlder {
+            server_id,
+            channel_id,
+            before,
+        } => {
+            let Some(token) = state.token.clone() else { return };
+            let path = format!(
+                "/api/servers/{server_id}/channels/{channel_id}/messages?before={before}&limit=50"
+            );
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(page) => send(Event::Messages {
+                    channel_id,
+                    messages: page.messages,
+                    has_more: page.has_more,
+                    prepend: true,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SendMessage {
+            server_id,
+            channel_id,
+            content,
+        } => {
+            let Some(token) = state.token.clone() else { return };
+            let body = SendMessageRequest { content };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/messages");
+            // The message comes back over the WebSocket; we only surface errors.
+            match post_json::<_, Message>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateServer { name } => {
+            let Some(token) = state.token.clone() else { return };
+            let body = CreateServerRequest { name };
+            match post_json::<_, Server>(
+                &state.http,
+                &state.base_url,
+                "/api/servers",
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(server) => {
+                    state.current_server = Some(server.id);
+                    state.current_channel = None;
+                    state.last_message_id = 0;
+                    let path = format!("/api/servers/{}", server.id);
+                    match get_json::<ServerDetail>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        Ok(detail) => send(Event::ServerDetail(detail)),
+                        Err(e) => send(Event::Error(e)),
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateChannel { server_id, name } => {
+            let Some(token) = state.token.clone() else { return };
+            let body = CreateChannelRequest { name, kind: None };
+            let path = format!("/api/servers/{server_id}/channels");
+            match post_json::<_, Channel>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // Refresh the server so the new channel shows up.
+                    let path = format!("/api/servers/{server_id}");
+                    if let Ok(detail) =
+                        get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+                    {
+                        send(Event::ServerDetail(detail));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateInvite { server_id } => {
+            let Some(token) = state.token.clone() else { return };
+            let path = format!("/api/servers/{server_id}/invites");
+            match post_json::<_, Invite>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(invite) => send(Event::InviteCreated(invite)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::JoinInvite { input } => {
+            let Some(token) = state.token.clone() else { return };
+            let code = invite_code_from_input(&input);
+            let path = format!("/api/invites/{code}/join");
+            match post_json::<_, ServerDetail>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(detail) => {
+                    state.current_server = Some(detail.server.id);
+                    state.current_channel = None;
+                    state.last_message_id = 0;
+                    send(Event::ServerDetail(detail));
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+    }
+}
+
+async fn finish_auth(
+    state: &mut State,
+    auth: AuthResponse,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    ws_control_tx: &watch::Sender<Option<(String, String)>>,
+    ctx: &egui::Context,
+) {
+    state.token = Some(auth.token.clone());
+    let _ = ws_control_tx.send(Some((state.base_url.clone(), auth.token.clone())));
+    ctx.request_repaint();
+    let _ = evt_tx.send(Event::Authenticated {
+        user: auth.user,
+        token: auth.token,
+        server_url: state.base_url.clone(),
+    });
+}
+
+/// Fetch the current channel's messages newer than the watermark.
+async fn catch_up(
+    state: &State,
+    server_id: Uuid,
+    channel_id: Uuid,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    ctx: &egui::Context,
+) {
+    let Some(token) = state.token.clone() else { return };
+    let path = format!(
+        "/api/servers/{server_id}/channels/{channel_id}/messages?since={}&limit=100",
+        state.last_message_id
+    );
+    if let Ok(page) =
+        get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token)).await
+    {
+        if !page.messages.is_empty() {
+            ctx.request_repaint();
+            let _ = evt_tx.send(Event::Messages {
+                channel_id,
+                messages: page.messages,
+                has_more: false,
+                prepend: false,
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket reader
+// ---------------------------------------------------------------------------
+
+enum WsOutcome {
+    /// The socket closed but we should keep the token.
+    Clean,
+    /// The socket errored.
+    Failed,
+}
+
+async fn ws_reader(
+    mut control: watch::Receiver<Option<(String, String)>>,
+    evt_tx: mpsc::UnboundedSender<WsEvent>,
+) {
+    let mut backoff = std::time::Duration::from_millis(500);
+    loop {
+        // Wait for a (base_url, token) to connect with.
+        let (base_url, token) = loop {
+            let current = control.borrow().clone();
+            if let Some(pair) = current {
+                break pair;
+            }
+            if control.changed().await.is_err() {
+                return; // sender dropped
+            }
+        };
+
+        let result = stream_ws(&base_url, &token, &evt_tx).await;
+        match result {
+            WsOutcome::Clean => {
+                backoff = std::time::Duration::from_millis(500);
+            }
+            WsOutcome::Failed => {
+                let _ = evt_tx.send(WsEvent::Disconnected);
+            }
+        }
+
+        // If we were told to stop while disconnected, exit.
+        if control.borrow().is_none() {
+            return;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(std::time::Duration::from_secs(8));
+    }
+}
+
+async fn stream_ws(
+    base_url: &str,
+    token: &str,
+    evt_tx: &mpsc::UnboundedSender<WsEvent>,
+) -> WsOutcome {
+    let ws_url = match rewrite_scheme(base_url) {
+        Some(base) => format!("{}/api/ws?token={}", base.trim_end_matches('/'), token),
+        None => return WsOutcome::Failed,
+    };
+
+    let (ws_stream, response) = match tokio_tungstenite::connect_async(ws_url).await {
+        Ok(pair) => pair,
+        Err(_) => return WsOutcome::Failed,
+    };
+    if !response.status().is_success() {
+        return WsOutcome::Failed;
+    }
+
+    let (_sink, mut stream) = ws_stream.split();
+    // Signal that we are connected; the background task will catch up.
+    let _ = evt_tx.send(WsEvent::Ready);
+
+    while let Some(msg) = stream.next().await {
+        match msg {
+            Ok(tungstenite::Message::Text(text)) => {
+                if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
+                    let _ = evt_tx.send(WsEvent::Event(event));
+                }
+            }
+            Ok(tungstenite::Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(_) => return WsOutcome::Failed,
+        }
+    }
+    WsOutcome::Clean
+}
+
+/// Turn an `http(s)://` base into the matching `ws(s)://` URL.
+fn rewrite_scheme(url: &str) -> Option<String> {
+    if let Some(rest) = url.strip_prefix("https://") {
+        Some(format!("wss://{rest}"))
+    } else {
+        url.strip_prefix("http://")
+            .map(|rest| format!("ws://{rest}"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tiny REST helpers
+// ---------------------------------------------------------------------------
+
+async fn get_json<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<T, String> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let mut req = http.get(&url);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    resp.json().await.map_err(|e| e.to_string())
+}
+
+async fn post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: &Req,
+    token: Option<&str>,
+) -> Result<Resp, String> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let mut req = http.post(&url).json(body);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    // Some endpoints answer 204 with no body.
+    if resp.status() == reqwest::StatusCode::NO_CONTENT {
+        return serde_json::from_str("null").map_err(|e| e.to_string());
+    }
+    resp.json().await.map_err(|e| e.to_string())
+}
+
+fn net_err(e: reqwest::Error) -> String {
+    format!("could not reach the server: {e}")
+}
+
+async fn api_error(resp: reqwest::Response) -> String {
+    resp.json::<ErrorBody>()
+        .await
+        .map(|b| b.error)
+        .unwrap_or_else(|_| "request failed".into())
+}
+
+/// Validate a stored token by fetching the user. Returns `None` if invalid.
+async fn validate_token(state: &State, token: &str) -> Option<User> {
+    get_json::<User>(&state.http, &state.base_url, "/api/me", Some(token))
+        .await
+        .ok()
+}
