@@ -55,12 +55,154 @@ pub struct Message {
     pub created_at: i64,
 }
 
+/// A set of permissions, stored as a bitset. Every permission is one bit;
+/// a user's effective permissions are the union of the permissions of all
+/// their roles (plus the server owner, who implicitly holds everything).
+///
+/// The bits are defined as [`Permissions`] constants. New features (voice,
+/// streaming, moderation) add new bits here without changing the wire format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Permissions(pub u64);
+
+impl Permissions {
+    /// See a server's metadata, channel list and member list.
+    pub const VIEW_SERVER: Self = Self(1u64 << 0);
+    /// Read a channel's history.
+    pub const VIEW_CHANNEL: Self = Self(1u64 << 1);
+    /// Post a message in a channel.
+    pub const POST_MESSAGE: Self = Self(1u64 << 2);
+    /// Create a channel in a server.
+    pub const CREATE_CHANNEL: Self = Self(1u64 << 3);
+    /// Create invites for a server.
+    pub const CREATE_INVITE: Self = Self(1u64 << 4);
+    /// Change server settings. Owner-only in practice.
+    pub const MANAGE_SERVER: Self = Self(1u64 << 5);
+    /// Create, edit, reorder and delete roles, and assign roles to members.
+    pub const MANAGE_ROLES: Self = Self(1u64 << 6);
+    /// Kick members (moderation; enforced by a later ticket).
+    pub const KICK_MEMBERS: Self = Self(1u64 << 7);
+    /// Ban members (moderation; enforced by a later ticket).
+    pub const BAN_MEMBERS: Self = Self(1u64 << 8);
+    /// Time members out (moderation; enforced by a later ticket).
+    pub const TIMEOUT_MEMBERS: Self = Self(1u64 << 9);
+    /// Connect to a voice channel (voice; enforced by a later ticket).
+    pub const CONNECT: Self = Self(1u64 << 10);
+    /// Speak in a voice channel (voice; enforced by a later ticket).
+    pub const SPEAK: Self = Self(1u64 << 11);
+    /// Speak over everyone else (voice; enforced by a later ticket).
+    pub const PRIORITY_SPEAKER: Self = Self(1u64 << 12);
+    /// Turn on the camera (video; enforced by a later ticket).
+    pub const VIDEO: Self = Self(1u64 << 13);
+    /// Share a screen or game (streaming; enforced by a later ticket).
+    pub const STREAM: Self = Self(1u64 << 14);
+    /// Holds every permission, present and future.
+    pub const ADMINISTRATOR: Self = Self(1u64 << 63);
+
+    /// The permissions every member gets through the server's `@everyone`
+    /// role: enough to use a text server, nothing that manages it.
+    pub const DEFAULT: Self = Self(
+        Self::VIEW_SERVER.bits()
+            | Self::VIEW_CHANNEL.bits()
+            | Self::POST_MESSAGE.bits()
+            | Self::CREATE_CHANNEL.bits()
+            | Self::CREATE_INVITE.bits(),
+    );
+
+    /// The raw bitset.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Whether every permission in `other` is held.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Whether `self` grants `other`, treating [`Permissions::ADMINISTRATOR`]
+    /// as holding every permission.
+    ///
+    /// [`contains`](Self::contains) is a plain bit test, so ADMINISTRATOR does
+    /// not contain the individual bits. This is the rule the server enforces,
+    /// stated once here so the client can mirror it without special-casing the
+    /// owner.
+    pub const fn implies(self, other: Self) -> bool {
+        let admin = Self::ADMINISTRATOR;
+        self.contains(admin) || self.contains(other)
+    }
+
+    /// The union of two permission sets.
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether no permission is held.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Every permission bit with its display name, in bit order.
+///
+/// The client builds its permission editor from this list, and the server uses
+/// it to name the permissions a caller is missing. A new feature (voice,
+/// streaming, moderation) adds a bit and a name here and both sides follow.
+pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
+    (Permissions::VIEW_SERVER, "View Server"),
+    (Permissions::VIEW_CHANNEL, "View Channel"),
+    (Permissions::POST_MESSAGE, "Post Message"),
+    (Permissions::CREATE_CHANNEL, "Create Channel"),
+    (Permissions::CREATE_INVITE, "Create Invite"),
+    (Permissions::MANAGE_SERVER, "Manage Server"),
+    (Permissions::MANAGE_ROLES, "Manage Roles"),
+    (Permissions::KICK_MEMBERS, "Kick Members"),
+    (Permissions::BAN_MEMBERS, "Ban Members"),
+    (Permissions::TIMEOUT_MEMBERS, "Timeout Members"),
+    (Permissions::CONNECT, "Connect"),
+    (Permissions::SPEAK, "Speak"),
+    (Permissions::PRIORITY_SPEAKER, "Priority Speaker"),
+    (Permissions::VIDEO, "Video"),
+    (Permissions::STREAM, "Stream"),
+    (Permissions::ADMINISTRATOR, "Administrator"),
+];
+
+impl std::ops::BitOr for Permissions {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for Permissions {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// A role inside a server. Roles carry server-wide permissions; a member's
+/// effective permissions are the union of the permissions of all their roles.
+/// `position` orders roles: a higher position is a "higher" role, and members
+/// may only manage roles strictly below their own highest role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Role {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub name: String,
+    pub position: i64,
+    pub permissions: Permissions,
+    /// The `@everyone` role every server has. It applies to all members and
+    /// can be edited, but never deleted.
+    pub managed: bool,
+    pub created_at: i64,
+}
+
 /// A member of a server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub user_id: Uuid,
     pub username: String,
     pub joined_at: i64,
+    /// The roles assigned to this member (not counting `@everyone`).
+    pub role_ids: Vec<Uuid>,
 }
 
 /// Everything the client needs to show one server: its metadata, channels and
@@ -70,6 +212,8 @@ pub struct ServerDetail {
     pub server: Server,
     pub channels: Vec<Channel>,
     pub members: Vec<Member>,
+    /// All roles of the server, ordered by position.
+    pub roles: Vec<Role>,
 }
 
 /// An invite that lets a user join a server.
@@ -127,6 +271,33 @@ pub struct SendMessageRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateRoleRequest {
+    pub name: String,
+    /// Server-wide permissions of the new role. Defaults to none.
+    pub permissions: Option<Permissions>,
+    /// Display order. Defaults to the top (one above the highest role).
+    pub position: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateRoleRequest {
+    pub name: Option<String>,
+    /// Replaces the role's permissions. The caller must hold every permission
+    /// they grant (unless they are the owner).
+    pub permissions: Option<Permissions>,
+    /// New display order. The caller may not move a role above their own
+    /// highest role.
+    pub position: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetMemberRolesRequest {
+    /// The roles to assign to the member, replacing all of its current ones.
+    /// `@everyone` always applies and is not listed here.
+    pub role_ids: Vec<Uuid>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MessagesResponse {
     /// Oldest first.
     pub messages: Vec<Message>,
@@ -176,6 +347,29 @@ pub enum ServerEvent {
     MemberJoined {
         server_id: Uuid,
         member: Member,
+    },
+    /// A role was created. Sent to every member of the server.
+    RoleCreated {
+        server_id: Uuid,
+        role: Role,
+    },
+    /// A role's name, permissions or position changed. Sent to every member
+    /// of the server; members' effective permissions change with it.
+    RoleUpdated {
+        server_id: Uuid,
+        role: Role,
+    },
+    /// A role was deleted. Members that had it lose its permissions.
+    RoleDeleted {
+        server_id: Uuid,
+        role_id: Uuid,
+    },
+    /// The roles assigned to a member changed. Sent to every member of the
+    /// server so member lists stay in sync.
+    MemberRolesUpdated {
+        server_id: Uuid,
+        user_id: Uuid,
+        role_ids: Vec<Uuid>,
     },
 }
 

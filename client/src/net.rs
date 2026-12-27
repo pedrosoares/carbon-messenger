@@ -6,9 +6,10 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateServerRequest,
-    ErrorBody, Invite, LoginRequest, Message, MessagesResponse, RegisterRequest,
-    SendMessageRequest, Server, ServerDetail, ServerEvent, User,
+    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateRoleRequest,
+    CreateServerRequest, ErrorBody, Invite, LoginRequest, Message, MessagesResponse, Permissions,
+    RegisterRequest, Role, SendMessageRequest, Server, ServerDetail, ServerEvent,
+    SetMemberRolesRequest, UpdateRoleRequest, User,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -68,6 +69,33 @@ pub enum Command {
     JoinInvite {
         input: String,
     },
+    /// Reload the current server's roles.
+    LoadRoles {
+        server_id: Uuid,
+    },
+    CreateRole {
+        server_id: Uuid,
+        name: String,
+        permissions: u64,
+        position: Option<i64>,
+    },
+    UpdateRole {
+        server_id: Uuid,
+        role_id: Uuid,
+        name: String,
+        permissions: u64,
+        position: i64,
+    },
+    DeleteRole {
+        server_id: Uuid,
+        role_id: Uuid,
+    },
+    /// Replace the roles assigned to one member.
+    SetMemberRoles {
+        server_id: Uuid,
+        user_id: Uuid,
+        role_ids: Vec<Uuid>,
+    },
 }
 
 /// Background -> UI.
@@ -94,6 +122,8 @@ pub enum Event {
     WsReady,
     WsDisconnected,
     InviteCreated(Invite),
+    /// The server's roles, ordered by position.
+    Roles(Vec<Role>),
     Error(String),
     LoggedOut,
 }
@@ -519,6 +549,126 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+
+        // -------------------------------------------------------------------
+        // roles
+        // -------------------------------------------------------------------
+        Command::LoadRoles { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/roles");
+            match get_json::<Vec<Role>>(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(roles) => send(Event::Roles(roles)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateRole {
+            server_id,
+            name,
+            permissions,
+            position,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = CreateRoleRequest {
+                name,
+                permissions: Some(Permissions(permissions)),
+                position,
+            };
+            let path = format!("/api/servers/{server_id}/roles");
+            match post_json::<_, Role>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
+            {
+                Ok(_) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // list is authoritative.
+                    let path = format!("/api/servers/{server_id}/roles");
+                    if let Ok(roles) =
+                        get_json::<Vec<Role>>(&state.http, &state.base_url, &path, Some(&token))
+                            .await
+                    {
+                        send(Event::Roles(roles));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::UpdateRole {
+            server_id,
+            role_id,
+            name,
+            permissions,
+            position,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = UpdateRoleRequest {
+                name: Some(name),
+                permissions: Some(Permissions(permissions)),
+                position: Some(position),
+            };
+            let path = format!("/api/servers/{server_id}/roles/{role_id}");
+            match patch_json::<_, Role>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
+            {
+                Ok(_) => {
+                    let path = format!("/api/servers/{server_id}/roles");
+                    if let Ok(roles) =
+                        get_json::<Vec<Role>>(&state.http, &state.base_url, &path, Some(&token))
+                            .await
+                    {
+                        send(Event::Roles(roles));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::DeleteRole { server_id, role_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/roles/{role_id}");
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(()) => {
+                    let path = format!("/api/servers/{server_id}/roles");
+                    if let Ok(roles) =
+                        get_json::<Vec<Role>>(&state.http, &state.base_url, &path, Some(&token))
+                            .await
+                    {
+                        send(Event::Roles(roles));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SetMemberRoles {
+            server_id,
+            user_id,
+            role_ids,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = SetMemberRolesRequest { role_ids };
+            let path = format!("/api/servers/{server_id}/members/{user_id}/roles");
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => {
+                    // Reload the whole server so member lists and roles agree.
+                    let path = format!("/api/servers/{server_id}");
+                    if let Ok(detail) =
+                        get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token))
+                            .await
+                    {
+                        send(Event::ServerDetail(detail));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
     }
 }
 
@@ -694,8 +844,62 @@ async fn post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
     body: &Req,
     token: Option<&str>,
 ) -> Result<Resp, String> {
+    request_json(reqwest::Method::POST, http, base, path, body, token).await
+}
+
+/// `PATCH` with a JSON body.
+async fn patch_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: &Req,
+    token: Option<&str>,
+) -> Result<Resp, String> {
+    request_json(reqwest::Method::PATCH, http, base, path, body, token).await
+}
+
+/// `PUT` with a JSON body.
+async fn put_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: &Req,
+    token: Option<&str>,
+) -> Result<Resp, String> {
+    request_json(reqwest::Method::PUT, http, base, path, body, token).await
+}
+
+/// `DELETE`. The response body is ignored; only the status matters.
+async fn delete_json(
+    http: &reqwest::Client,
+    base: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<(), String> {
     let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let mut req = http.post(&url).json(body);
+    let mut req = http.delete(&url);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    let resp = req.send().await.map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    Ok(())
+}
+
+/// One place that builds, sends and decodes a JSON request, so every verb
+/// treats a non-2xx answer the same way.
+async fn request_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    method: reqwest::Method,
+    http: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: &Req,
+    token: Option<&str>,
+) -> Result<Resp, String> {
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    let mut req = http.request(method, &url).json(body);
     if let Some(token) = token {
         req = req.bearer_auth(token);
     }

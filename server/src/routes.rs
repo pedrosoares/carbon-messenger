@@ -4,13 +4,14 @@
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, post},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use carbonis_protocol::{
-    AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateServerRequest, Invite,
-    LoginRequest, Member, Message, MessagesResponse, RegisterRequest, SendMessageRequest, Server,
-    ServerDetail, User,
+    AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateRoleRequest,
+    CreateServerRequest, Invite, LoginRequest, Member, Message, MessagesResponse, Permissions,
+    RegisterRequest, Role, SendMessageRequest, Server, ServerDetail, SetMemberRolesRequest,
+    UpdateRoleRequest, User,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -37,6 +38,15 @@ pub fn router(state: AppState) -> Router {
             get(list_messages).post(send_message),
         )
         .route("/api/servers/{id}/invites", post(create_invite))
+        .route("/api/servers/{id}/roles", get(list_roles).post(create_role))
+        .route(
+            "/api/servers/{id}/roles/{role_id}",
+            patch(update_role).delete(delete_role),
+        )
+        .route(
+            "/api/servers/{id}/members/{user_id}/roles",
+            put(set_member_roles),
+        )
         .route("/api/invites/{code}", get(invite_preview))
         .route("/api/invites/{code}/join", post(join_by_invite))
         .route("/api/ws", get(ws::ws_handler))
@@ -101,12 +111,64 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
     })
 }
 
-fn row_to_member(row: &sqlx::sqlite::SqliteRow) -> Result<Member> {
+fn row_to_member(row: &sqlx::sqlite::SqliteRow, role_ids: Vec<Uuid>) -> Result<Member> {
     Ok(Member {
         user_id: uuid_of(row, "user_id")?,
         username: row.try_get("username").map_err(AppError::Internal)?,
         joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
+        role_ids,
     })
+}
+
+/// All members of a server with their assigned roles, ordered by join time.
+async fn members_with_roles(state: &AppState, server_id: Uuid) -> Result<Vec<Member>> {
+    let member_rows = sqlx::query(
+        "SELECT m.user_id, m.joined_at, u.username FROM server_members m
+         JOIN users u ON u.id = m.user_id
+         WHERE m.server_id = ?
+         ORDER BY m.joined_at",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+
+    let role_rows = sqlx::query("SELECT user_id, role_id FROM member_roles WHERE server_id = ?")
+        .bind(server_id.to_string())
+        .fetch_all(&state.db)
+        .await?;
+    let mut roles_by_user: std::collections::HashMap<Uuid, Vec<Uuid>> = Default::default();
+    for row in &role_rows {
+        if let (Ok(user_id), Ok(role_id)) = (
+            row.try_get::<String, _>("user_id"),
+            row.try_get::<String, _>("role_id"),
+        ) {
+            if let (Ok(user_id), Ok(role_id)) =
+                (Uuid::parse_str(&user_id), Uuid::parse_str(&role_id))
+            {
+                roles_by_user.entry(user_id).or_default().push(role_id);
+            }
+        }
+    }
+
+    let mut members = Vec::with_capacity(member_rows.len());
+    for row in &member_rows {
+        let user_id = uuid_of(row, "user_id")?;
+        let role_ids = roles_by_user.remove(&user_id).unwrap_or_default();
+        members.push(row_to_member(row, role_ids)?);
+    }
+    Ok(members)
+}
+
+/// All roles of a server, ordered by position then name.
+async fn roles_of(state: &AppState, server_id: Uuid) -> Result<Vec<Role>> {
+    let rows = sqlx::query(
+        "SELECT id, server_id, name, position, permissions, managed, created_at
+         FROM roles WHERE server_id = ? ORDER BY position, name",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    Ok(rows.iter().map(permissions::role_from_row).collect())
 }
 
 fn valid_email(email: &str) -> bool {
@@ -270,6 +332,18 @@ async fn create_server(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+    // Every server starts with the `@everyone` role: it applies to all
+    // members, carries the default permissions and can never be deleted.
+    sqlx::query(
+        "INSERT INTO roles (id, server_id, name, position, permissions, managed, created_at)
+         VALUES (?, ?, '@everyone', 0, ?, 1, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(id.to_string())
+    .bind(Permissions::DEFAULT.bits() as i64)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     let server = Server {
@@ -333,24 +407,14 @@ async fn server_detail(
         channels.push(row_to_channel(row)?);
     }
 
-    let member_rows = sqlx::query(
-        "SELECT m.user_id, m.joined_at, u.username FROM server_members m
-         JOIN users u ON u.id = m.user_id
-         WHERE m.server_id = ?
-         ORDER BY m.joined_at",
-    )
-    .bind(server_id.to_string())
-    .fetch_all(&state.db)
-    .await?;
-    let mut members = Vec::with_capacity(member_rows.len());
-    for row in &member_rows {
-        members.push(row_to_member(row)?);
-    }
+    let members = members_with_roles(&state, server_id).await?;
+    let roles = roles_of(&state, server_id).await?;
 
     Ok(Json(ServerDetail {
         server,
         channels,
         members,
+        roles,
     }))
 }
 
@@ -640,6 +704,324 @@ async fn create_invite(
     ))
 }
 
+// ---------------------------------------------------------------------------
+// roles
+// ---------------------------------------------------------------------------
+
+async fn list_roles(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Role>>> {
+    let server_id = parse_uuid(&id)?;
+    permissions::check(&state, user.id, Action::ViewServer, server_id, None).await?;
+    Ok(Json(roles_of(&state, server_id).await?))
+}
+
+async fn create_role(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<CreateRoleRequest>,
+) -> Result<(StatusCode, Json<Role>)> {
+    let server_id = parse_uuid(&id)?;
+    let actor = permissions::require_manage_roles(&state, user.id, server_id).await?;
+
+    let name = clean_name(&body.name).ok_or_else(|| AppError::BadRequest("invalid name".into()))?;
+    // Role names identify a role in the UI, so they are unique per server.
+    ensure_name_free(&state, server_id, &name, None).await?;
+    let permissions = body.permissions.unwrap_or_default();
+    // A role manager may only grant permissions they hold themselves.
+    permissions::check_grantable(&actor, permissions)?;
+
+    let now = now_ms();
+    // New roles go on top unless a position is given.
+    let position = match body.position {
+        Some(position) => position,
+        None => {
+            let top: Option<i64> =
+                sqlx::query_scalar("SELECT MAX(position) FROM roles WHERE server_id = ?")
+                    .bind(server_id.to_string())
+                    .fetch_one(&state.db)
+                    .await?;
+            top.unwrap_or(0) + 1
+        }
+    };
+    // A role manager may not create a role at or above their own highest role.
+    // The default position is "top of the list", which is always above a role
+    // manager, so say so rather than returning a bare 403.
+    if !actor.is_owner && position >= actor.highest_position {
+        return Err(AppError::Denied(format!(
+            "a new role would sit at position {position}, at or above your own highest role; \
+             ask the owner to create it, or give it a lower position"
+        )));
+    }
+
+    let role_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO roles (id, server_id, name, position, permissions, managed, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?)",
+    )
+    .bind(role_id.to_string())
+    .bind(server_id.to_string())
+    .bind(&name)
+    .bind(position)
+    .bind(permissions.bits() as i64)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    let role = Role {
+        id: role_id,
+        server_id,
+        name,
+        position,
+        permissions,
+        managed: false,
+        created_at: now,
+    };
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::RoleCreated {
+            server_id,
+            role: role.clone(),
+        },
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(role)))
+}
+
+async fn update_role(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, role_id)): Path<(String, String)>,
+    Json(body): Json<UpdateRoleRequest>,
+) -> Result<Json<Role>> {
+    let server_id = parse_uuid(&id)?;
+    let role_id = parse_uuid(&role_id)?;
+    let actor = permissions::require_manage_roles(&state, user.id, server_id).await?;
+    // The role must exist in this server and sit below the actor's highest
+    // role: a role manager cannot edit a higher role.
+    let current = permissions::require_can_manage_role(&state, &actor, server_id, role_id).await?;
+
+    let name = match &body.name {
+        Some(name) => {
+            let name =
+                clean_name(name).ok_or_else(|| AppError::BadRequest("invalid name".into()))?;
+            ensure_name_free(&state, server_id, &name, Some(role_id)).await?;
+            Some(name)
+        }
+        None => None,
+    };
+    let permissions = match body.permissions {
+        Some(permissions) => {
+            // A role manager may only grant permissions they hold themselves.
+            permissions::check_grantable(&actor, permissions)?;
+            Some(permissions)
+        }
+        None => None,
+    };
+    let position = match body.position {
+        Some(position) => {
+            // A role manager may not move a role to or above their own
+            // highest role.
+            if !actor.is_owner && position >= actor.highest_position {
+                return Err(AppError::Denied(format!(
+                    "\"{}\" would sit at position {position}, at or above your own highest role",
+                    current.name
+                )));
+            }
+            Some(position)
+        }
+        None => None,
+    };
+    if name.is_none() && permissions.is_none() && position.is_none() {
+        return Ok(Json(current));
+    }
+
+    sqlx::query(
+        "UPDATE roles SET
+            name = COALESCE(?, name),
+            position = COALESCE(?, position),
+            permissions = COALESCE(?, permissions)
+         WHERE id = ? AND server_id = ?",
+    )
+    .bind(name.as_deref())
+    .bind(position)
+    .bind(permissions.map(|p| p.bits() as i64))
+    .bind(role_id.to_string())
+    .bind(server_id.to_string())
+    .execute(&state.db)
+    .await?;
+
+    let row = sqlx::query(
+        "SELECT id, server_id, name, position, permissions, managed, created_at
+         FROM roles WHERE id = ?",
+    )
+    .bind(role_id.to_string())
+    .fetch_one(&state.db)
+    .await?;
+    let role = permissions::role_from_row(&row);
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::RoleUpdated {
+            server_id,
+            role: role.clone(),
+        },
+    )
+    .await;
+    Ok(Json(role))
+}
+
+async fn delete_role(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, role_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let role_id = parse_uuid(&role_id)?;
+    let actor = permissions::require_manage_roles(&state, user.id, server_id).await?;
+    let role = permissions::require_can_manage_role(&state, &actor, server_id, role_id).await?;
+    if role.managed {
+        return Err(AppError::BadRequest(
+            "the @everyone role cannot be deleted".into(),
+        ));
+    }
+
+    // Assignments go with the role (ON DELETE CASCADE).
+    sqlx::query("DELETE FROM roles WHERE id = ?")
+        .bind(role_id.to_string())
+        .execute(&state.db)
+        .await?;
+
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::RoleDeleted { server_id, role_id },
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_member_roles(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(String, String)>,
+    Json(body): Json<SetMemberRolesRequest>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let target_id = parse_uuid(&target_id)?;
+    let actor = permissions::require_manage_roles(&state, user.id, server_id).await?;
+
+    // The target must be a member of the server.
+    sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    // Every role must belong to this server, sit below the actor's highest
+    // role, and carry only permissions the actor holds.
+    let mut granted = Permissions::default();
+    for &role_id in &body.role_ids {
+        let role = permissions::require_can_manage_role(&state, &actor, server_id, role_id).await?;
+        if role.managed {
+            return Err(AppError::BadRequest(
+                "@everyone applies to every member and cannot be assigned".into(),
+            ));
+        }
+        permissions::check_grantable(&actor, role.permissions)?;
+        granted = granted.union(role.permissions);
+    }
+    permissions::check_grantable(&actor, granted)?;
+
+    sqlx::query("DELETE FROM member_roles WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .execute(&state.db)
+        .await?;
+    for &role_id in &body.role_ids {
+        sqlx::query(
+            "INSERT OR IGNORE INTO member_roles (server_id, user_id, role_id) VALUES (?, ?, ?)",
+        )
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .bind(role_id.to_string())
+        .execute(&state.db)
+        .await?;
+    }
+
+    // Everyone in the server learns the new assignment; the affected member's
+    // own permissions change with it, without reconnecting.
+    let member_ids = permissions::member_ids(&state, server_id).await;
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &member_ids,
+            carbonis_protocol::ServerEvent::MemberRolesUpdated {
+                server_id,
+                user_id: target_id,
+                role_ids: body.role_ids.clone(),
+            },
+        )
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Push a role event to every member of the server.
+async fn broadcast_role(state: &AppState, server_id: Uuid, event: carbonis_protocol::ServerEvent) {
+    let member_ids = permissions::member_ids(state, server_id).await;
+    state
+        .hub
+        .send_to_server(server_id, &member_ids, event)
+        .await;
+}
+
+/// Refuse a role name another role on the server already uses. `keep` is the
+/// role being renamed, which may of course keep its own name.
+///
+/// The comparison ignores case: "mod" and "Mod" are the same role to anyone
+/// reading the member list, so letting both exist would only cause confusion.
+async fn ensure_name_free(
+    state: &AppState,
+    server_id: Uuid,
+    name: &str,
+    keep: Option<Uuid>,
+) -> Result<()> {
+    let taken: Option<String> = match keep {
+        Some(keep) => {
+            sqlx::query_scalar(
+                "SELECT name FROM roles
+                 WHERE server_id = ? AND name COLLATE NOCASE = ? AND id <> ?",
+            )
+            .bind(server_id.to_string())
+            .bind(name)
+            .bind(keep.to_string())
+            .fetch_optional(&state.db)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT name FROM roles WHERE server_id = ? AND name COLLATE NOCASE = ?",
+            )
+            .bind(server_id.to_string())
+            .bind(name)
+            .fetch_optional(&state.db)
+            .await?
+        }
+    };
+    match taken {
+        Some(_) => Err(AppError::Conflict(format!(
+            "a role named \"{name}\" already exists on this server"
+        ))),
+        None => Ok(()),
+    }
+}
+
 async fn invite_preview(
     State(state): State<AppState>,
     _user: AuthUser,
@@ -706,19 +1088,8 @@ async fn join_by_invite(
         channels.push(row_to_channel(row)?);
     }
 
-    let member_rows = sqlx::query(
-        "SELECT m.user_id, m.joined_at, u.username FROM server_members m
-         JOIN users u ON u.id = m.user_id
-         WHERE m.server_id = ?
-         ORDER BY m.joined_at",
-    )
-    .bind(server_id.to_string())
-    .fetch_all(&state.db)
-    .await?;
-    let mut members = Vec::with_capacity(member_rows.len());
-    for row in &member_rows {
-        members.push(row_to_member(row)?);
-    }
+    let members = members_with_roles(&state, server_id).await?;
+    let roles = roles_of(&state, server_id).await?;
 
     // Tell the joiner what they got, and the others that someone arrived.
     state
@@ -735,6 +1106,7 @@ async fn join_by_invite(
         user_id: user.id,
         username: user.username.clone(),
         joined_at: now_ms(),
+        role_ids: Vec::new(),
     };
     let member_ids: Vec<Uuid> = members.iter().map(|m| m.user_id).collect();
     state
@@ -750,6 +1122,7 @@ async fn join_by_invite(
         server,
         channels,
         members,
+        roles,
     }))
 }
 
