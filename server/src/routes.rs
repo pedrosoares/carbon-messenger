@@ -10,10 +10,11 @@ use axum::{
     Json, Router,
 };
 use carbonis_protocol::{
-    AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateRoleRequest,
-    CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
-    Permissions, Reaction, RegisterRequest, ReplyReference, Role, SendMessageRequest, Server,
-    ServerDetail, SetMemberRolesRequest, TimeoutMemberRequest, UpdateRoleRequest, User,
+    AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateEventRequest,
+    CreateRoleRequest, CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message,
+    MessagesResponse, Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
+    SendMessageRequest, Server, ServerDetail, SetInterestRequest, SetMemberRolesRequest,
+    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -44,6 +45,18 @@ pub fn router(state: AppState) -> Router {
             put(add_reaction).delete(remove_reaction),
         )
         .route("/api/servers/{id}/invites", post(create_invite))
+        .route(
+            "/api/servers/{id}/events",
+            get(list_events).post(create_event),
+        )
+        .route(
+            "/api/servers/{id}/events/{event_id}",
+            patch(update_event).delete(cancel_event),
+        )
+        .route(
+            "/api/servers/{id}/events/{event_id}/interest",
+            put(set_event_interest),
+        )
         .route("/api/servers/{id}/roles", get(list_roles).post(create_role))
         .route(
             "/api/servers/{id}/roles/{role_id}",
@@ -1546,4 +1559,291 @@ async fn join_by_invite(
 
 pub(crate) fn parse_uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|_| AppError::NotFound)
+}
+
+// ---------------------------------------------------------------------------
+// scheduled events (ticket #14)
+// ---------------------------------------------------------------------------
+
+/// The server's upcoming events, soonest first. Any member may see them; each
+/// client formats `starts_at` in its own time zone.
+async fn list_events(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ScheduledEvent>>> {
+    let server_id = parse_uuid(&id)?;
+    permissions::check(&state, user.id, Action::ViewServer, server_id, None).await?;
+
+    let rows = sqlx::query(
+        "SELECT id FROM events
+         WHERE server_id = ? AND starts_at >= ?
+         ORDER BY starts_at ASC
+         LIMIT 200",
+    )
+    .bind(server_id.to_string())
+    .bind(now_ms())
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut events = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let event_id = uuid_of(row, "id")?;
+        if let Some(event) = crate::events::load_event(&state, &event_id.to_string()).await {
+            events.push(event);
+        }
+    }
+    Ok(Json(events))
+}
+
+/// Create an event. Needs [`Permissions::MANAGE_EVENTS`] (or ownership).
+async fn create_event(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<CreateEventRequest>,
+) -> Result<(StatusCode, Json<ScheduledEvent>)> {
+    let server_id = parse_uuid(&id)?;
+    permissions::check(&state, user.id, Action::ManageEvents, server_id, None).await?;
+
+    let name = clean_name(&body.name).ok_or_else(|| AppError::BadRequest("invalid name".into()))?;
+    if body.starts_at <= 0 {
+        return Err(AppError::BadRequest("a start time is required".into()));
+    }
+    let channel_id = match body.channel_id {
+        Some(channel_id) => {
+            // The channel has to belong to this server.
+            let ok = sqlx::query("SELECT 1 FROM channels WHERE id = ? AND server_id = ?")
+                .bind(channel_id.to_string())
+                .bind(server_id.to_string())
+                .fetch_optional(&state.db)
+                .await?;
+            if ok.is_none() {
+                return Err(AppError::NotFound);
+            }
+            Some(channel_id)
+        }
+        None => None,
+    };
+    let place = clean_optional(&body.place);
+
+    let event_id = Uuid::new_v4();
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO events (id, server_id, name, description, starts_at, channel_id, place, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(event_id.to_string())
+    .bind(server_id.to_string())
+    .bind(&name)
+    .bind(body.description.trim())
+    .bind(body.starts_at)
+    .bind(channel_id.map(|c| c.to_string()))
+    .bind(place)
+    .bind(user.id.to_string())
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    let event = crate::events::load_event(&state, &event_id.to_string())
+        .await
+        .ok_or(AppError::NotFound)?;
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::EventCreated {
+            server_id,
+            event: event.clone(),
+        },
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(event)))
+}
+
+/// Edit an event. Only the fields present in the body change.
+async fn update_event(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, event_id)): Path<(String, String)>,
+    Json(body): Json<UpdateEventRequest>,
+) -> Result<Json<ScheduledEvent>> {
+    let server_id = parse_uuid(&id)?;
+    let event_id = parse_uuid(&event_id)?;
+    permissions::check(&state, user.id, Action::ManageEvents, server_id, None).await?;
+
+    let row = sqlx::query(
+        "SELECT name, description, starts_at, channel_id, place FROM events
+         WHERE id = ? AND server_id = ?",
+    )
+    .bind(event_id.to_string())
+    .bind(server_id.to_string())
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
+
+    let current_name: String = row.try_get("name").unwrap_or_default();
+    let current_description: String = row.try_get("description").unwrap_or_default();
+    let current_start: i64 = row.try_get("starts_at").unwrap_or(0);
+    let current_channel: Option<String> = row.try_get("channel_id").ok().flatten();
+    let current_place: Option<String> = row.try_get("place").ok().flatten();
+
+    let name = match &body.name {
+        Some(name) => {
+            clean_name(name).ok_or_else(|| AppError::BadRequest("invalid name".into()))?
+        }
+        None => current_name,
+    };
+    let description = body
+        .description
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or(&current_description)
+        .to_string();
+    let starts_at = match body.starts_at {
+        Some(starts_at) if starts_at > 0 => starts_at,
+        Some(_) => return Err(AppError::BadRequest("a start time is required".into())),
+        None => current_start,
+    };
+    // `clear_channel` removes the channel; otherwise an absent `channel_id`
+    // keeps the current one and a present one replaces it.
+    let channel_id = if body.clear_channel {
+        None
+    } else {
+        match body.channel_id {
+            Some(channel_id) => {
+                let ok = sqlx::query("SELECT 1 FROM channels WHERE id = ? AND server_id = ?")
+                    .bind(channel_id.to_string())
+                    .bind(server_id.to_string())
+                    .fetch_optional(&state.db)
+                    .await?;
+                if ok.is_none() {
+                    return Err(AppError::NotFound);
+                }
+                Some(channel_id.to_string())
+            }
+            None => current_channel,
+        }
+    };
+    let place = match body.place.as_deref() {
+        Some(place) => clean_optional(&Some(place.to_string())),
+        None => current_place,
+    };
+
+    sqlx::query(
+        "UPDATE events SET name = ?, description = ?, starts_at = ?, channel_id = ?, place = ?,
+                notified = CASE WHEN starts_at = ? THEN notified ELSE 0 END
+         WHERE id = ? AND server_id = ?",
+    )
+    .bind(&name)
+    .bind(&description)
+    .bind(starts_at)
+    .bind(channel_id)
+    .bind(place)
+    .bind(current_start)
+    .bind(event_id.to_string())
+    .bind(server_id.to_string())
+    .execute(&state.db)
+    .await?;
+
+    let event = crate::events::load_event(&state, &event_id.to_string())
+        .await
+        .ok_or(AppError::NotFound)?;
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::EventUpdated {
+            server_id,
+            event: event.clone(),
+        },
+    )
+    .await;
+    Ok(Json(event))
+}
+
+/// Cancel an event: it is removed and disappears from every member's list.
+async fn cancel_event(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, event_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let event_id = parse_uuid(&event_id)?;
+    permissions::check(&state, user.id, Action::ManageEvents, server_id, None).await?;
+
+    let result = sqlx::query("DELETE FROM events WHERE id = ? AND server_id = ?")
+        .bind(event_id.to_string())
+        .bind(server_id.to_string())
+        .execute(&state.db)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::EventDeleted {
+            server_id,
+            event_id,
+        },
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Mark or unmark the caller's interest in an event. Any member may do this.
+async fn set_event_interest(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, event_id)): Path<(String, String)>,
+    Json(body): Json<SetInterestRequest>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let event_id = parse_uuid(&event_id)?;
+    permissions::check(&state, user.id, Action::ViewServer, server_id, None).await?;
+
+    let exists = sqlx::query("SELECT 1 FROM events WHERE id = ? AND server_id = ?")
+        .bind(event_id.to_string())
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?;
+    if exists.is_none() {
+        return Err(AppError::NotFound);
+    }
+
+    if body.interested {
+        sqlx::query("INSERT OR IGNORE INTO event_interests (event_id, user_id) VALUES (?, ?)")
+            .bind(event_id.to_string())
+            .bind(user.id.to_string())
+            .execute(&state.db)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM event_interests WHERE event_id = ? AND user_id = ?")
+            .bind(event_id.to_string())
+            .bind(user.id.to_string())
+            .execute(&state.db)
+            .await?;
+    }
+
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::EventInterest {
+            server_id,
+            event_id,
+            user_id: user.id,
+            interested: body.interested,
+        },
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Trim a free-text field; empty becomes `None`.
+fn clean_optional(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
 }

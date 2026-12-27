@@ -39,6 +39,8 @@ pub enum Action {
     ManageRoles,
     /// Time members out (moderation).
     TimeoutMembers,
+    /// Create, edit and cancel the server's scheduled events.
+    ManageEvents,
 }
 
 impl Action {
@@ -53,6 +55,7 @@ impl Action {
             Action::ManageServer => Permissions::MANAGE_SERVER,
             Action::ManageRoles => Permissions::MANAGE_ROLES,
             Action::TimeoutMembers => Permissions::TIMEOUT_MEMBERS,
+            Action::ManageEvents => Permissions::MANAGE_EVENTS,
         }
     }
 }
