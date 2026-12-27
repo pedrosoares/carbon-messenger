@@ -585,7 +585,12 @@ impl App {
                         .add(Toast::new(format!("“{}” is starting now", event.name)));
                 }
             }
-            ServerEvent::MessageDeleted { .. } | ServerEvent::Ready => {}
+            // Channel permission overrides are enforced server-side; the
+            // client ignores the event for now (hiding channels and filtering
+            // live events are follow-up tickets).
+            ServerEvent::MessageDeleted { .. }
+            | ServerEvent::ChannelOverridesUpdated { .. }
+            | ServerEvent::Ready => {}
         }
     }
 
