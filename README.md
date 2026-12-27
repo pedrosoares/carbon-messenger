@@ -6,6 +6,7 @@ Native desktop client (Windows and Linux) with a server that owns all data.
 - **`client`** — native desktop app (egui + the `carbonis-ui` widget crate).
 - **`server`** — HTTP API + WebSocket, SQLite storage, argon2 password hashing.
 - **`protocol`** — types shared by the client and the server.
+- **`sample-bot`** — a small example bot built on the Developer API.
 
 The server is vendor-neutral and self-hostable: it only needs a SQLite
 database file. Configuration comes from environment variables.
@@ -17,6 +18,7 @@ Cargo.toml        workspace manifest
 protocol/         shared types (REST payloads + WebSocket events)
 server/           HTTP API, WebSocket, SQLite (sqlx), migrations in server/migrations
 client/           desktop UI
+sample-bot/       example bot (echo bot) using the Developer API
 ```
 
 ## Prerequisites
@@ -86,6 +88,79 @@ On the sign-in screen, point **Server address** at your server (for example
 token) is stored in the per-user config directory, so restarting the app keeps
 you signed in.
 
+## Developer API (bots)
+
+Bots are external programs that act as members of your servers. A bot is an
+ordinary member: it holds the permissions of its roles and nothing more, and
+the server refuses every request it is not allowed to make.
+
+### Endpoints
+
+All endpoints require a user session token (`Authorization: Bearer <token>`),
+except the ones a bot itself calls, which use the bot token the same way.
+
+| Method | Path                                | Who                | What it does                                        |
+| ------ | ----------------------------------- | ------------------ | --------------------------------------------------- |
+| POST   | `/api/bots`                         | any signed-in user | Create a bot. Returns the bot **and its token once** |
+| GET    | `/api/bots`                         | any signed-in user | List your bots (never includes tokens)              |
+| POST   | `/api/bots/{bot_id}/reset-token`    | the bot's owner    | Replace the bot's token; the old one stops working everywhere |
+| POST   | `/api/servers/{server_id}/bots/{bot_id}` | a manager of the server | Add one of your bots to the server |
+
+Create a bot:
+
+```sh
+curl -X POST http://localhost:8080/api/bots \
+  -H "Authorization: Bearer <session-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Helper"}'
+```
+
+The response contains `id`, `username`, `owner_id`, `created_at` and `token`.
+**The token is only shown here and on reset** — store it safely.
+
+Add the bot to a server you manage (it joins with the server's default
+permissions, like any new member):
+
+```sh
+curl -X POST http://localhost:8080/api/servers/<server-id>/bots/<bot-id> \
+  -H "Authorization: Bearer <session-token>"
+```
+
+The bot then appears in the member list marked as a bot.
+
+### Using the bot token
+
+The bot token authenticates exactly like a user session:
+
+- **HTTP**: send it as `Authorization: Bearer <bot-token>` on any API call
+  (read history, post messages, ...). The server enforces the bot's roles on
+  every request.
+- **Live connection**: connect to `ws://<host>/api/ws?token=<bot-token>`. The
+  connection is authenticated before the upgrade, and the bot only receives
+  events from servers it is a member of.
+
+### Resetting the token
+
+```sh
+curl -X POST http://localhost:8080/api/bots/<bot-id>/reset-token \
+  -H "Authorization: Bearer <session-token>"
+```
+
+Only the owner can reset. The new token is returned once; the old token is
+refused immediately — HTTP requests get 401 and live connections are closed.
+
+### Sample bot
+
+`sample-bot/` contains a small echo bot. Run it with:
+
+```sh
+CARBONIS_URL=http://localhost:8080 CARBONIS_BOT_TOKEN=<bot-token> \
+  cargo run -p carbonis-sample-bot
+```
+
+It connects over the WebSocket, and replies `echo: <content>` to every
+message it receives in channels where its roles allow posting.
+
 ## Test
 
 ```sh
@@ -97,7 +172,9 @@ The server tests spin up the real HTTP + WebSocket server against a temporary
 database and cover registration, sign-in/out, server/channel/invite creation,
 joining, live message delivery, catch-up, pagination, persistence across a
 restart, and the security guarantees (non-members refused, WebSocket auth,
-argon2-hashed passwords, verbatim message content).
+argon2-hashed passwords, verbatim message content). `server/tests/bots.rs`
+covers the Developer API: bot creation, adding a bot to a server, the bot
+receiving and replying to messages, role limits, and token reset.
 
 ## Lint
 
@@ -124,3 +201,6 @@ platform-independent Rust and should build on Windows unchanged.
   to sockets whose owner is a member of the target server.
 - Message content is stored and returned verbatim and rendered as plain text,
   so user input never executes as script or markup.
+- Bot tokens are 256-bit random secrets; a bot's password is stored as an
+  argon2id hash like every other user's. Resetting a bot's token invalidates
+  the old one everywhere at once, live connections included.

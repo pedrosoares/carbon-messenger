@@ -65,6 +65,15 @@ impl Hub {
             self.send_to_user(*user_id, event.clone()).await;
         }
     }
+
+    /// Close every open socket of `user_id`. Used when a bot's token is
+    /// reset: the old token must stop working immediately, live connections
+    /// included. Dropping the senders closes the channels, which ends the
+    /// socket tasks.
+    pub async fn close_user(&self, user_id: Uuid) {
+        let mut conns = self.connections.lock().await;
+        conns.remove(&user_id);
+    }
 }
 
 pub type SharedHub = Arc<Hub>;

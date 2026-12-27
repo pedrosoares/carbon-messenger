@@ -98,6 +98,15 @@ pub enum Command {
         user_id: Uuid,
         role_ids: Vec<Uuid>,
     },
+    /// Add or remove the caller's reaction to a message.
+    ToggleReaction {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        emoji: String,
+        /// `true` to add the reaction, `false` to remove it.
+        add: bool,
+    },
 }
 
 /// Background -> UI.
@@ -241,14 +250,14 @@ async fn background(
                     }
                     WsEvent::Event(event) => {
                         // Keep the catch-up watermark fresh from live events too.
-                        if let ServerEvent::MessageCreated { channel_id, message, .. } = &event {
+                        if let ServerEvent::MessageCreated { channel_id, message, .. } = &*event {
                             if Some(*channel_id) == state.current_channel
                                 && message.id > state.last_message_id
                             {
                                 state.last_message_id = message.id;
                             }
                         }
-                        send(Event::Live(event));
+                        send(Event::Live(*event));
                     }
                     WsEvent::Disconnected => send(Event::WsDisconnected),
                 }
@@ -259,7 +268,7 @@ async fn background(
 
 enum WsEvent {
     Ready,
-    Event(ServerEvent),
+    Event(Box<ServerEvent>),
     Disconnected,
 }
 
@@ -647,6 +656,36 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::ToggleReaction {
+            server_id,
+            channel_id,
+            message_id,
+            emoji,
+            add,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!(
+                "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}/reactions/{}",
+                urlencode(&emoji)
+            );
+            let result = if add {
+                put_json::<_, ()>(
+                    &state.http,
+                    &state.base_url,
+                    &path,
+                    &serde_json::Value::Null,
+                    Some(&token),
+                )
+                .await
+            } else {
+                delete_json(&state.http, &state.base_url, &path, Some(&token)).await
+            };
+            if let Err(e) = result {
+                send(Event::Error(e));
+            }
+        }
         Command::SetMemberRoles {
             server_id,
             user_id,
@@ -673,6 +712,20 @@ async fn handle_command(
             }
         }
     }
+}
+
+/// Percent-encode a string for use in a URL path segment.
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 async fn finish_auth(
@@ -797,7 +850,7 @@ async fn stream_ws(
         match msg {
             Ok(tungstenite::Message::Text(text)) => {
                 if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
-                    let _ = evt_tx.send(WsEvent::Event(event));
+                    let _ = evt_tx.send(WsEvent::Event(Box::new(event)));
                 }
             }
             Ok(tungstenite::Message::Close(_)) => break,

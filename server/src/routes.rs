@@ -1,6 +1,8 @@
 //! REST API. Every handler authenticates through the `AuthUser` extractor and
 //! authorizes through [`crate::permissions::check`].
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -10,7 +12,7 @@ use axum::{
 use carbonis_protocol::{
     AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateRoleRequest,
     CreateServerRequest, Invite, LoginRequest, Member, Message, MessagesResponse, Permissions,
-    RegisterRequest, ReplyReference, Role, SendMessageRequest, Server, ServerDetail,
+    Reaction, RegisterRequest, ReplyReference, Role, SendMessageRequest, Server, ServerDetail,
     SetMemberRolesRequest, UpdateRoleRequest, User,
 };
 use sqlx::Row;
@@ -37,6 +39,10 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/channels/{channel_id}/messages",
             get(list_messages).post(send_message),
         )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/messages/{message_id}/reactions/{emoji}",
+            put(add_reaction).delete(remove_reaction),
+        )
         .route("/api/servers/{id}/invites", post(create_invite))
         .route("/api/servers/{id}/roles", get(list_roles).post(create_role))
         .route(
@@ -50,7 +56,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/invites/{code}", get(invite_preview))
         .route("/api/invites/{code}/join", post(join_by_invite))
         .route("/api/ws", get(ws::ws_handler))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(crate::bots::router(state))
 }
 
 // ---------------------------------------------------------------------------
@@ -66,7 +73,7 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
     })
 }
 
-fn uuid_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Uuid> {
+pub(crate) fn uuid_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Uuid> {
     let s: String = row.try_get(column).map_err(AppError::Internal)?;
     Uuid::parse_str(&s)
         .map_err(|_| AppError::Internal(sqlx::Error::Protocol(format!("bad uuid in {column}"))))
@@ -148,6 +155,7 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
         content: row.try_get("content").map_err(AppError::Internal)?,
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
         reply_to: reply,
+        reactions: Vec::new(),
     })
 }
 
@@ -157,13 +165,14 @@ fn row_to_member(row: &sqlx::sqlite::SqliteRow, role_ids: Vec<Uuid>) -> Result<M
         username: row.try_get("username").map_err(AppError::Internal)?,
         joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
         role_ids,
+        is_bot: row.try_get("is_bot").map_err(AppError::Internal)?,
     })
 }
 
 /// All members of a server with their assigned roles, ordered by join time.
 async fn members_with_roles(state: &AppState, server_id: Uuid) -> Result<Vec<Member>> {
     let member_rows = sqlx::query(
-        "SELECT m.user_id, m.joined_at, u.username FROM server_members m
+        "SELECT m.user_id, m.joined_at, u.username, u.is_bot FROM server_members m
          JOIN users u ON u.id = m.user_id
          WHERE m.server_id = ?
          ORDER BY m.joined_at",
@@ -232,7 +241,7 @@ fn default_username(email: &str) -> String {
     }
 }
 
-fn clean_name(name: &str) -> Option<String> {
+pub(crate) fn clean_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 {
         return None;
@@ -585,6 +594,7 @@ async fn list_messages(
         for row in &rows {
             messages.push(row_to_message(row)?);
         }
+        attach_reactions(&state, &mut messages).await?;
         return Ok(Json(MessagesResponse {
             messages,
             has_more: false,
@@ -621,6 +631,7 @@ async fn list_messages(
         .map(row_to_message)
         .collect::<Result<_>>()?;
     messages.reverse(); // oldest first
+    attach_reactions(&state, &mut messages).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 
@@ -700,6 +711,7 @@ async fn send_message(
         content: content.to_string(),
         created_at: now,
         reply_to: reply,
+        reactions: Vec::new(),
     };
 
     // Live fan-out to every member of the server. Membership was just checked
@@ -719,6 +731,189 @@ async fn send_message(
         .await;
 
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+// ---------------------------------------------------------------------------
+// reactions
+// ---------------------------------------------------------------------------
+
+/// A reaction emoji must be a short, non-empty run of printable Unicode.
+fn valid_emoji(emoji: &str) -> bool {
+    !emoji.is_empty() && emoji.chars().count() <= 8 && emoji.chars().all(|c| !c.is_control())
+}
+
+/// Load the reactions for the given messages and attach them in place.
+async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT message_id, emoji, user_id FROM message_reactions
+         WHERE message_id IN ({placeholders}) ORDER BY created_at, rowid"
+    );
+    let mut q = sqlx::query(&sql);
+    for id in &ids {
+        q = q.bind(id);
+    }
+    let rows = q.fetch_all(&state.db).await?;
+    let mut map: HashMap<i64, Vec<Reaction>> = HashMap::new();
+    for row in &rows {
+        let message_id: i64 = row.try_get("message_id").map_err(AppError::Internal)?;
+        let emoji: String = row.try_get("emoji").map_err(AppError::Internal)?;
+        let user_id: String = row.try_get("user_id").map_err(AppError::Internal)?;
+        let entry = map.entry(message_id).or_default();
+        if let Some(react) = entry.iter_mut().find(|react| react.emoji == emoji) {
+            react.count += 1;
+            if let Ok(uid) = Uuid::parse_str(&user_id) {
+                react.user_ids.push(uid);
+            }
+        } else {
+            entry.push(Reaction {
+                emoji,
+                count: 1,
+                user_ids: Uuid::parse_str(&user_id).into_iter().collect(),
+            });
+        }
+    }
+    for m in messages.iter_mut() {
+        if let Some(reacts) = map.remove(&m.id) {
+            m.reactions = reacts;
+        }
+    }
+    Ok(())
+}
+
+async fn add_reaction(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id, message_id, emoji)): Path<(String, String, i64, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    // Anyone who can view the channel may react to its messages.
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    if !valid_emoji(&emoji) {
+        return Err(AppError::BadRequest("invalid emoji".into()));
+    }
+    // The message must exist in this channel.
+    let exists: Option<i64> =
+        sqlx::query("SELECT id FROM messages WHERE id = ? AND channel_id = ?")
+            .bind(message_id)
+            .bind(channel_id.to_string())
+            .fetch_optional(&state.db)
+            .await?
+            .map(|_| 1);
+    if exists.is_none() {
+        return Err(AppError::NotFound);
+    }
+    // A user cannot add the same emoji twice to one message.
+    let already = sqlx::query(
+        "SELECT 1 FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
+    )
+    .bind(message_id)
+    .bind(user.id.to_string())
+    .bind(&emoji)
+    .fetch_optional(&state.db)
+    .await?;
+    if already.is_some() {
+        return Err(AppError::Conflict("already reacted with this emoji".into()));
+    }
+    sqlx::query(
+        "INSERT INTO message_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(message_id)
+    .bind(user.id.to_string())
+    .bind(&emoji)
+    .bind(now_ms())
+    .execute(&state.db)
+    .await?;
+    broadcast_reactions(&state, server_id, channel_id, message_id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn remove_reaction(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id, message_id, emoji)): Path<(String, String, i64, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    if !valid_emoji(&emoji) {
+        return Err(AppError::BadRequest("invalid emoji".into()));
+    }
+    let deleted = sqlx::query(
+        "DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
+    )
+    .bind(message_id)
+    .bind(user.id.to_string())
+    .bind(&emoji)
+    .execute(&state.db)
+    .await?
+    .rows_affected();
+    if deleted == 0 {
+        return Err(AppError::NotFound);
+    }
+    broadcast_reactions(&state, server_id, channel_id, message_id).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Recompute one message's reactions and push them to every member.
+async fn broadcast_reactions(state: &AppState, server_id: Uuid, channel_id: Uuid, message_id: i64) {
+    let rows = sqlx::query(
+        "SELECT emoji, user_id FROM message_reactions WHERE message_id = ? ORDER BY created_at, rowid",
+    )
+    .bind(message_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let mut reactions: Vec<Reaction> = Vec::new();
+    for row in &rows {
+        let emoji: String = row.try_get("emoji").unwrap_or_default();
+        let user_id: String = row.try_get("user_id").unwrap_or_default();
+        if let Some(react) = reactions.iter_mut().find(|react| react.emoji == emoji) {
+            react.count += 1;
+            if let Ok(uid) = Uuid::parse_str(&user_id) {
+                react.user_ids.push(uid);
+            }
+        } else {
+            reactions.push(Reaction {
+                emoji,
+                count: 1,
+                user_ids: Uuid::parse_str(&user_id).into_iter().collect(),
+            });
+        }
+    }
+    let member_ids = permissions::member_ids(state, server_id).await;
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &member_ids,
+            carbonis_protocol::ServerEvent::MessageReactionsUpdated {
+                server_id,
+                channel_id,
+                message_id,
+                reactions,
+            },
+        )
+        .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1190,6 +1385,7 @@ async fn join_by_invite(
         username: user.username.clone(),
         joined_at: now_ms(),
         role_ids: Vec::new(),
+        is_bot: false,
     };
     let member_ids: Vec<Uuid> = members.iter().map(|m| m.user_id).collect();
     state
@@ -1209,6 +1405,6 @@ async fn join_by_invite(
     }))
 }
 
-fn parse_uuid(s: &str) -> Result<Uuid> {
+pub(crate) fn parse_uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|_| AppError::NotFound)
 }

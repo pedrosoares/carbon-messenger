@@ -714,6 +714,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbonis-sample-bot"
+version = "0.1.0"
+dependencies = [
+ "carbonis-protocol",
+ "futures-util",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.28.0",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "carbonis-server"
 version = "0.1.0"
 dependencies = [

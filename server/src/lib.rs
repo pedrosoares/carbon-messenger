@@ -2,6 +2,7 @@
 //! permission checks. The binary in `main.rs` wires this up and listens.
 
 pub mod auth;
+pub mod bots;
 pub mod error;
 pub mod permissions;
 pub mod routes;
