@@ -308,6 +308,10 @@ impl App {
     fn reset_to_auth(&mut self) {
         self.user = None;
         self.screen = Screen::Auth;
+        // Drop the stored session so a restart after sign-out shows a clean
+        // sign-in screen instead of restoring the now-deleted token.
+        self.session.clear_token();
+        self.session.save();
         self.servers.clear();
         self.current_server = None;
         self.channels.clear();
