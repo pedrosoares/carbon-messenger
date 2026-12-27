@@ -98,6 +98,15 @@ pub enum Command {
         user_id: Uuid,
         role_ids: Vec<Uuid>,
     },
+    /// Add or remove the caller's reaction to a message.
+    ToggleReaction {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        emoji: String,
+        /// `true` to add the reaction, `false` to remove it.
+        add: bool,
+    },
 }
 
 /// Background -> UI.
@@ -647,6 +656,36 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::ToggleReaction {
+            server_id,
+            channel_id,
+            message_id,
+            emoji,
+            add,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!(
+                "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}/reactions/{}",
+                urlencode(&emoji)
+            );
+            let result = if add {
+                put_json::<_, ()>(
+                    &state.http,
+                    &state.base_url,
+                    &path,
+                    &serde_json::Value::Null,
+                    Some(&token),
+                )
+                .await
+            } else {
+                delete_json(&state.http, &state.base_url, &path, Some(&token)).await
+            };
+            if let Err(e) = result {
+                send(Event::Error(e));
+            }
+        }
         Command::SetMemberRoles {
             server_id,
             user_id,
@@ -673,6 +712,20 @@ async fn handle_command(
             }
         }
     }
+}
+
+/// Percent-encode a string for use in a URL path segment.
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 async fn finish_auth(
