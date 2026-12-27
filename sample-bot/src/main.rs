@@ -108,6 +108,7 @@ async fn reply(
     let url = format!("{base_url}/api/servers/{server_id}/channels/{channel_id}/messages");
     let body = SendMessageRequest {
         content: format!("echo: {}", message.content),
+        reply_to: None,
     };
     let response = http
         .post(&url)

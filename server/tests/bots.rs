@@ -317,6 +317,7 @@ async fn bot_receives_message_and_replies() {
         .bearer_auth(&alice.token)
         .json(&SendMessageRequest {
             content: "hello bot".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -344,6 +345,7 @@ async fn bot_receives_message_and_replies() {
         .bearer_auth(&token)
         .json(&SendMessageRequest {
             content: "hello human".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -415,6 +417,7 @@ async fn bot_is_limited_by_its_roles() {
         .bearer_auth(&token)
         .json(&SendMessageRequest {
             content: "sneaky".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -471,6 +474,7 @@ async fn bot_is_limited_by_its_roles() {
         .bearer_auth(&token)
         .json(&SendMessageRequest {
             content: "allowed".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -491,6 +495,7 @@ async fn bot_is_limited_by_its_roles() {
         .bearer_auth(&alice.token)
         .json(&SendMessageRequest {
             content: "not for you".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -504,6 +509,7 @@ async fn bot_is_limited_by_its_roles() {
         .bearer_auth(&alice.token)
         .json(&SendMessageRequest {
             content: "for you".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -628,6 +634,7 @@ async fn reset_token_disconnects_old_token() {
         .bearer_auth(&new_token)
         .json(&SendMessageRequest {
             content: "still here".into(),
+            reply_to: None,
         })
         .send()
         .await
