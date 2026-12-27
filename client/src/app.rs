@@ -23,6 +23,18 @@ use crate::net::{self, Command, Event, NetHandle};
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
 const BRAND_ON: Color32 = Color32::from_rgb(0x00, 0x38, 0x2C);
 
+/// The timeout the dialog offers first: ten minutes.
+const DEFAULT_TIMEOUT_SECS: i64 = 10 * 60;
+
+/// The durations the timeout dialog offers, as (label, seconds).
+const TIMEOUT_PRESETS: &[(&str, i64)] = &[
+    ("10 minutes", 10 * 60),
+    ("1 hour", 60 * 60),
+    ("8 hours", 8 * 60 * 60),
+    ("1 day", 24 * 60 * 60),
+    ("7 days", 7 * 24 * 60 * 60),
+];
+
 /// The emoji offered by the reaction picker.
 const EMOJI_PICKER: &[&str] = &[
     "\u{1f44d}",
@@ -239,6 +251,12 @@ pub struct App {
     /// The role awaiting confirmation before deletion.
     confirm_delete_role: Option<Uuid>,
 
+    // moderation: timeouts
+    /// The member whose timeout is being chosen in the dialog.
+    timeout_target: Option<Uuid>,
+    /// The duration picked in the timeout dialog, in seconds.
+    timeout_duration_secs: i64,
+
     // status
     ws_connected: bool,
     toasts: Toasts<()>,
@@ -304,6 +322,8 @@ impl App {
             show_invite: false,
             invite: None,
             confirm_delete_role: None,
+            timeout_target: None,
+            timeout_duration_secs: DEFAULT_TIMEOUT_SECS,
             ws_connected: false,
             toasts: Toasts::default(),
         }
@@ -472,6 +492,27 @@ impl App {
                 if in_current {
                     if let Some(member) = self.members.iter_mut().find(|m| m.user_id == user_id) {
                         member.role_ids = role_ids;
+                    }
+                }
+            }
+            // A member was timed out: record until when so the member list can
+            // show it and the timed-out member knows they are muted.
+            ServerEvent::MemberTimedOut {
+                server_id,
+                user_id,
+                expires_at,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    if let Some(member) = self.members.iter_mut().find(|m| m.user_id == user_id) {
+                        member.timeout_until = Some(expires_at);
+                    }
+                }
+            }
+            // A member's timeout was removed early: clear it.
+            ServerEvent::MemberTimeoutRemoved { server_id, user_id } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    if let Some(member) = self.members.iter_mut().find(|m| m.user_id == user_id) {
+                        member.timeout_until = None;
                     }
                 }
             }
@@ -708,6 +749,41 @@ impl App {
     /// keeps the 403s the server returns out of the interface.
     fn can_manage_roles(&self) -> bool {
         self.my_permissions().implies(Permissions::MANAGE_ROLES)
+    }
+
+    /// Whether the caller may time out `member`.
+    ///
+    /// Mirrors the server's rule: the caller needs the timeout permission and
+    /// must outrank the target, who must not be the owner. The server decides
+    /// for real; this only keeps the interface honest.
+    fn can_timeout(&self, member: &Member) -> bool {
+        let Some(user) = &self.user else {
+            return false;
+        };
+        if member.user_id == user.id {
+            return false;
+        }
+        if !self.my_permissions().implies(Permissions::TIMEOUT_MEMBERS) {
+            return false;
+        }
+        let Some(server) = &self.current_server else {
+            return false;
+        };
+        // The owner is untouchable, even by another owner.
+        if member.user_id == server.owner_id {
+            return false;
+        }
+        if server.owner_id == user.id {
+            return true;
+        }
+        let theirs = self
+            .roles
+            .iter()
+            .filter(|r| member.role_ids.contains(&r.id))
+            .map(|r| r.position)
+            .max()
+            .unwrap_or(i64::MIN);
+        theirs < self.my_highest_position()
     }
 
     /// Whether the caller may create and edit events on the current server.
@@ -1160,8 +1236,13 @@ impl App {
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.username.cmp(&b.1.username)));
 
         let me = self.user.as_ref().map(|u| u.id);
+        // Which member's moderation action was clicked, if any. Collected here
+        // and applied after the loop, because the row closures borrow `self`.
+        let mut action: Option<(Uuid, bool)> = None;
         for (_position, member) in &ranked {
             let roles = self.role_names_for(member);
+            let timed_out = member.timeout_until.is_some();
+            let can_timeout = self.can_timeout(member);
             ui.horizontal_top(|ui| {
                 avatar_circle(
                     ui,
@@ -1186,6 +1267,16 @@ impl App {
                             ));
                         }
                     });
+                    // A timed-out member is marked, and told until when the
+                    // mute lifts. The server enforces it; this only tells the
+                    // member (and moderators) what is going on.
+                    if let Some(until) = member.timeout_until {
+                        ui.label(
+                            RichText::new(format!("TIMED OUT until {}", format_time(until)))
+                                .small()
+                                .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                        );
+                    }
                     if roles.is_empty() {
                         ui.label(RichText::new("no roles").small().weak());
                     } else {
@@ -1202,8 +1293,43 @@ impl App {
                         }
                     }
                 });
+                // Moderators get one affordance per member they may act on:
+                // start a timeout, or end the running one early.
+                if can_timeout {
+                    let label = if timed_out { "End" } else { "Mute" };
+                    if ui
+                        .small_button(
+                            RichText::new(label).color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                        )
+                        .on_hover_text(if timed_out {
+                            "End this member's timeout early"
+                        } else {
+                            "Time this member out"
+                        })
+                        .clicked()
+                    {
+                        action = Some((member.user_id, timed_out));
+                    }
+                }
             });
             ui.add_space(6.0);
+        }
+
+        // Apply the moderation action chosen above.
+        if let Some((user_id, timed_out)) = action {
+            if timed_out {
+                self.net.send(Command::RemoveTimeout {
+                    server_id: self
+                        .current_server
+                        .as_ref()
+                        .map(|s| s.id)
+                        .unwrap_or_default(),
+                    user_id,
+                });
+            } else {
+                self.timeout_target = Some(user_id);
+                self.timeout_duration_secs = DEFAULT_TIMEOUT_SECS;
+            }
         }
     }
 
@@ -2055,6 +2181,72 @@ impl App {
             }
         }
 
+        // Choosing how long to time a member out for.
+        if self.timeout_target.is_some() {
+            let name = self
+                .members
+                .iter()
+                .find(|m| Some(m.user_id) == self.timeout_target)
+                .map(|m| m.username.clone())
+                .unwrap_or_else(|| "this member".into());
+            let mut open = true;
+            let chosen = Dialog::new(&mut open, format!("Time out {name}"))
+                .message(
+                    "They can read the server but cannot post, react or speak until the timeout ends.",
+                )
+                .action("Time out", ())
+                .cancel("Never mind")
+                .show_with(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, secs) in TIMEOUT_PRESETS {
+                            let button = if self.timeout_duration_secs == *secs {
+                                Button::filled(*label)
+                            } else {
+                                Button::tonal(*label)
+                            };
+                            if ui.add(button).clicked() {
+                                self.timeout_duration_secs = *secs;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Minutes:");
+                        let mut minutes = self.timeout_duration_secs.div_euclid(60).to_string();
+                        let field = TextField::new(&mut minutes, "").hint("10");
+                        if ui.add(field).changed() {
+                            self.timeout_duration_secs = minutes
+                                .trim()
+                                .parse::<i64>()
+                                .map(|m| m.saturating_mul(60))
+                                .unwrap_or(DEFAULT_TIMEOUT_SECS);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format_duration(self.timeout_duration_secs))
+                            .small()
+                            .weak(),
+                    );
+                });
+            // Only close on an answer: `chosen` is `None` on every frame the
+            // dialog is simply still open.
+            if chosen.is_some() {
+                if let (Some(server), Some(target)) =
+                    (self.current_server.as_ref(), self.timeout_target)
+                {
+                    self.net.send(Command::TimeoutMember {
+                        server_id: server.id,
+                        user_id: target,
+                        duration_secs: self.timeout_duration_secs,
+                    });
+                }
+                self.timeout_target = None;
+            } else if !open {
+                self.timeout_target = None;
+            }
+        }
+
         // Create a channel.
         let mut channel = self.show_create_channel;
         let chosen = Dialog::new(&mut channel, "Create a channel")
@@ -2504,6 +2696,29 @@ fn initials(name: &str) -> String {
         out.push('?');
     }
     out
+}
+
+/// Format a duration in seconds the way the timeout dialog shows it.
+fn format_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let minutes = (secs % 3_600) / 60;
+    let rest = secs % 60;
+    let mut parts: Vec<String> = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if rest > 0 || parts.is_empty() {
+        parts.push(format!("{rest}s"));
+    }
+    parts.join(" ")
 }
 
 /// Format a Unix-millisecond timestamp as local HH:MM.

@@ -297,6 +297,10 @@ pub struct Member {
     /// Whether this member is a bot. Bots are ordinary members for
     /// permissions; the flag is only for display.
     pub is_bot: bool,
+    /// Unix milliseconds when this member's timeout ends, or `None` when
+    /// they are not timed out. Only present while the timeout is active.
+    #[serde(default)]
+    pub timeout_until: Option<i64>,
 }
 
 /// Everything the client needs to show one server: its metadata, channels and
@@ -391,6 +395,21 @@ pub struct SetMemberRolesRequest {
     /// The roles to assign to the member, replacing all of its current ones.
     /// `@everyone` always applies and is not listed here.
     pub role_ids: Vec<Uuid>,
+}
+
+/// The body for timing a member out.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TimeoutMemberRequest {
+    /// How long the timeout lasts, in seconds. Between 1 and 28 days.
+    pub duration_secs: i64,
+}
+
+/// An active timeout on a member: until when it runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemberTimeout {
+    pub user_id: Uuid,
+    /// Unix milliseconds when the timeout ends.
+    pub expires_at: i64,
 }
 
 /// The body for creating a bot.
@@ -506,6 +525,20 @@ pub enum ServerEvent {
         server_id: Uuid,
         user_id: Uuid,
         role_ids: Vec<Uuid>,
+    },
+    /// A member was timed out. Sent to every member of the server; the
+    /// timed-out member sees until when the timeout runs.
+    MemberTimedOut {
+        server_id: Uuid,
+        user_id: Uuid,
+        /// Unix milliseconds when the timeout ends.
+        expires_at: i64,
+    },
+    /// A member's timeout was removed early. Sent to every member of the
+    /// server.
+    MemberTimeoutRemoved {
+        server_id: Uuid,
+        user_id: Uuid,
     },
     /// A channel's per-role permission overrides changed. Sent to every member
     /// of the server: members' abilities in that channel change with it, and a

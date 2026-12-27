@@ -11,10 +11,10 @@ use axum::{
 };
 use carbonis_protocol::{
     AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateEventRequest,
-    CreateRoleRequest, CreateServerRequest, Invite, LoginRequest, Member, Message,
+    CreateRoleRequest, CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message,
     MessagesResponse, Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
     SendMessageRequest, Server, ServerDetail, SetInterestRequest, SetMemberRolesRequest,
-    UpdateEventRequest, UpdateRoleRequest, User,
+    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -65,6 +65,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/servers/{id}/members/{user_id}/roles",
             put(set_member_roles),
+        )
+        .route(
+            "/api/servers/{id}/members/{user_id}/timeout",
+            post(timeout_member).delete(remove_timeout),
         )
         .route("/api/invites/{code}", get(invite_preview))
         .route("/api/invites/{code}/join", post(join_by_invite))
@@ -179,17 +183,31 @@ fn row_to_member(row: &sqlx::sqlite::SqliteRow, role_ids: Vec<Uuid>) -> Result<M
         joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
         role_ids,
         is_bot: row.try_get("is_bot").map_err(AppError::Internal)?,
+        // The `timeout_until` column is only present when the member query
+        // LEFT JOINs `member_timeouts`; default to `None` otherwise.
+        timeout_until: row
+            .try_get::<Option<i64>, _>("timeout_until")
+            .unwrap_or(None),
     })
 }
 
 /// All members of a server with their assigned roles, ordered by join time.
+///
+/// A member's active timeout (if any) is attached as `timeout_until`, so the
+/// client can show until when a timed-out member is muted.
 async fn members_with_roles(state: &AppState, server_id: Uuid) -> Result<Vec<Member>> {
+    let now = now_ms();
     let member_rows = sqlx::query(
-        "SELECT m.user_id, m.joined_at, u.username, u.is_bot FROM server_members m
+        "SELECT m.user_id, m.joined_at, u.username, u.is_bot,
+                mt.expires_at AS timeout_until
+         FROM server_members m
          JOIN users u ON u.id = m.user_id
+         LEFT JOIN member_timeouts mt
+           ON mt.server_id = m.server_id AND mt.user_id = m.user_id AND mt.expires_at > ?
          WHERE m.server_id = ?
          ORDER BY m.joined_at",
     )
+    .bind(now)
     .bind(server_id.to_string())
     .fetch_all(&state.db)
     .await?;
@@ -666,6 +684,8 @@ async fn send_message(
         Some(channel_id),
     )
     .await?;
+    // A timed-out member can read but cannot post (ticket #7).
+    permissions::require_not_timed_out(&state, user.id, server_id).await?;
 
     let content = body.content.trim();
     if content.is_empty() || content.len() > MAX_MESSAGE_LEN {
@@ -814,6 +834,8 @@ async fn add_reaction(
         Some(channel_id),
     )
     .await?;
+    // A timed-out member cannot react (ticket #7).
+    permissions::require_not_timed_out(&state, user.id, server_id).await?;
     if !valid_emoji(&emoji) {
         return Err(AppError::BadRequest("invalid emoji".into()));
     }
@@ -868,6 +890,8 @@ async fn remove_reaction(
         Some(channel_id),
     )
     .await?;
+    // A timed-out member cannot react (ticket #7).
+    permissions::require_not_timed_out(&state, user.id, server_id).await?;
     if !valid_emoji(&emoji) {
         return Err(AppError::BadRequest("invalid emoji".into()));
     }
@@ -1263,6 +1287,119 @@ async fn set_member_roles(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---------------------------------------------------------------------------
+// moderation: timeouts
+// ---------------------------------------------------------------------------
+
+/// The longest a timeout may last: 28 days, in seconds.
+const MAX_TIMEOUT_SECS: i64 = 28 * 24 * 60 * 60;
+
+/// Time out a member for a chosen duration.
+///
+/// The actor must hold `TimeoutMembers` and outrank the target (enforced by
+/// [`permissions::require_can_timeout`]). The timeout is stored with an
+/// absolute expiry; the member can read but cannot post, react or speak until
+/// it passes, and the row is simply ignored once it does.
+async fn timeout_member(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(String, String)>,
+    Json(body): Json<TimeoutMemberRequest>,
+) -> Result<Json<MemberTimeout>> {
+    let server_id = parse_uuid(&id)?;
+    let target_id = parse_uuid(&target_id)?;
+    permissions::require_can_timeout(&state, user.id, server_id, target_id).await?;
+
+    if body.duration_secs < 1 || body.duration_secs > MAX_TIMEOUT_SECS {
+        return Err(AppError::BadRequest(format!(
+            "duration must be between 1 second and {MAX_TIMEOUT_SECS} seconds"
+        )));
+    }
+
+    // The target must be a member of the server.
+    sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    let now = now_ms();
+    let expires_at = now + body.duration_secs * 1000;
+    sqlx::query(
+        "INSERT INTO member_timeouts (server_id, user_id, expires_at, actor_id, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (server_id, user_id) DO UPDATE SET
+           expires_at = excluded.expires_at,
+           actor_id = excluded.actor_id,
+           created_at = excluded.created_at",
+    )
+    .bind(server_id.to_string())
+    .bind(target_id.to_string())
+    .bind(expires_at)
+    .bind(user.id.to_string())
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    // Tell everyone the member is muted until `expires_at`.
+    let member_ids = permissions::member_ids(&state, server_id).await;
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &member_ids,
+            carbonis_protocol::ServerEvent::MemberTimedOut {
+                server_id,
+                user_id: target_id,
+                expires_at,
+            },
+        )
+        .await;
+
+    Ok(Json(MemberTimeout {
+        user_id: target_id,
+        expires_at,
+    }))
+}
+
+/// Remove a member's timeout early.
+///
+/// The actor must hold `TimeoutMembers` and outrank the target. Removing a
+/// timeout that is not active is a no-op that still returns success, so the
+/// client does not need to track whether one is running.
+async fn remove_timeout(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let target_id = parse_uuid(&target_id)?;
+    permissions::require_can_timeout(&state, user.id, server_id, target_id).await?;
+
+    sqlx::query("DELETE FROM member_timeouts WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .execute(&state.db)
+        .await?;
+
+    // Tell everyone the member is no longer muted.
+    let member_ids = permissions::member_ids(&state, server_id).await;
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &member_ids,
+            carbonis_protocol::ServerEvent::MemberTimeoutRemoved {
+                server_id,
+                user_id: target_id,
+            },
+        )
+        .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Push a role event to every member of the server.
 async fn broadcast_role(state: &AppState, server_id: Uuid, event: carbonis_protocol::ServerEvent) {
     let member_ids = permissions::member_ids(state, server_id).await;
@@ -1399,6 +1536,8 @@ async fn join_by_invite(
         joined_at: now_ms(),
         role_ids: Vec::new(),
         is_bot: false,
+        // A member who just joined cannot be timed out yet.
+        timeout_until: None,
     };
     let member_ids: Vec<Uuid> = members.iter().map(|m| m.user_id).collect();
     state
