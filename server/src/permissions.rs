@@ -195,11 +195,7 @@ pub async fn check(
 
 /// The roles whose overrides apply to `user_id` on `server_id`: the managed
 /// `@everyone` role plus the roles assigned to the member.
-pub async fn applicable_role_ids(
-    state: &AppState,
-    server_id: Uuid,
-    user_id: Uuid,
-) -> Vec<Uuid> {
+pub async fn applicable_role_ids(state: &AppState, server_id: Uuid, user_id: Uuid) -> Vec<Uuid> {
     sqlx::query(
         "SELECT r.id FROM roles r
          LEFT JOIN member_roles mr
@@ -216,12 +212,11 @@ pub async fn applicable_role_ids(
 
 /// Every override stored on one channel.
 pub async fn channel_overrides(state: &AppState, channel_id: Uuid) -> Result<Vec<ChannelOverride>> {
-    let rows = sqlx::query(
-        "SELECT role_id, allow, deny FROM channel_role_overrides WHERE channel_id = ?",
-    )
-    .bind(channel_id.to_string())
-    .fetch_all(&state.db)
-    .await?;
+    let rows =
+        sqlx::query("SELECT role_id, allow, deny FROM channel_role_overrides WHERE channel_id = ?")
+            .bind(channel_id.to_string())
+            .fetch_all(&state.db)
+            .await?;
 
     let mut out = Vec::with_capacity(rows.len() * CHANNEL_PERMISSION_BITS.len());
     for row in &rows {
@@ -334,43 +329,48 @@ pub async fn members_with_permission(
         .await
         .ok()
         .flatten()
-        .and_then(|row| {
-            Uuid::parse_str(&row.try_get::<String, _>("owner_id").ok()?).ok()
-        });
+        .and_then(|row| Uuid::parse_str(&row.try_get::<String, _>("owner_id").ok()?).ok());
 
-    let roles: Vec<(Uuid, Permissions, bool)> = sqlx::query("SELECT id, permissions, managed FROM roles WHERE server_id = ?")
-        .bind(server_id.to_string())
-        .fetch_all(&state.db)
-        .await
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let id = Uuid::parse_str(&row.try_get::<String, _>("id").ok()?).ok()?;
-                    let permissions = Permissions(row.try_get::<i64, _>("permissions").unwrap_or(0) as u64);
-                    let managed = row.try_get::<i64, _>("managed").unwrap_or(0) != 0;
-                    Some((id, permissions, managed))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let roles: Vec<(Uuid, Permissions, bool)> =
+        sqlx::query("SELECT id, permissions, managed FROM roles WHERE server_id = ?")
+            .bind(server_id.to_string())
+            .fetch_all(&state.db)
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let id = Uuid::parse_str(&row.try_get::<String, _>("id").ok()?).ok()?;
+                        let permissions =
+                            Permissions(row.try_get::<i64, _>("permissions").unwrap_or(0) as u64);
+                        let managed = row.try_get::<i64, _>("managed").unwrap_or(0) != 0;
+                        Some((id, permissions, managed))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
-    let assignments: Vec<(Uuid, Uuid)> = sqlx::query("SELECT user_id, role_id FROM member_roles WHERE server_id = ?")
-        .bind(server_id.to_string())
-        .fetch_all(&state.db)
-        .await
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let user_id = Uuid::parse_str(&row.try_get::<String, _>("user_id").ok()?).ok()?;
-                    let role_id = Uuid::parse_str(&row.try_get::<String, _>("role_id").ok()?).ok()?;
-                    Some((user_id, role_id))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let assignments: Vec<(Uuid, Uuid)> =
+        sqlx::query("SELECT user_id, role_id FROM member_roles WHERE server_id = ?")
+            .bind(server_id.to_string())
+            .fetch_all(&state.db)
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let user_id =
+                            Uuid::parse_str(&row.try_get::<String, _>("user_id").ok()?).ok()?;
+                        let role_id =
+                            Uuid::parse_str(&row.try_get::<String, _>("role_id").ok()?).ok()?;
+                        Some((user_id, role_id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
     let members = member_ids(state, server_id).await;
-    let overrides = channel_overrides(state, channel_id).await.unwrap_or_default();
+    let overrides = channel_overrides(state, channel_id)
+        .await
+        .unwrap_or_default();
 
     members
         .into_iter()
