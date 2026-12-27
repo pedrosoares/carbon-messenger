@@ -169,7 +169,12 @@ impl App {
             }
             Event::Error(msg) => {
                 self.busy = false;
-                self.toasts.add(Toast::new(msg));
+                if self.screen == Screen::Auth {
+                    // The auth screen has no toast layer; show it inline.
+                    self.auth_error = Some(msg);
+                } else {
+                    self.toasts.add(Toast::new(msg));
+                }
             }
             Event::Servers(list) => {
                 self.servers = list;
