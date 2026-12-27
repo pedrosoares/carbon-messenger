@@ -265,6 +265,23 @@ impl App {
                     self.members.push(member);
                 }
             }
+            ServerEvent::MemberRolesUpdated {
+                server_id,
+                user_id,
+                role_ids,
+            } => {
+                let in_current = self.current_server.as_ref().map(|s| s.id) == Some(server_id);
+                if in_current {
+                    if let Some(member) = self.members.iter_mut().find(|m| m.user_id == user_id) {
+                        member.role_ids = role_ids;
+                    }
+                }
+            }
+            // Role changes are enforced server-side; the member list above
+            // already reflects them through MemberRolesUpdated.
+            ServerEvent::RoleCreated { .. }
+            | ServerEvent::RoleUpdated { .. }
+            | ServerEvent::RoleDeleted { .. } => {}
             ServerEvent::MessageDeleted { .. } | ServerEvent::Ready => {}
         }
     }

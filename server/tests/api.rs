@@ -894,6 +894,601 @@ async fn history_is_paginated() {
     server.stop().await;
 }
 
+// ---------------------------------------------------------------------------
+// FR-2: roles — create, edit, order, delete, assign, persist
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn owner_manages_roles_and_they_persist() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db");
+    let db_str = db_path.to_str().unwrap().to_string();
+
+    let role_id;
+    // First run: the owner creates, edits, orders and deletes roles.
+    {
+        let server = TestServer::start(&db_str).await;
+        let alice = register(&server, "alice@example.com", "password123").await;
+        let client = reqwest::Client::new();
+        let srv: Server = client
+            .post(server.url("/api/servers"))
+            .bearer_auth(&alice.token)
+            .json(&CreateServerRequest {
+                name: "Roles".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // Every server starts with the managed @everyone role.
+        let detail: ServerDetail = client
+            .get(server.url(&format!("/api/servers/{}", srv.id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail.roles.len(), 1);
+        assert_eq!(detail.roles[0].name, "@everyone");
+        assert!(detail.roles[0].managed);
+        assert!(detail.roles[0]
+            .permissions
+            .contains(carbonis_protocol::Permissions::POST_MESSAGE));
+
+        // The owner creates a role with server-wide permissions.
+        let resp = client
+            .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+            .bearer_auth(&alice.token)
+            .json(&carbonis_protocol::CreateRoleRequest {
+                name: "Moderator".into(),
+                permissions: Some(
+                    carbonis_protocol::Permissions::MANAGE_ROLES
+                        | carbonis_protocol::Permissions::KICK_MEMBERS,
+                ),
+                position: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let role: carbonis_protocol::Role = resp.json().await.unwrap();
+        role_id = role.id;
+        assert_eq!(role.name, "Moderator");
+        assert!(role
+            .permissions
+            .contains(carbonis_protocol::Permissions::MANAGE_ROLES));
+        // New roles go on top of @everyone.
+        assert!(role.position > detail.roles[0].position);
+
+        // The owner edits the role: name, permissions and position.
+        let resp = client
+            .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, role.id)))
+            .bearer_auth(&alice.token)
+            .json(&carbonis_protocol::UpdateRoleRequest {
+                name: Some("Mods".into()),
+                permissions: Some(carbonis_protocol::Permissions::BAN_MEMBERS),
+                position: Some(3),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let role: carbonis_protocol::Role = resp.json().await.unwrap();
+        assert_eq!(role.name, "Mods");
+        assert_eq!(
+            role.permissions,
+            carbonis_protocol::Permissions::BAN_MEMBERS
+        );
+        assert_eq!(role.position, 3);
+
+        // Roles are listed ordered by position.
+        let roles: Vec<carbonis_protocol::Role> = client
+            .get(server.url(&format!("/api/servers/{}/roles", srv.id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0].name, "@everyone");
+        assert_eq!(roles[1].name, "Mods");
+
+        // The @everyone role cannot be deleted.
+        let resp = client
+            .delete(server.url(&format!(
+                "/api/servers/{}/roles/{}",
+                srv.id, detail.roles[0].id
+            )))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // A second role is created and then deleted.
+        let temp: carbonis_protocol::Role = client
+            .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+            .bearer_auth(&alice.token)
+            .json(&carbonis_protocol::CreateRoleRequest {
+                name: "Temp".into(),
+                permissions: None,
+                position: Some(1),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let resp = client
+            .delete(server.url(&format!("/api/servers/{}/roles/{}", srv.id, temp.id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+        let roles: Vec<carbonis_protocol::Role> = client
+            .get(server.url(&format!("/api/servers/{}/roles", srv.id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(roles.len(), 2); // @everyone + Mods
+
+        server.stop().await;
+    }
+
+    // Second run against the same database: the role and its permissions
+    // survived the restart.
+    {
+        let server = TestServer::start(&db_str).await;
+        let alice = login(&server, "alice@example.com", "password123").await;
+        let client = reqwest::Client::new();
+        let servers: Vec<Server> = client
+            .get(server.url("/api/servers"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let detail: ServerDetail = client
+            .get(server.url(&format!("/api/servers/{}", servers[0].id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let role = detail.roles.iter().find(|r| r.id == role_id).unwrap();
+        assert_eq!(role.name, "Mods");
+        assert_eq!(
+            role.permissions,
+            carbonis_protocol::Permissions::BAN_MEMBERS
+        );
+        assert_eq!(role.position, 3);
+        server.stop().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FR-2: assigning roles to members, live permission changes
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn member_gains_and_loses_abilities_without_reconnecting() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    // Alice creates a server; Bob joins.
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Live Roles".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+
+    // Bob connects over the WebSocket and stays connected the whole time.
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(server.ws_url(Some(&bob.token)))
+        .await
+        .expect("bob ws");
+    let first = next_event(&mut ws).await;
+    assert!(matches!(first, ServerEvent::Ready));
+
+    // Bob has no MANAGE_ROLES: creating a role is forbidden.
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Sneaky".into(),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Alice creates a role with MANAGE_ROLES and assigns it to Bob.
+    let role: carbonis_protocol::Role = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Manager".into(),
+            permissions: Some(carbonis_protocol::Permissions::MANAGE_ROLES),
+            position: Some(5),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Bob sees the role appear live.
+    let received = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("RoleCreated not delivered within 1s");
+    match received {
+        ServerEvent::RoleCreated { server_id, role: r } => {
+            assert_eq!(server_id, srv.id);
+            assert_eq!(r.id, role.id);
+        }
+        other => panic!("expected RoleCreated, got {other:?}"),
+    }
+
+    let resp = client
+        .put(server.url(&format!(
+            "/api/servers/{}/members/{}/roles",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetMemberRolesRequest {
+            role_ids: vec![role.id],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // Bob sees the assignment live, without reconnecting.
+    let received = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("MemberRolesUpdated not delivered within 1s");
+    match received {
+        ServerEvent::MemberRolesUpdated {
+            server_id,
+            user_id,
+            role_ids,
+        } => {
+            assert_eq!(server_id, srv.id);
+            assert_eq!(user_id, bob.user.id);
+            assert_eq!(role_ids, vec![role.id]);
+        }
+        other => panic!("expected MemberRolesUpdated, got {other:?}"),
+    }
+
+    // Bob can now manage roles: creating one succeeds.
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Helper".into(),
+            permissions: None,
+            position: Some(1),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // Bob's own role creation is broadcast to him too; consume it so the
+    // next event read below lines up.
+    let received = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("RoleCreated not delivered within 1s");
+    assert!(matches!(received, ServerEvent::RoleCreated { .. }));
+
+    // Alice takes the role away.
+    let resp = client
+        .put(server.url(&format!(
+            "/api/servers/{}/members/{}/roles",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetMemberRolesRequest { role_ids: vec![] })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let received = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("MemberRolesUpdated not delivered within 1s");
+    assert!(matches!(received, ServerEvent::MemberRolesUpdated { .. }));
+
+    // Bob lost the ability again: creating a role is forbidden.
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Sneaky".into(),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// FR-2: role hierarchy — managers cannot touch higher roles or grant more
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn role_manager_cannot_edit_higher_role_or_over_grant() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Hierarchy".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+
+    // The owner creates a high role (position 10) and a low role (position 1),
+    // both with MANAGE_ROLES, and gives Bob the low one.
+    let boss: carbonis_protocol::Role = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Boss".into(),
+            permissions: Some(carbonis_protocol::Permissions::MANAGE_ROLES),
+            position: Some(10),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mod_role: carbonis_protocol::Role = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Mod".into(),
+            permissions: Some(carbonis_protocol::Permissions::MANAGE_ROLES),
+            position: Some(5),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let junior: carbonis_protocol::Role = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Junior".into(),
+            permissions: None,
+            position: Some(1),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .put(server.url(&format!(
+            "/api/servers/{}/members/{}/roles",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetMemberRolesRequest {
+            role_ids: vec![mod_role.id],
+        })
+        .send()
+        .await
+        .unwrap();
+
+    // Bob cannot edit the higher "Boss" role.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, boss.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: Some("Hijacked".into()),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob cannot delete the higher "Boss" role.
+    let resp = client
+        .delete(server.url(&format!("/api/servers/{}/roles/{}", srv.id, boss.id)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob cannot edit his own role (it is not strictly below his highest).
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, mod_role.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: Some("Supermod".into()),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob cannot grant a permission he does not hold (BAN_MEMBERS).
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Overpowered".into(),
+            permissions: Some(carbonis_protocol::Permissions::BAN_MEMBERS),
+            position: Some(2),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob cannot grant a permission he does not hold by editing a role.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, junior.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: None,
+            permissions: Some(carbonis_protocol::Permissions::BAN_MEMBERS),
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob cannot create a role at or above his own highest role.
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Top".into(),
+            permissions: None,
+            position: Some(10),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob cannot assign the higher "Boss" role to anyone.
+    let resp = client
+        .put(server.url(&format!(
+            "/api/servers/{}/members/{}/roles",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::SetMemberRolesRequest {
+            role_ids: vec![boss.id],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob CAN edit the lower "Junior" role and grant a permission he holds.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, junior.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: Some("Junior Mod".into()),
+            permissions: Some(carbonis_protocol::Permissions::MANAGE_ROLES),
+            position: Some(2),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let role: carbonis_protocol::Role = resp.json().await.unwrap();
+    assert_eq!(role.name, "Junior Mod");
+    assert!(role
+        .permissions
+        .contains(carbonis_protocol::Permissions::MANAGE_ROLES));
+
+    // The owner can still edit the higher role.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, boss.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: Some("Boss".into()),
+            permissions: None,
+            position: Some(11),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    server.stop().await;
+}
+
 // Keep the unused-import warning away for types used only in some tests.
 #[allow(dead_code)]
 fn _types(_: Uuid, _: ErrorBody) {}

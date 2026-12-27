@@ -1,9 +1,18 @@
 //! The one place permissions are decided.
 //!
-//! Every route and every live event goes through [`check`]. Today the rule is
-//! "membership is enough"; role and channel overrides will slot in here later
-//! without touching handlers.
+//! Every route and every live event goes through [`check`]. A user's
+//! effective permissions are the union of the permissions of all their roles
+//! (the `@everyone` role always applies); the server owner implicitly holds
+//! everything. Per-channel overrides will slot into [`check`] later without
+//! touching handlers.
+//!
+//! Role management adds two more rules on top:
+//!
+//! - a member may only manage roles strictly **below** their highest role
+//!   (the owner may manage any role), and
+//! - a member may only grant permissions they hold themselves.
 
+use carbonis_protocol::{Permissions, Role};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -24,14 +33,113 @@ pub enum Action {
     CreateChannel,
     /// Create invites for a server.
     Invite,
-    /// Settings that only the owner may change. Reserved for the role/override
-    /// ticket; not enforced yet.
-    #[allow(dead_code)]
+    /// Settings that only the owner may change.
     ManageServer,
+    /// Create, edit, reorder and delete roles, and assign roles to members.
+    ManageRoles,
+}
+
+impl Action {
+    /// The permission bit that authorizes this action.
+    fn permission(self) -> Permissions {
+        match self {
+            Action::ViewServer => Permissions::VIEW_SERVER,
+            Action::ViewChannel => Permissions::VIEW_CHANNEL,
+            Action::PostMessage => Permissions::POST_MESSAGE,
+            Action::CreateChannel => Permissions::CREATE_CHANNEL,
+            Action::Invite => Permissions::CREATE_INVITE,
+            Action::ManageServer => Permissions::MANAGE_SERVER,
+            Action::ManageRoles => Permissions::MANAGE_ROLES,
+        }
+    }
+}
+
+/// What a user holds on one server: whether they own it, their effective
+/// server-wide permissions and the position of their highest role.
+#[derive(Clone, Copy, Debug)]
+pub struct RoleContext {
+    pub user_id: Uuid,
+    pub is_owner: bool,
+    /// Union of the permissions of all the user's roles (including
+    /// `@everyone`). The owner holds [`Permissions::ADMINISTRATOR`].
+    pub permissions: Permissions,
+    /// Position of the user's highest role. [`i64::MAX`] for the owner.
+    pub highest_position: i64,
+}
+
+/// Build the [`RoleContext`] for `user_id` on `server_id`, or `None` if the
+/// user is not a member (and not the owner).
+pub async fn role_context(
+    state: &AppState,
+    user_id: Uuid,
+    server_id: Uuid,
+) -> Result<Option<RoleContext>> {
+    let server = sqlx::query("SELECT owner_id FROM servers WHERE id = ?")
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?;
+    let Some(server) = server else {
+        return Ok(None);
+    };
+    let owner_id: String = server.try_get("owner_id").unwrap_or_default();
+    if owner_id == user_id.to_string() {
+        return Ok(Some(RoleContext {
+            user_id,
+            is_owner: true,
+            permissions: Permissions::ADMINISTRATOR,
+            highest_position: i64::MAX,
+        }));
+    }
+
+    // Only members have any permissions on this server.
+    let member = sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(user_id.to_string())
+        .fetch_optional(&state.db)
+        .await?;
+    if member.is_none() {
+        return Ok(None);
+    }
+
+    // Every role that applies to the user: the managed `@everyone` role plus
+    // the roles assigned to them.
+    let rows = sqlx::query(
+        "SELECT r.id, r.server_id, r.name, r.position, r.permissions, r.managed, r.created_at
+         FROM roles r
+         LEFT JOIN member_roles mr
+           ON mr.role_id = r.id AND mr.server_id = r.server_id AND mr.user_id = ?
+         WHERE r.server_id = ? AND (r.managed = 1 OR mr.role_id IS NOT NULL)",
+    )
+    .bind(user_id.to_string())
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    let mut permissions = Permissions::default();
+    let mut highest_position = i64::MIN;
+    for row in &rows {
+        permissions = permissions.union(role_permissions(row));
+        let position: i64 = row.try_get("position").unwrap_or(0);
+        highest_position = highest_position.max(position);
+    }
+
+    Ok(Some(RoleContext {
+        user_id,
+        is_owner: false,
+        permissions,
+        highest_position,
+    }))
 }
 
 /// Check whether `user_id` may perform `action` on the given server (and
 /// optionally channel). Returns `Ok(())` or `Err(Forbidden)`.
+///
+/// This is the single server-side permission check: HTTP routes call it, and
+/// live-event fan-out and (later) media go through the same [`role_context`].
 pub async fn check(
     state: &AppState,
     user_id: Uuid,
@@ -51,17 +159,80 @@ pub async fn check(
         }
     }
 
-    let member = sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
+    match role_context(state, user_id, server_id).await? {
+        // The owner holds every permission.
+        Some(ctx) if ctx.is_owner => Ok(()),
+        Some(ctx) if ctx.permissions.contains(action.permission()) => Ok(()),
+        // Not a member, or a member without the permission.
+        _ => Err(AppError::Forbidden),
+    }
+}
+
+/// The actor must hold [`Permissions::MANAGE_ROLES`] (or own the server).
+pub async fn require_manage_roles(
+    state: &AppState,
+    actor_id: Uuid,
+    server_id: Uuid,
+) -> Result<RoleContext> {
+    let ctx = role_context(state, actor_id, server_id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if !ctx.is_owner && !ctx.permissions.contains(Permissions::MANAGE_ROLES) {
+        return Err(AppError::Forbidden);
+    }
+    Ok(ctx)
+}
+
+/// Load `role_id` and verify the actor may manage it: the role must belong to
+/// the server and sit strictly below the actor's highest role. The owner may
+/// manage any role.
+pub async fn require_can_manage_role(
+    state: &AppState,
+    actor: &RoleContext,
+    server_id: Uuid,
+    role_id: Uuid,
+) -> Result<Role> {
+    let row = sqlx::query(
+        "SELECT id, server_id, name, position, permissions, managed, created_at
+         FROM roles WHERE id = ? AND server_id = ?",
+    )
+    .bind(role_id.to_string())
+    .bind(server_id.to_string())
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
+
+    let role = role_from_row(&row);
+    if !actor.is_owner && role.position >= actor.highest_position {
+        return Err(AppError::Forbidden);
+    }
+    Ok(role)
+}
+
+/// A member may only grant permissions they hold themselves. The owner holds
+/// everything and may grant anything.
+pub fn check_grantable(actor: &RoleContext, granted: Permissions) -> Result<()> {
+    if actor.is_owner || actor.permissions.contains(granted) {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
+/// The roles assigned to a member (not counting `@everyone`).
+pub async fn member_role_ids(state: &AppState, server_id: Uuid, user_id: Uuid) -> Vec<Uuid> {
+    sqlx::query("SELECT role_id FROM member_roles WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
         .bind(user_id.to_string())
-        .fetch_optional(&state.db)
-        .await?;
-
-    match (member.is_some(), action) {
-        // Membership is enough for everything in this ticket.
-        (true, _) => Ok(()),
-        (false, _) => Err(AppError::Forbidden),
-    }
+        .fetch_all(&state.db)
+        .await
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| r.try_get::<String, _>("role_id").ok())
+                .filter_map(|s| Uuid::parse_str(&s).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// All member ids of a server (for live fan-out).
@@ -77,4 +248,30 @@ pub async fn member_ids(state: &AppState, server_id: Uuid) -> Vec<Uuid> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Decode the permission bitset stored as a signed 64-bit integer.
+pub(crate) fn role_permissions(row: &sqlx::sqlite::SqliteRow) -> Permissions {
+    Permissions(row.try_get::<i64, _>("permissions").unwrap_or(0) as u64)
+}
+
+/// Build a [`Role`] from a `roles` row.
+pub(crate) fn role_from_row(row: &sqlx::sqlite::SqliteRow) -> Role {
+    Role {
+        id: row
+            .try_get::<String, _>("id")
+            .ok()
+            .and_then(|s| Uuid::parse_str(&s).ok())
+            .unwrap_or_default(),
+        server_id: row
+            .try_get::<String, _>("server_id")
+            .ok()
+            .and_then(|s| Uuid::parse_str(&s).ok())
+            .unwrap_or_default(),
+        name: row.try_get("name").unwrap_or_default(),
+        position: row.try_get("position").unwrap_or(0),
+        permissions: role_permissions(row),
+        managed: row.try_get::<i64, _>("managed").unwrap_or(0) != 0,
+        created_at: row.try_get("created_at").unwrap_or(0),
+    }
 }
