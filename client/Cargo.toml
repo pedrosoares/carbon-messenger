@@ -1,0 +1,27 @@
+[package]
+name = "carbonis-client"
+description = "Carbonis desktop chat client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+carbonis-protocol = { workspace = true }
+carbonis-ui = { path = "/home/pedrosoares/Development/carbonis/rust_ui_crate/crates/carbonis-ui" }
+eframe = "0.38"
+egui = "0.38"
+tokio = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+dirs = "6"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
