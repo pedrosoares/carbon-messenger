@@ -338,6 +338,7 @@ async fn non_member_cannot_read_or_post() {
         .bearer_auth(&mallory.token)
         .json(&SendMessageRequest {
             content: "pwned".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -361,6 +362,7 @@ async fn non_member_cannot_read_or_post() {
         .post(server.url(&messages_path))
         .json(&SendMessageRequest {
             content: "pwned".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -471,6 +473,7 @@ async fn message_is_delivered_live_to_members() {
         .bearer_auth(&alice.token)
         .json(&SendMessageRequest {
             content: "hello bob".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -554,6 +557,7 @@ async fn catchup_returns_missed_messages() {
         .bearer_auth(&alice.token)
         .json(&SendMessageRequest {
             content: "first".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -566,6 +570,7 @@ async fn catchup_returns_missed_messages() {
         .bearer_auth(&alice.token)
         .json(&SendMessageRequest {
             content: "second".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -635,6 +640,7 @@ async fn history_persists_across_restart() {
             .bearer_auth(&alice.token)
             .json(&SendMessageRequest {
                 content: "remember me".into(),
+                reply_to: None,
             })
             .send()
             .await
@@ -759,6 +765,7 @@ async fn message_content_is_returned_verbatim() {
         .bearer_auth(&alice.token)
         .json(&SendMessageRequest {
             content: payload.into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -829,6 +836,7 @@ async fn history_is_paginated() {
             .bearer_auth(&alice.token)
             .json(&SendMessageRequest {
                 content: format!("msg {i}"),
+                reply_to: None,
             })
             .send()
             .await
@@ -1673,6 +1681,7 @@ async fn migration_backfills_everyone_for_existing_servers() {
         .bearer_auth(&alice.token)
         .json(&SendMessageRequest {
             content: "still works after the upgrade".into(),
+            reply_to: None,
         })
         .send()
         .await
@@ -2012,6 +2021,542 @@ async fn role_errors_explain_themselves() {
     );
 
     server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// FR-1 (ticket #3): replies quote the parent message
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reply_quotes_parent_message() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    // Alice creates a server; Bob joins.
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Replies".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let detail: ServerDetail = client
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let channel_id = detail.channels[0].id;
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+
+    let messages_path = format!("/api/servers/{}/channels/{}/messages", srv.id, channel_id);
+
+    // Alice posts the parent message.
+    let parent: Message = client
+        .post(server.url(&messages_path))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "hello world".into(),
+            reply_to: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(parent.reply_to.is_none());
+
+    // Bob connects over the WebSocket before replying, so he sees the reply
+    // arrive live with its quote.
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(server.ws_url(Some(&bob.token)))
+        .await
+        .expect("bob ws");
+    let first = next_event(&mut ws).await;
+    assert!(
+        matches!(first, ServerEvent::Ready),
+        "expected Ready, got {first:?}"
+    );
+
+    // Bob replies to it.
+    let reply: Message = client
+        .post(server.url(&messages_path))
+        .bearer_auth(&bob.token)
+        .json(&SendMessageRequest {
+            content: "hi alice".into(),
+            reply_to: Some(parent.id),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply.content, "hi alice");
+
+    // The reply carries the parent's quote: id, author and excerpt.
+    let quote = reply
+        .reply_to
+        .as_ref()
+        .expect("reply must quote its parent");
+    assert_eq!(quote.id, parent.id);
+    assert_eq!(quote.author_name.as_deref(), Some("alice"));
+    assert_eq!(quote.excerpt.as_deref(), Some("hello world"));
+
+    // Bob receives the reply live (the hub also delivers to the sender), with
+    // the quote intact.
+    let received = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("reply not delivered within 1s");
+    match received {
+        ServerEvent::MessageCreated {
+            channel_id: cid,
+            message,
+            ..
+        } => {
+            assert_eq!(cid, channel_id);
+            assert_eq!(message.id, reply.id);
+            let quote = message
+                .reply_to
+                .as_ref()
+                .expect("live reply must quote its parent");
+            assert_eq!(quote.id, parent.id);
+            assert_eq!(quote.author_name.as_deref(), Some("alice"));
+            assert_eq!(quote.excerpt.as_deref(), Some("hello world"));
+        }
+        other => panic!("expected MessageCreated, got {other:?}"),
+    }
+
+    // History returns the reply with its quote too.
+    let page: MessagesResponse = client
+        .get(server.url(&messages_path))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 2);
+    let from_history = page.messages.iter().find(|m| m.id == reply.id).unwrap();
+    let quote = from_history
+        .reply_to
+        .as_ref()
+        .expect("history reply must quote its parent");
+    assert_eq!(quote.id, parent.id);
+    assert_eq!(quote.author_name.as_deref(), Some("alice"));
+    assert_eq!(quote.excerpt.as_deref(), Some("hello world"));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reply_to_message_in_other_channel_is_rejected() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Replies".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let detail: ServerDetail = client
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let general = detail.channels[0].id;
+
+    // A second channel.
+    let other: carbonis_protocol::Channel = client
+        .post(server.url(&format!("/api/servers/{}/channels", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&CreateChannelRequest {
+            name: "Dev".into(),
+            kind: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // A message in #general.
+    let parent: Message = client
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            srv.id, general
+        )))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "in general".into(),
+            reply_to: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Replying to it from #dev is refused: the parent is not in this channel.
+    let resp = client
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            srv.id, other.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "cross-channel reply".into(),
+            reply_to: Some(parent.id),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // A reply to a message that never existed is refused too.
+    let resp = client
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            srv.id, general
+        )))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "reply to nothing".into(),
+            reply_to: Some(999_999),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reply_excerpt_is_truncated() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Replies".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let detail: ServerDetail = client
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let channel_id = detail.channels[0].id;
+    let messages_path = format!("/api/servers/{}/channels/{}/messages", srv.id, channel_id);
+
+    // A parent message longer than the excerpt limit.
+    let long = "x".repeat(250);
+    let parent: Message = client
+        .post(server.url(&messages_path))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: long.clone(),
+            reply_to: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let reply: Message = client
+        .post(server.url(&messages_path))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "short reply".into(),
+            reply_to: Some(parent.id),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // The quote holds at most 100 characters of the parent plus an ellipsis.
+    let quote = reply
+        .reply_to
+        .as_ref()
+        .expect("reply must quote its parent");
+    let excerpt = quote.excerpt.as_deref().expect("excerpt must be present");
+    assert!(
+        excerpt.ends_with('…'),
+        "excerpt should end with an ellipsis"
+    );
+    assert_eq!(excerpt.chars().count(), 101);
+    assert!(long.starts_with(&excerpt[..excerpt.len() - "…".len()]));
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reply_survives_when_parent_is_deleted() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_path = tmp.path().to_str().unwrap().to_string();
+    let server = TestServer::start(&db_path).await;
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Replies".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let detail: ServerDetail = client
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let channel_id = detail.channels[0].id;
+    let messages_path = format!("/api/servers/{}/channels/{}/messages", srv.id, channel_id);
+
+    let parent: Message = client
+        .post(server.url(&messages_path))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "delete me".into(),
+            reply_to: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reply: Message = client
+        .post(server.url(&messages_path))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "keep me".into(),
+            reply_to: Some(parent.id),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // The parent is deleted behind the server's back (there is no delete
+    // endpoint yet); the reply must survive and say the parent is unavailable.
+    let db = open_db(&db_path).await.unwrap();
+    sqlx::query("DELETE FROM messages WHERE id = ?")
+        .bind(parent.id)
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let page: MessagesResponse = client
+        .get(server.url(&messages_path))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 1);
+    let survivor = &page.messages[0];
+    assert_eq!(survivor.id, reply.id);
+    let quote = survivor
+        .reply_to
+        .as_ref()
+        .expect("reply must still quote its parent");
+    assert_eq!(quote.id, parent.id);
+    assert!(
+        quote.author_name.is_none() && quote.excerpt.is_none(),
+        "the quote must report the parent as unavailable, got {quote:?}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reply_persists_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db");
+    let db_str = db_path.to_str().unwrap().to_string();
+
+    // First run: post a parent and a reply.
+    let parent_id;
+    {
+        let server = TestServer::start(&db_str).await;
+        let alice = register(&server, "alice@example.com", "password123").await;
+        let client = reqwest::Client::new();
+        let srv: Server = client
+            .post(server.url("/api/servers"))
+            .bearer_auth(&alice.token)
+            .json(&CreateServerRequest {
+                name: "Persist".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let detail: ServerDetail = client
+            .get(server.url(&format!("/api/servers/{}", srv.id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let channel_id = detail.channels[0].id;
+        let messages_path = format!("/api/servers/{}/channels/{}/messages", srv.id, channel_id);
+        let parent: Message = client
+            .post(server.url(&messages_path))
+            .bearer_auth(&alice.token)
+            .json(&SendMessageRequest {
+                content: "remember this".into(),
+                reply_to: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        parent_id = parent.id;
+        client
+            .post(server.url(&messages_path))
+            .bearer_auth(&alice.token)
+            .json(&SendMessageRequest {
+                content: "a reply that persists".into(),
+                reply_to: Some(parent.id),
+            })
+            .send()
+            .await
+            .unwrap();
+        server.stop().await;
+    }
+
+    // Second run against the same database: the reply and its quote survive.
+    {
+        let server = TestServer::start(&db_str).await;
+        let alice = login(&server, "alice@example.com", "password123").await;
+        let client = reqwest::Client::new();
+        let servers: Vec<Server> = client
+            .get(server.url("/api/servers"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let detail: ServerDetail = client
+            .get(server.url(&format!("/api/servers/{}", servers[0].id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let channel_id = detail.channels[0].id;
+        let page: MessagesResponse = client
+            .get(server.url(&format!(
+                "/api/servers/{}/channels/{}/messages",
+                servers[0].id, channel_id
+            )))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page.messages.len(), 2);
+        let reply = page
+            .messages
+            .iter()
+            .find(|m| m.content == "a reply that persists")
+            .unwrap();
+        let quote = reply
+            .reply_to
+            .as_ref()
+            .expect("reply must still quote its parent after restart");
+        assert_eq!(quote.id, parent_id);
+        assert_eq!(quote.author_name.as_deref(), Some("alice"));
+        assert_eq!(quote.excerpt.as_deref(), Some("remember this"));
+        server.stop().await;
+    }
 }
 
 // Keep the unused-import warning away for types used only in some tests.

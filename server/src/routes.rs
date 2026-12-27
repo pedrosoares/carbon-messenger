@@ -10,8 +10,8 @@ use axum::{
 use carbonis_protocol::{
     AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateRoleRequest,
     CreateServerRequest, Invite, LoginRequest, Member, Message, MessagesResponse, Permissions,
-    RegisterRequest, Role, SendMessageRequest, Server, ServerDetail, SetMemberRolesRequest,
-    UpdateRoleRequest, User,
+    RegisterRequest, ReplyReference, Role, SendMessageRequest, Server, ServerDetail,
+    SetMemberRolesRequest, UpdateRoleRequest, User,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -101,7 +101,46 @@ fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> Result<Channel> {
     })
 }
 
+/// How many characters of the parent message a reply quotes.
+const REPLY_EXCERPT_CHARS: usize = 100;
+
+/// Truncate `text` to at most `REPLY_EXCERPT_CHARS` characters, on a char
+/// boundary, marking the cut with an ellipsis.
+fn excerpt(text: &str) -> String {
+    if text.chars().count() <= REPLY_EXCERPT_CHARS {
+        return text.to_string();
+    }
+    let mut cut = text
+        .char_indices()
+        .nth(REPLY_EXCERPT_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = text[..cut].to_string();
+    out.push('…');
+    out
+}
+
 fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
+    // The parent quote comes from a LEFT JOIN on the replied-to message and
+    // its author. When `reply_to` is set but the parent is gone (deleted),
+    // the joined columns are NULL and the reply renders as "unavailable".
+    let reply_to: Option<i64> = row.try_get("reply_to").map_err(AppError::Internal)?;
+    let reply = match reply_to {
+        Some(id) => Some(ReplyReference {
+            id,
+            author_name: row
+                .try_get::<Option<String>, _>("parent_author_name")
+                .map_err(AppError::Internal)?,
+            excerpt: row
+                .try_get::<Option<String>, _>("parent_content")
+                .map_err(AppError::Internal)?
+                .map(|content| excerpt(&content)),
+        }),
+        None => None,
+    };
     Ok(Message {
         id: row.try_get("id").map_err(AppError::Internal)?,
         channel_id: uuid_of(row, "channel_id")?,
@@ -109,6 +148,7 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
         author_name: row.try_get("author_name").map_err(AppError::Internal)?,
         content: row.try_get("content").map_err(AppError::Internal)?,
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+        reply_to: reply,
     })
 }
 
@@ -496,6 +536,22 @@ pub struct MessagesQuery {
     pub limit: Option<i64>,
 }
 
+/// The columns every message query selects, plus the parent quote for replies.
+///
+/// The two `LEFT JOIN`s fetch the replied-to message and its author. They are
+/// left joins so a reply whose parent was deleted still comes back (with the
+/// joined columns NULL), letting the client render "original message
+/// unavailable" instead of losing the reply.
+const MESSAGE_SELECT: &str = "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at,
+               u.username AS author_name,
+               m.reply_to AS reply_to,
+               pu.username AS parent_author_name,
+               pc.content AS parent_content
+        FROM messages m
+        JOIN users u ON u.id = m.author_id
+        LEFT JOIN messages pc ON pc.id = m.reply_to
+        LEFT JOIN users pu ON pu.id = pc.author_id";
+
 async fn list_messages(
     State(state): State<AppState>,
     user: AuthUser,
@@ -517,12 +573,11 @@ async fn list_messages(
 
     // Catch-up mode: everything newer than `since`, oldest first.
     if let Some(since) = query.since {
-        let rows = sqlx::query(
-            "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at, u.username AS author_name
-             FROM messages m JOIN users u ON u.id = m.author_id
+        let rows = sqlx::query(&format!(
+            "{MESSAGE_SELECT}
              WHERE m.channel_id = ? AND m.id > ?
              ORDER BY m.id ASC LIMIT ?",
-        )
+        ))
         .bind(channel_id.to_string())
         .bind(since)
         .bind(limit)
@@ -539,24 +594,22 @@ async fn list_messages(
     }
 
     let rows = if let Some(before) = query.before {
-        sqlx::query(
-            "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at, u.username AS author_name
-             FROM messages m JOIN users u ON u.id = m.author_id
+        sqlx::query(&format!(
+            "{MESSAGE_SELECT}
              WHERE m.channel_id = ? AND m.id < ?
              ORDER BY m.id DESC LIMIT ?",
-        )
+        ))
         .bind(channel_id.to_string())
         .bind(before)
         .bind(limit + 1)
         .fetch_all(&state.db)
         .await?
     } else {
-        sqlx::query(
-            "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at, u.username AS author_name
-             FROM messages m JOIN users u ON u.id = m.author_id
+        sqlx::query(&format!(
+            "{MESSAGE_SELECT}
              WHERE m.channel_id = ?
              ORDER BY m.id DESC LIMIT ?",
-        )
+        ))
         .bind(channel_id.to_string())
         .bind(limit + 1)
         .fetch_all(&state.db)
@@ -600,13 +653,42 @@ async fn send_message(
         )));
     }
 
+    // A reply must quote a message that exists in this same channel. Fetch the
+    // parent's author and content in the same query so the quote can be built
+    // without a second round-trip.
+    let reply = match body.reply_to {
+        Some(parent_id) => {
+            let parent = sqlx::query(
+                "SELECT u.username AS author_name, m.content
+                 FROM messages m JOIN users u ON u.id = m.author_id
+                 WHERE m.id = ? AND m.channel_id = ?",
+            )
+            .bind(parent_id)
+            .bind(channel_id.to_string())
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or(AppError::NotFound)?;
+            Some(ReplyReference {
+                id: parent_id,
+                author_name: Some(parent.try_get("author_name").map_err(AppError::Internal)?),
+                excerpt: Some(excerpt(
+                    &parent
+                        .try_get::<String, _>("content")
+                        .map_err(AppError::Internal)?,
+                )),
+            })
+        }
+        None => None,
+    };
+
     let now = now_ms();
     let result = sqlx::query(
-        "INSERT INTO messages (channel_id, author_id, content, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO messages (channel_id, author_id, content, reply_to, created_at) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(channel_id.to_string())
     .bind(user.id.to_string())
     .bind(content)
+    .bind(body.reply_to)
     .bind(now)
     .execute(&state.db)
     .await?;
@@ -619,6 +701,7 @@ async fn send_message(
         author_name: user.username.clone(),
         content: content.to_string(),
         created_at: now,
+        reply_to: reply,
     };
 
     // Live fan-out to every member of the server. Membership was just checked

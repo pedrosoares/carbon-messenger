@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Channel, Invite, Member, Message, Permissions, Role, Server,
-    ServerDetail, ServerEvent, User, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    invite_code_from_input, Channel, Invite, Member, Message, Permissions, ReplyReference, Role,
+    Server, ServerDetail, ServerEvent, User, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, TextField, Toast,
@@ -120,6 +120,13 @@ pub struct App {
     messages: Vec<Message>,
     has_more: bool,
     input: String,
+    /// The message the next sent message replies to, with its quote. Set by
+    /// the reply affordance on a message and cleared once the reply is sent
+    /// or cancelled.
+    replying_to: Option<ReplyReference>,
+    /// Screen rects of the messages currently rendered, so clicking a reply
+    /// quote can scroll to its parent.
+    message_rects: std::collections::HashMap<i64, egui::Rect>,
 
     // role management
     view: MainView,
@@ -186,6 +193,8 @@ impl App {
             messages: Vec::new(),
             has_more: false,
             input: String::new(),
+            replying_to: None,
+            message_rects: std::collections::HashMap::new(),
             view: MainView::Chat,
             role_editor: None,
             show_add: false,
@@ -403,6 +412,8 @@ impl App {
         self.roles = sort_roles(detail.roles);
         self.messages.clear();
         self.has_more = false;
+        self.replying_to = None;
+        self.message_rects.clear();
         // Auto-open the first channel.
         if let Some(first) = self.channels.first().cloned() {
             self.select_channel(first);
@@ -425,6 +436,9 @@ impl App {
         self.current_channel = Some(channel.clone());
         self.messages.clear();
         self.has_more = false;
+        // A pending reply belongs to the channel it was started in.
+        self.replying_to = None;
+        self.message_rects.clear();
         if let Some(server) = &self.current_server {
             self.net.send(Command::SelectChannel {
                 server_id: server.id,
@@ -448,6 +462,8 @@ impl App {
         self.current_channel = None;
         self.messages.clear();
         self.input.clear();
+        self.replying_to = None;
+        self.message_rects.clear();
         self.view = MainView::Chat;
         self.role_editor = None;
         self.confirm_delete_role = None;
@@ -559,8 +575,10 @@ impl App {
                 server_id: server.id,
                 channel_id: channel.id,
                 content,
+                reply_to: self.replying_to.as_ref().map(|r| r.id),
             });
             self.input.clear();
+            self.replying_to = None;
         }
     }
 
@@ -1003,10 +1021,30 @@ impl App {
         // as a bottom panel reserves that space up front; the message list
         // below fills whatever is left. (A plain `allocate_ui` would shrink to
         // the content, which collapses while the channel is empty.)
+        // While composing a reply, a bar above the field shows what is being
+        // replied to and offers a way to cancel.
+        let replying = self.replying_to.is_some();
         egui::Panel::bottom("message_input")
-            .exact_size(64.0)
+            .exact_size(if replying { 92.0 } else { 64.0 })
             .show(ui, |ui| {
                 ui.add_space(6.0);
+                if let Some(reply) = self.replying_to.clone() {
+                    let who = reply
+                        .author_name
+                        .as_deref()
+                        .map(|name| format!("@{name}"))
+                        .unwrap_or_else(|| "the original message".to_string());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Replying to {who}"))
+                                .small()
+                                .color(BRAND),
+                        );
+                        if ui.small_button("Cancel").clicked() {
+                            self.replying_to = None;
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     // The Send button is added first so it keeps its width; the
                     // field asks for every pixel that is left and fills the rest.
@@ -1054,9 +1092,9 @@ impl App {
         });
     }
 
-    fn ui_message(&self, ui: &mut Ui, message: &Message, me: Option<Uuid>) {
+    fn ui_message(&mut self, ui: &mut Ui, message: &Message, me: Option<Uuid>) {
         let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-        ui.horizontal_top(|ui| {
+        let response = ui.horizontal_top(|ui| {
             avatar_circle(
                 ui,
                 &message.author_name,
@@ -1074,6 +1112,28 @@ impl App {
             );
             ui.add_space(6.0);
             ui.vertical(|ui| {
+                // The message this one replies to, quoted. Clicking the quote
+                // scrolls to the parent; when the parent is gone the reply
+                // still shows and says so.
+                if let Some(reply) = &message.reply_to {
+                    let available = reply.author_name.is_some() || reply.excerpt.is_some();
+                    let text = match (&reply.author_name, &reply.excerpt) {
+                        (Some(author), Some(excerpt)) => format!("↳ @{author}: {excerpt}"),
+                        _ => "↳ Original message unavailable".to_string(),
+                    };
+                    let quote = ui.add(
+                        egui::Label::new(
+                            RichText::new(text).small().color(colors.on_surface_muted),
+                        )
+                        .wrap()
+                        .sense(Sense::click()),
+                    );
+                    if quote.clicked() && available {
+                        if let Some(rect) = self.message_rects.get(&reply.id).copied() {
+                            ui.scroll_to_rect(rect, Some(Align::Center));
+                        }
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&message.author_name).strong());
                     ui.label(
@@ -1086,7 +1146,18 @@ impl App {
                 // or script.
                 ui.add(egui::Label::new(RichText::new(&message.content)).wrap());
             });
+            // Reply affordance: starts composing a reply to this message.
+            if ui.add(egui::Button::new("Reply").small()).clicked() {
+                self.replying_to = Some(ReplyReference {
+                    id: message.id,
+                    author_name: Some(message.author_name.clone()),
+                    excerpt: Some(quote_excerpt(&message.content)),
+                });
+            }
         });
+        // Remember where this message was drawn so a reply quote can jump to it.
+        self.message_rects
+            .insert(message.id, response.response.rect);
         ui.add_space(8.0);
     }
 
@@ -1799,6 +1870,26 @@ fn format_time(ms: i64) -> String {
         chrono::LocalResult::Single(dt) => dt.format("%H:%M").to_string(),
         _ => String::new(),
     }
+}
+
+/// The excerpt a reply quotes, matching the server's truncation: at most 100
+/// characters, on a char boundary, marked with an ellipsis.
+fn quote_excerpt(text: &str) -> String {
+    const LIMIT: usize = 100;
+    if text.chars().count() <= LIMIT {
+        return text.to_string();
+    }
+    let mut cut = text
+        .char_indices()
+        .nth(LIMIT)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = text[..cut].to_string();
+    out.push('…');
+    out
 }
 
 /// True on the frame the Enter key is pressed.
