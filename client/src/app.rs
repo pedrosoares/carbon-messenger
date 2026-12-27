@@ -5,12 +5,13 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Channel, Invite, Member, Message, Permissions, ReplyReference, Role,
-    Server, ServerDetail, ServerEvent, User, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    invite_code_from_input, Channel, CreateEventRequest, Invite, Member, Message, Permissions,
+    ReplyReference, Role, ScheduledEvent, Server, ServerDetail, ServerEvent, UpdateEventRequest,
+    User, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
-    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, TextField, Toast,
-    Toasts,
+    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
+    Toast, Toasts,
 };
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
@@ -59,6 +60,7 @@ enum AuthMode {
 enum MainView {
     Chat,
     Roles,
+    Events,
 }
 
 /// The role being edited in the role-management screen.
@@ -110,6 +112,67 @@ impl RoleEditor {
     }
 }
 
+/// The event being created or edited in the event dialog.
+///
+/// `id` is `None` while creating a new event. `date` and `time` hold the local
+/// start time exactly as the user typed it (`YYYY-MM-DD` and `HH:MM`); they
+/// are parsed into Unix milliseconds when the dialog is saved, so the field
+/// never fights the user over formatting while they type.
+struct EventEditor {
+    id: Option<Uuid>,
+    name: String,
+    description: String,
+    date: String,
+    time: String,
+    /// The channel the event points at, if any.
+    channel_id: Option<Uuid>,
+    /// The free-text place, when the event is not tied to a channel.
+    place: String,
+}
+
+impl EventEditor {
+    /// Start editing an existing event. The start time is rendered back into
+    /// the local date and time fields.
+    fn from_event(event: &ScheduledEvent) -> Self {
+        let (date, time) = split_local_time(event.starts_at);
+        Self {
+            id: Some(event.id),
+            name: event.name.clone(),
+            description: event.description.clone(),
+            date,
+            time,
+            channel_id: event.channel_id,
+            place: event.place.clone().unwrap_or_default(),
+        }
+    }
+
+    /// Start creating an event, with the start time left empty.
+    fn new_event() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            description: String::new(),
+            date: String::new(),
+            time: String::new(),
+            channel_id: None,
+            place: String::new(),
+        }
+    }
+}
+
+/// Render Unix milliseconds as the local `YYYY-MM-DD` and `HH:MM` pair used by
+/// the event editor. Empty strings when the timestamp cannot be rendered.
+fn split_local_time(ms: i64) -> (String, String) {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms) {
+        chrono::LocalResult::Single(dt) => (
+            dt.format("%Y-%m-%d").to_string(),
+            dt.format("%H:%M").to_string(),
+        ),
+        _ => (String::new(), String::new()),
+    }
+}
+
 pub struct App {
     // networking
     net: NetHandle,
@@ -154,6 +217,14 @@ pub struct App {
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
     role_editor: Option<RoleEditor>,
+
+    // scheduled events
+    /// The current server's upcoming events, soonest first.
+    events: Vec<ScheduledEvent>,
+    /// The event open in the create/edit dialog; `id: None` means a new event.
+    event_editor: Option<EventEditor>,
+    /// The event awaiting confirmation before cancellation.
+    confirm_delete_event: Option<Uuid>,
 
     // dialogs
     show_add: bool,
@@ -220,6 +291,9 @@ impl App {
             emoji_picker_for: None,
             view: MainView::Chat,
             role_editor: None,
+            events: Vec::new(),
+            event_editor: None,
+            confirm_delete_event: None,
             show_add: false,
             show_create_server: false,
             create_server_name: String::new(),
@@ -300,6 +374,17 @@ impl App {
                     if let Some(id) = editor.id {
                         if !self.roles.iter().any(|r| r.id == id) {
                             self.role_editor = None;
+                        }
+                    }
+                }
+            }
+            Event::Events(events) => {
+                self.events = events;
+                // Drop the editor if the event it was editing went away.
+                if let Some(editor) = &self.event_editor {
+                    if let Some(id) = editor.id {
+                        if !self.events.iter().any(|e| e.id == id) {
+                            self.event_editor = None;
                         }
                     }
                 }
@@ -437,6 +522,69 @@ impl App {
                     }
                 }
             }
+            // Scheduled events arrive live so every member's list stays in
+            // step without reloading.
+            ServerEvent::EventCreated { server_id, event } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && !self.events.iter().any(|e| e.id == event.id)
+                {
+                    self.events.push(event);
+                    self.events.sort_by_key(|e| e.starts_at);
+                }
+            }
+            ServerEvent::EventUpdated { server_id, event } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    match self.events.iter_mut().find(|e| e.id == event.id) {
+                        Some(existing) => *existing = event,
+                        None => {
+                            self.events.push(event);
+                        }
+                    }
+                    self.events.sort_by_key(|e| e.starts_at);
+                }
+            }
+            ServerEvent::EventDeleted {
+                server_id,
+                event_id,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.events.retain(|e| e.id != event_id);
+                    if self
+                        .event_editor
+                        .as_ref()
+                        .and_then(|e| e.id)
+                        .is_some_and(|id| id == event_id)
+                    {
+                        self.event_editor = None;
+                    }
+                }
+            }
+            ServerEvent::EventInterest {
+                server_id,
+                event_id,
+                user_id,
+                interested,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    if let Some(event) = self.events.iter_mut().find(|e| e.id == event_id) {
+                        if interested {
+                            if !event.interested.contains(&user_id) {
+                                event.interested.push(user_id);
+                            }
+                        } else {
+                            event.interested.retain(|id| *id != user_id);
+                        }
+                    }
+                }
+            }
+            // The start notice is shown as a toast so the member is told an
+            // event has begun, wherever they are in the app.
+            ServerEvent::EventStarting { server_id, event } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.toasts
+                        .add(Toast::new(format!("“{}” is starting now", event.name)));
+                }
+            }
             // Channel permission overrides are enforced server-side; the
             // client ignores the event for now (hiding channels and filtering
             // live events are follow-up tickets).
@@ -455,6 +603,16 @@ impl App {
         self.has_more = false;
         self.replying_to = None;
         self.message_rects.clear();
+        // Events belong to the server just opened; drop the previous server's
+        // list and editor, then load the new one.
+        self.events.clear();
+        self.event_editor = None;
+        self.confirm_delete_event = None;
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadEvents {
+                server_id: server.id,
+            });
+        }
         // Auto-open the first channel.
         if let Some(first) = self.channels.first().cloned() {
             self.select_channel(first);
@@ -508,6 +666,9 @@ impl App {
         self.view = MainView::Chat;
         self.role_editor = None;
         self.confirm_delete_role = None;
+        self.events.clear();
+        self.event_editor = None;
+        self.confirm_delete_event = None;
         self.ws_connected = false;
         self.password.clear();
     }
@@ -547,6 +708,13 @@ impl App {
     /// keeps the 403s the server returns out of the interface.
     fn can_manage_roles(&self) -> bool {
         self.my_permissions().implies(Permissions::MANAGE_ROLES)
+    }
+
+    /// Whether the caller may create and edit events on the current server.
+    /// Gating the event controls here keeps the 403s the server returns out of
+    /// the interface; the server still decides.
+    fn can_manage_events(&self) -> bool {
+        self.my_permissions().implies(Permissions::MANAGE_EVENTS)
     }
 
     /// The position of the caller's highest role, or `i64::MIN` when they have
@@ -600,10 +768,24 @@ impl App {
         }
     }
 
+    /// Open the scheduled-events screen.
+    fn open_events(&mut self) {
+        self.view = MainView::Events;
+        self.event_editor = None;
+        self.confirm_delete_event = None;
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadEvents {
+                server_id: server.id,
+            });
+        }
+    }
+
     fn back_to_chat(&mut self) {
         self.view = MainView::Chat;
         self.role_editor = None;
         self.confirm_delete_role = None;
+        self.event_editor = None;
+        self.confirm_delete_event = None;
     }
 
     fn send_message(&mut self) {
@@ -800,6 +982,7 @@ impl App {
             match self.view {
                 MainView::Chat => self.ui_messages(ui),
                 MainView::Roles => self.ui_roles(ui),
+                MainView::Events => self.ui_events(ui),
             }
             self.ui_dialogs(ui);
         });
@@ -898,6 +1081,21 @@ impl App {
 
             if self.channels.is_empty() && self.current_server.is_some() {
                 ui.label(RichText::new("No channels yet.").small().weak());
+            }
+
+            // Scheduled events. Every member may see them; creating one needs
+            // MANAGE_EVENTS, which the screen itself gates.
+            if self.current_server.is_some() {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let selected = self.view == MainView::Events;
+                if ui.add(Button::tonal("Events").full_width()).clicked() {
+                    self.open_events();
+                }
+                if selected {
+                    ui.label(RichText::new("open").small().weak());
+                }
             }
 
             // Server settings. Only shown when the caller holds MANAGE_ROLES,
@@ -1579,6 +1777,229 @@ impl App {
         });
     }
 
+    // -- scheduled events -------------------------------------------------
+
+    /// The scheduled-events screen: the server's upcoming events, soonest
+    /// first. Every member may see them and mark interest; creating, editing
+    /// and cancelling need [`Permissions::MANAGE_EVENTS`], which the screen
+    /// gates so the 403s the server returns stay out of the interface.
+    fn ui_events(&mut self, ui: &mut Ui) {
+        let Some(server) = self.current_server.clone() else {
+            self.back_to_chat();
+            return;
+        };
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Scheduled Events").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!("{} — upcoming events", server.name))
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        let can_manage = self.can_manage_events();
+        let me = self.user.as_ref().map(|u| u.id);
+        // Snapshot what the UI reads so the editor can borrow `self` mutably.
+        let events = self.events.clone();
+        let channels = self.channels.clone();
+
+        let mut action: Option<EventAction> = None;
+
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            if can_manage {
+                if ui.add(Button::filled("New event")).clicked() {
+                    action = Some(EventAction::Create);
+                }
+                ui.add_space(8.0);
+            }
+
+            if events.is_empty() {
+                ui.label(RichText::new("No upcoming events.").weak());
+            }
+
+            // Soonest first, so the next thing happening is at the top.
+            let mut ordered = events.clone();
+            ordered.sort_by_key(|e| e.starts_at);
+            for event in &ordered {
+                self.ui_event_card(ui, event, me, can_manage, &channels, &mut action);
+            }
+        });
+
+        if let Some(action) = action {
+            self.apply_event_action(&server, action);
+        }
+    }
+
+    /// One event card: what it is, when it starts, where, who is going, and
+    /// the management buttons when the caller may manage events.
+    fn ui_event_card(
+        &mut self,
+        ui: &mut Ui,
+        event: &ScheduledEvent,
+        me: Option<Uuid>,
+        can_manage: bool,
+        channels: &[Channel],
+        action: &mut Option<EventAction>,
+    ) {
+        let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+        let going = me.map(|id| event.interested.contains(&id)).unwrap_or(false);
+
+        egui::Frame::default()
+            .fill(colors.surface)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&event.name).heading().size(16.0));
+                        ui.label(
+                            RichText::new(format_local_time(event.starts_at)).color(colors.primary),
+                        );
+                        if !event.description.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(&event.description)).wrap());
+                        }
+                        // Where: the channel it points at, or the free-text place.
+                        let where_text = match event.channel_id {
+                            Some(cid) => channels
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .map(|c| format!("#{}", c.name))
+                                .unwrap_or_else(|| "a channel".to_string()),
+                            None => event
+                                .place
+                                .clone()
+                                .unwrap_or_else(|| "somewhere".to_string()),
+                        };
+                        ui.label(RichText::new(format!("Where: {where_text}")).small().weak());
+                        ui.label(
+                            RichText::new(format!("Hosted by {}", event.created_by_name))
+                                .small()
+                                .weak(),
+                        );
+                    });
+
+                    ui.add_space(12.0);
+                    // Right-hand column: interest first, then management.
+                    ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
+                        let label = if going { "Going ✓" } else { "I'm going" };
+                        let btn = if going {
+                            Button::tonal(label)
+                        } else {
+                            Button::filled(label)
+                        };
+                        if ui.add(btn).clicked() {
+                            *action = Some(EventAction::ToggleInterest(event.id, !going));
+                        }
+                        ui.label(
+                            RichText::new(format!("{} going", event.interested.len()))
+                                .small()
+                                .weak(),
+                        );
+                        if can_manage {
+                            if ui.add(Button::text("Edit")).clicked() {
+                                *action = Some(EventAction::Edit(event.id));
+                            }
+                            if ui.add(Button::text("Cancel event")).clicked() {
+                                *action = Some(EventAction::AskDelete(event.id));
+                            }
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    /// Turn a UI action into the matching server command.
+    fn apply_event_action(&mut self, server: &Server, action: EventAction) {
+        match action {
+            EventAction::Create => {
+                self.event_editor = Some(EventEditor::new_event());
+            }
+            EventAction::Edit(event_id) => {
+                if let Some(event) = self.events.iter().find(|e| e.id == event_id) {
+                    self.event_editor = Some(EventEditor::from_event(event));
+                }
+            }
+            EventAction::Save => {
+                let Some(editor) = self.event_editor.take() else {
+                    return;
+                };
+                let name = editor.name.trim().to_string();
+                if name.is_empty() {
+                    self.toasts.add(Toast::new("Enter an event name."));
+                    self.event_editor = Some(editor);
+                    return;
+                }
+                // Parse the local date and time into Unix milliseconds.
+                let Some(starts_at) = parse_local_time(&editor.date, &editor.time) else {
+                    self.toasts
+                        .add(Toast::new("Enter a valid start date and time."));
+                    self.event_editor = Some(editor);
+                    return;
+                };
+                let description = editor.description.trim().to_string();
+                let place = editor.place.trim();
+                let place = if place.is_empty() {
+                    None
+                } else {
+                    Some(place.to_string())
+                };
+                match editor.id {
+                    Some(event_id) => {
+                        // An absent `channel_id` means "keep", so clearing the
+                        // channel needs the explicit flag.
+                        let clear_channel = editor.channel_id.is_none();
+                        let request = UpdateEventRequest {
+                            name: Some(name),
+                            description: Some(description),
+                            starts_at: Some(starts_at),
+                            channel_id: editor.channel_id,
+                            clear_channel,
+                            place,
+                        };
+                        self.net.send(Command::UpdateEvent {
+                            server_id: server.id,
+                            event_id,
+                            request,
+                        });
+                    }
+                    None => {
+                        let request = CreateEventRequest {
+                            name,
+                            description,
+                            starts_at,
+                            channel_id: editor.channel_id,
+                            place,
+                        };
+                        self.net.send(Command::CreateEvent {
+                            server_id: server.id,
+                            request,
+                        });
+                    }
+                }
+                self.event_editor = None;
+            }
+            EventAction::AskDelete(event_id) => {
+                self.confirm_delete_event = Some(event_id);
+            }
+            EventAction::ToggleInterest(event_id, interested) => {
+                self.net.send(Command::SetEventInterest {
+                    server_id: server.id,
+                    event_id,
+                    interested,
+                });
+            }
+        }
+    }
+
     // -- dialogs ----------------------------------------------------------
 
     fn ui_dialogs(&mut self, ui: &mut Ui) {
@@ -1727,6 +2148,120 @@ impl App {
             }
         }
 
+        // Create or edit a scheduled event. The start time is typed as a local
+        // date and time and parsed into Unix milliseconds on save, so the
+        // fields never fight the user over formatting while they type.
+        let channels_for_editor = self.channels.clone();
+        let server_for_editor = self.current_server.clone();
+        let mut save_clicked = false;
+        let mut editor_open = false;
+        if let Some(editor) = self.event_editor.as_mut() {
+            let editing_existing = editor.id.is_some();
+            let title = if editing_existing {
+                "Edit event"
+            } else {
+                "New event"
+            };
+            let mut open = true;
+            let chosen = Dialog::new(&mut open, title)
+                .action("Save", ())
+                .cancel("Cancel")
+                .show_with(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_width(280.0);
+                        ui.add(TextField::new(&mut editor.name, "Event name").hint("Movie night"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.set_width(280.0);
+                        ui.add(
+                            TextField::new(&mut editor.description, "Description").hint("optional"),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    // Date and time on separate rows: two fields side by side
+                    // in one horizontal row fight over the keyboard focus.
+                    ui.horizontal(|ui| {
+                        ui.set_width(130.0);
+                        ui.add(TextField::new(&mut editor.date, "Start date").hint("YYYY-MM-DD"));
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.set_width(100.0);
+                        ui.add(TextField::new(&mut editor.time, "Start time").hint("HH:MM"));
+                    });
+                    ui.add_space(4.0);
+                    // Channel or place: the event points at a channel, a
+                    // free-text place, or neither.
+                    let mut select =
+                        Select::new(&mut editor.channel_id, "Channel").hint("No channel");
+                    select = select.option(None, "No channel".to_string());
+                    for channel in &channels_for_editor {
+                        select = select.option(Some(channel.id), format!("#{}", channel.name));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.set_width(280.0);
+                        ui.add(select);
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.set_width(280.0);
+                        ui.add(
+                            TextField::new(&mut editor.place, "Place")
+                                .hint("optional, e.g. the lobby"),
+                        );
+                    });
+                });
+            editor_open = open;
+            save_clicked = chosen.is_some();
+        }
+        if save_clicked {
+            if let Some(server) = &server_for_editor {
+                self.apply_event_action(server, EventAction::Save);
+            }
+        } else if !editor_open {
+            // Closed with Cancel or the X: drop the half-finished editor.
+            self.event_editor = None;
+        }
+
+        // Cancel a scheduled event. Cancelling removes it for everyone, so it
+        // asks first.
+        if let Some(event_id) = self.confirm_delete_event {
+            let event_name = self
+                .events
+                .iter()
+                .find(|e| e.id == event_id)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| "this event".to_string());
+            let mut open = true;
+            let confirmed = Dialog::new(&mut open, "Cancel event")
+                .message(format!(
+                    "Cancel \"{event_name}\"? It will disappear from every member's list."
+                ))
+                .destructive("Cancel event", ())
+                .cancel("Keep")
+                .show(ui)
+                .is_some();
+            if confirmed {
+                self.confirm_delete_event = None;
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::CancelEvent {
+                        server_id: server.id,
+                        event_id,
+                    });
+                }
+                if self
+                    .event_editor
+                    .as_ref()
+                    .and_then(|e| e.id)
+                    .is_some_and(|id| id == event_id)
+                {
+                    self.event_editor = None;
+                }
+            } else if !open {
+                self.confirm_delete_event = None;
+            }
+        }
+
         // Toasts float above everything.
         self.toasts.show(ui);
     }
@@ -1833,6 +2368,17 @@ enum RoleAction {
         role_id: Uuid,
         add: bool,
     },
+}
+
+/// What the user asked the events screen to do, collected during drawing and
+/// applied afterwards so the UI never borrows `self` twice.
+enum EventAction {
+    Create,
+    Edit(Uuid),
+    Save,
+    AskDelete(Uuid),
+    /// Mark or unmark the caller's interest in an event.
+    ToggleInterest(Uuid, bool),
 }
 
 /// The buttons on one row of the role list.
@@ -1967,6 +2513,32 @@ fn format_time(ms: i64) -> String {
         chrono::LocalResult::Single(dt) => dt.format("%H:%M").to_string(),
         _ => String::new(),
     }
+}
+
+/// Format a Unix-millisecond timestamp as a local date and time, e.g.
+/// "Sat 27 Dec 2026, 20:30". This is what lets each member see an event's
+/// start in their own time zone.
+fn format_local_time(ms: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms) {
+        chrono::LocalResult::Single(dt) => dt.format("%a %d %b %Y, %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Parse a local `YYYY-MM-DD` date and `HH:MM` time into Unix milliseconds.
+/// Returns `None` when either field is missing or malformed, so the caller can
+/// ask for a valid start time instead of guessing.
+fn parse_local_time(date: &str, time: &str) -> Option<i64> {
+    use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+    let date = NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d").ok()?;
+    let time = NaiveTime::parse_from_str(time.trim(), "%H:%M").ok()?;
+    let naive = NaiveDateTime::new(date, time);
+    // Interpret the wall-clock time in the member's local zone.
+    Local
+        .from_local_datetime(&naive)
+        .single()
+        .map(|dt| dt.timestamp_millis())
 }
 
 /// The excerpt a reply quotes, matching the server's truncation: at most 100

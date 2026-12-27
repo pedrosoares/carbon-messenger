@@ -45,6 +45,8 @@ pub enum Action {
     ManageServer,
     /// Create, edit, reorder and delete roles, and assign roles to members.
     ManageRoles,
+    /// Create, edit and cancel the server's scheduled events.
+    ManageEvents,
 }
 
 impl Action {
@@ -58,6 +60,7 @@ impl Action {
             Action::Invite => Permissions::CREATE_INVITE,
             Action::ManageServer => Permissions::MANAGE_SERVER,
             Action::ManageRoles => Permissions::MANAGE_ROLES,
+            Action::ManageEvents => Permissions::MANAGE_EVENTS,
         }
     }
 }

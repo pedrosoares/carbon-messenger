@@ -123,6 +123,8 @@ impl Permissions {
     pub const VIDEO: Self = Self(1u64 << 13);
     /// Share a screen or game (streaming; enforced by a later ticket).
     pub const STREAM: Self = Self(1u64 << 14);
+    /// Create, edit and cancel the server's scheduled events.
+    pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -190,6 +192,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::PRIORITY_SPEAKER, "Priority Speaker"),
     (Permissions::VIDEO, "Video"),
     (Permissions::STREAM, "Stream"),
+    (Permissions::MANAGE_EVENTS, "Manage Events"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -513,6 +516,93 @@ pub enum ServerEvent {
         channel_id: Uuid,
         overrides: Vec<ChannelOverride>,
     },
+    /// A scheduled event was created. Sent to every member of the server.
+    EventCreated {
+        server_id: Uuid,
+        event: ScheduledEvent,
+    },
+    /// A scheduled event was edited. Sent to every member of the server.
+    EventUpdated {
+        server_id: Uuid,
+        event: ScheduledEvent,
+    },
+    /// A scheduled event was cancelled. Sent to every member of the server.
+    EventDeleted {
+        server_id: Uuid,
+        event_id: Uuid,
+    },
+    /// A member marked or unmarked their interest in an event.
+    EventInterest {
+        server_id: Uuid,
+        event_id: Uuid,
+        user_id: Uuid,
+        interested: bool,
+    },
+    /// The event is starting now: the in-app notice.
+    EventStarting {
+        server_id: Uuid,
+        event: ScheduledEvent,
+    },
+}
+
+/// A scheduled event in a server.
+///
+/// `starts_at` is Unix milliseconds; clients format it in their own time zone.
+/// An event points either at one of the server's channels (`channel_id`) or at
+/// a free-text place (`place`), or at neither.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledEvent {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub starts_at: i64,
+    pub channel_id: Option<Uuid>,
+    pub place: Option<String>,
+    pub created_by: Uuid,
+    pub created_by_name: String,
+    pub created_at: i64,
+    /// The members who marked interest, oldest first.
+    pub interested: Vec<Uuid>,
+}
+
+/// Creating a scheduled event.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateEventRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// Unix milliseconds.
+    pub starts_at: i64,
+    #[serde(default)]
+    pub channel_id: Option<Uuid>,
+    #[serde(default)]
+    pub place: Option<String>,
+}
+
+/// Editing a scheduled event. Only the fields present are changed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateEventRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub starts_at: Option<i64>,
+    #[serde(default)]
+    pub channel_id: Option<Uuid>,
+    /// `channel_id` alone cannot express "remove the channel", because an
+    /// absent field means "keep". Set this to clear the event's channel.
+    #[serde(default)]
+    pub clear_channel: bool,
+    #[serde(default)]
+    pub place: Option<String>,
+}
+
+/// Marking or unmarking interest in an event.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetInterestRequest {
+    pub interested: bool,
 }
 
 /// Extract the invite code from what the user pasted: either the bare code or

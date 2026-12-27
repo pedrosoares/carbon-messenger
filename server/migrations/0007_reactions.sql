@@ -4,13 +4,14 @@
 -- given emoji at most once, and the count shown in the UI is simply the
 -- number of rows for that (message, emoji).
 --
--- Renumbered from 0005 to 0007 because 0005_bots.sql also claimed version 5.
--- An existing database may have recorded this file as version 5, so it would
--- run again as 0007; the statements are idempotent to make that safe. If a
--- database recorded this file (not 0005_bots) as version 5, sqlx would refuse
--- the changed migration at version 5; the manual fix is
+-- Renumbered from 0005 to 0007: 0005_bots.sql originally also claimed
+-- version 5, and the file is now 0006_bots.sql (ticket #14). An existing
+-- database may have recorded this file as version 5, so it would run again as
+-- 0007; the statements are idempotent to make that safe. If a database
+-- recorded this file (not the bots one) as version 5, sqlx would refuse the
+-- changed migration at version 5; the manual fix is
 --   DELETE FROM _sqlx_migrations WHERE version = 5;
--- which lets 0005_bots run fresh and this file run again as 0007 (a no-op).
+-- which lets 0006_bots run fresh and this file run again as 0007 (a no-op).
 
 CREATE TABLE IF NOT EXISTS message_reactions (
     message_id INTEGER NOT NULL,
