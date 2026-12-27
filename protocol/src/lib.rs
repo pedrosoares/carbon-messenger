@@ -213,9 +213,13 @@ pub const CHANNEL_PERMISSION_BITS: &[(Permissions, &str)] = &[
 
 /// The mask of every channel-level permission bit.
 pub const CHANNEL_PERMISSIONS: Permissions = Permissions(
-    CHANNEL_PERMISSION_BITS
-        .iter()
-        .fold(0u64, |acc, (bit, _)| acc | bit.0),
+    Permissions::VIEW_CHANNEL.bits()
+        | Permissions::POST_MESSAGE.bits()
+        | Permissions::CONNECT.bits()
+        | Permissions::SPEAK.bits()
+        | Permissions::PRIORITY_SPEAKER.bits()
+        | Permissions::VIDEO.bits()
+        | Permissions::STREAM.bits(),
 );
 
 impl Permissions {

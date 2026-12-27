@@ -67,6 +67,8 @@ impl Action {
 #[derive(Clone, Copy, Debug)]
 pub struct RoleContext {
     pub user_id: Uuid,
+    /// The server this context was built for.
+    pub server_id: Uuid,
     pub is_owner: bool,
     /// Union of the permissions of all the user's roles (including
     /// `@everyone`). The owner holds [`Permissions::ADMINISTRATOR`].
@@ -93,6 +95,7 @@ pub async fn role_context(
     if owner_id == user_id.to_string() {
         return Ok(Some(RoleContext {
             user_id,
+            server_id,
             is_owner: true,
             permissions: Permissions::ADMINISTRATOR,
             highest_position: i64::MAX,
@@ -137,6 +140,7 @@ pub async fn role_context(
 
     Ok(Some(RoleContext {
         user_id,
+        server_id,
         is_owner: false,
         permissions,
         highest_position,
