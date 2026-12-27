@@ -337,8 +337,6 @@ pub struct CreateBotRequest {
     pub name: String,
 }
 
-/// A bot owned by a user.
-///
 /// A conversation (DM or, later, group chat).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
@@ -357,7 +355,7 @@ pub struct StartDmRequest {
 }
 
 /// A message in a conversation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConversationMessage {
     pub id: i64,
     pub conversation_id: Uuid,
@@ -470,6 +468,12 @@ pub enum ServerEvent {
         server_id: Uuid,
         user_id: Uuid,
         role_ids: Vec<Uuid>,
+    },
+    /// A new direct message. Sent to every connected socket of both
+    /// conversation participants.
+    DmMessageCreated {
+        conversation_id: Uuid,
+        message: ConversationMessage,
     },
 }
 
