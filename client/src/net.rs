@@ -6,10 +6,11 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateRoleRequest,
-    CreateServerRequest, ErrorBody, Invite, LoginRequest, Message, MessagesResponse, Permissions,
-    RegisterRequest, Role, SendMessageRequest, Server, ServerDetail, ServerEvent,
-    SetMemberRolesRequest, UpdateRoleRequest, User,
+    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateEventRequest,
+    CreateRoleRequest, CreateServerRequest, ErrorBody, Invite, LoginRequest, Message,
+    MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent, SendMessageRequest,
+    Server, ServerDetail, ServerEvent, SetInterestRequest, SetMemberRolesRequest,
+    UpdateEventRequest, UpdateRoleRequest, User,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -98,6 +99,41 @@ pub enum Command {
         user_id: Uuid,
         role_ids: Vec<Uuid>,
     },
+    /// Add or remove the caller's reaction to a message.
+    ToggleReaction {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        emoji: String,
+        /// `true` to add the reaction, `false` to remove it.
+        add: bool,
+    },
+    /// The server's upcoming events, soonest first.
+    LoadEvents {
+        server_id: Uuid,
+    },
+    /// Create a scheduled event.
+    CreateEvent {
+        server_id: Uuid,
+        request: CreateEventRequest,
+    },
+    /// Edit a scheduled event.
+    UpdateEvent {
+        server_id: Uuid,
+        event_id: Uuid,
+        request: UpdateEventRequest,
+    },
+    /// Cancel a scheduled event.
+    CancelEvent {
+        server_id: Uuid,
+        event_id: Uuid,
+    },
+    /// Mark or unmark the caller's interest in an event.
+    SetEventInterest {
+        server_id: Uuid,
+        event_id: Uuid,
+        interested: bool,
+    },
 }
 
 /// Background -> UI.
@@ -126,6 +162,8 @@ pub enum Event {
     InviteCreated(Invite),
     /// The server's roles, ordered by position.
     Roles(Vec<Role>),
+    /// The server's upcoming events, soonest first.
+    Events(Vec<ScheduledEvent>),
     Error(String),
     LoggedOut,
 }
@@ -241,14 +279,14 @@ async fn background(
                     }
                     WsEvent::Event(event) => {
                         // Keep the catch-up watermark fresh from live events too.
-                        if let ServerEvent::MessageCreated { channel_id, message, .. } = &event {
+                        if let ServerEvent::MessageCreated { channel_id, message, .. } = &*event {
                             if Some(*channel_id) == state.current_channel
                                 && message.id > state.last_message_id
                             {
                                 state.last_message_id = message.id;
                             }
                         }
-                        send(Event::Live(event));
+                        send(Event::Live(*event));
                     }
                     WsEvent::Disconnected => send(Event::WsDisconnected),
                 }
@@ -259,7 +297,7 @@ async fn background(
 
 enum WsEvent {
     Ready,
-    Event(ServerEvent),
+    Event(Box<ServerEvent>),
     Disconnected,
 }
 
@@ -647,6 +685,36 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::ToggleReaction {
+            server_id,
+            channel_id,
+            message_id,
+            emoji,
+            add,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!(
+                "/api/servers/{server_id}/channels/{channel_id}/messages/{message_id}/reactions/{}",
+                urlencode(&emoji)
+            );
+            let result = if add {
+                put_json::<_, ()>(
+                    &state.http,
+                    &state.base_url,
+                    &path,
+                    &serde_json::Value::Null,
+                    Some(&token),
+                )
+                .await
+            } else {
+                delete_json(&state.http, &state.base_url, &path, Some(&token)).await
+            };
+            if let Err(e) = result {
+                send(Event::Error(e));
+            }
+        }
         Command::SetMemberRoles {
             server_id,
             user_id,
@@ -672,7 +740,157 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+
+        // -------------------------------------------------------------------
+        // scheduled events
+        // -------------------------------------------------------------------
+        Command::LoadEvents { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/events");
+            match get_json::<Vec<ScheduledEvent>>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(events) => send(Event::Events(events)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateEvent { server_id, request } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/events");
+            match post_json::<_, ScheduledEvent>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // list is authoritative.
+                    if let Ok(events) = get_json::<Vec<ScheduledEvent>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Events(events));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::UpdateEvent {
+            server_id,
+            event_id,
+            request,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/events/{event_id}");
+            match patch_json::<_, ScheduledEvent>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    let path = format!("/api/servers/{server_id}/events");
+                    if let Ok(events) = get_json::<Vec<ScheduledEvent>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Events(events));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CancelEvent {
+            server_id,
+            event_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/events/{event_id}");
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(()) => {
+                    let path = format!("/api/servers/{server_id}/events");
+                    if let Ok(events) = get_json::<Vec<ScheduledEvent>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Events(events));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SetEventInterest {
+            server_id,
+            event_id,
+            interested,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = SetInterestRequest { interested };
+            let path = format!("/api/servers/{server_id}/events/{event_id}/interest");
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // interest lists are authoritative.
+                    let path = format!("/api/servers/{server_id}/events");
+                    if let Ok(events) = get_json::<Vec<ScheduledEvent>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Events(events));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
     }
+}
+
+/// Percent-encode a string for use in a URL path segment.
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 async fn finish_auth(
@@ -797,7 +1015,7 @@ async fn stream_ws(
         match msg {
             Ok(tungstenite::Message::Text(text)) => {
                 if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
-                    let _ = evt_tx.send(WsEvent::Event(event));
+                    let _ = evt_tx.send(WsEvent::Event(Box::new(event)));
                 }
             }
             Ok(tungstenite::Message::Close(_)) => break,

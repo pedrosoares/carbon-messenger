@@ -57,6 +57,16 @@ pub struct ReplyReference {
     pub excerpt: Option<String>,
 }
 
+/// One emoji reaction on a message: the emoji, how many users reacted with
+/// it, and which users those are (so the client can highlight the viewer's
+/// own reactions).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: i64,
+    pub user_ids: Vec<Uuid>,
+}
+
 /// A chat message. `id` is assigned by the server and grows monotonically,
 /// which is what history pagination and catch-up order by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +79,8 @@ pub struct Message {
     pub created_at: i64,
     /// The message this one replies to, with a quote of its parent.
     pub reply_to: Option<ReplyReference>,
+    /// Emoji reactions on this message, ordered by first reaction.
+    pub reactions: Vec<Reaction>,
 }
 
 /// A set of permissions, stored as a bitset. Every permission is one bit;
@@ -222,6 +234,9 @@ pub struct Member {
     pub joined_at: i64,
     /// The roles assigned to this member (not counting `@everyone`).
     pub role_ids: Vec<Uuid>,
+    /// Whether this member is a bot. Bots are ordinary members for
+    /// permissions; the flag is only for display.
+    pub is_bot: bool,
 }
 
 /// Everything the client needs to show one server: its metadata, channels and
@@ -318,6 +333,31 @@ pub struct SetMemberRolesRequest {
     pub role_ids: Vec<Uuid>,
 }
 
+/// The body for creating a bot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateBotRequest {
+    /// The bot's display name, used as its username in chats and member lists.
+    pub name: String,
+}
+
+/// A bot owned by a user.
+///
+/// A bot is an ordinary member: it holds the permissions of its roles and
+/// nothing more. `token` is only present in the responses of the create and
+/// reset-token endpoints, which are the only times the owner is handed the
+/// secret; the list endpoint never returns it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Bot {
+    /// The bot's user id. It is a member like any other.
+    pub id: Uuid,
+    pub username: String,
+    /// The user that owns the bot and may reset its token.
+    pub owner_id: Uuid,
+    pub created_at: i64,
+    /// The bot token, present only on create and reset.
+    pub token: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MessagesResponse {
     /// Oldest first.
@@ -347,6 +387,13 @@ pub enum ServerEvent {
         server_id: Uuid,
         channel_id: Uuid,
         message: Message,
+    },
+    /// The reactions on one message changed.
+    MessageReactionsUpdated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        reactions: Vec<Reaction>,
     },
     MessageDeleted {
         server_id: Uuid,
@@ -467,6 +514,10 @@ pub struct UpdateEventRequest {
     pub starts_at: Option<i64>,
     #[serde(default)]
     pub channel_id: Option<Uuid>,
+    /// `channel_id` alone cannot express "remove the channel", because an
+    /// absent field means "keep". Set this to clear the event's channel.
+    #[serde(default)]
+    pub clear_channel: bool,
     #[serde(default)]
     pub place: Option<String>,
 }

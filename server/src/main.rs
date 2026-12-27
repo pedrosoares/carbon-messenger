@@ -7,8 +7,7 @@
 use std::sync::Arc;
 
 use carbonis_server::{
-    events,
-    routes,
+    events, routes,
     state::{open_db, AppState, Hub},
 };
 

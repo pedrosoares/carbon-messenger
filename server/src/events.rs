@@ -90,7 +90,8 @@ pub(crate) async fn load_event(state: &AppState, event_id: &str) -> Option<Sched
         .unwrap_or_default();
 
     Some(ScheduledEvent {
-        id: Uuid::parse_str(&row.try_get::<String, _>("id").unwrap_or_default()).unwrap_or_default(),
+        id: Uuid::parse_str(&row.try_get::<String, _>("id").unwrap_or_default())
+            .unwrap_or_default(),
         server_id: Uuid::parse_str(&row.try_get::<String, _>("server_id").unwrap_or_default())
             .unwrap_or_default(),
         name: row.try_get("name").unwrap_or_default(),
