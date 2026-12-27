@@ -43,6 +43,20 @@ pub struct Channel {
     pub created_at: i64,
 }
 
+/// A quote of the message a reply refers to.
+///
+/// `author_name` and `excerpt` are `None` when the parent message is gone
+/// (deleted or otherwise unavailable): the reply still shows, and says so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyReference {
+    /// The parent message id, so the client can jump to it.
+    pub id: i64,
+    /// The parent's author, or `None` if the parent is unavailable.
+    pub author_name: Option<String>,
+    /// An excerpt of the parent's text, or `None` if the parent is unavailable.
+    pub excerpt: Option<String>,
+}
+
 /// A chat message. `id` is assigned by the server and grows monotonically,
 /// which is what history pagination and catch-up order by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +67,8 @@ pub struct Message {
     pub author_name: String,
     pub content: String,
     pub created_at: i64,
+    /// The message this one replies to, with a quote of its parent.
+    pub reply_to: Option<ReplyReference>,
 }
 
 /// A set of permissions, stored as a bitset. Every permission is one bit;
@@ -268,6 +284,8 @@ pub struct CreateChannelRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendMessageRequest {
     pub content: String,
+    /// The message this one replies to. Must exist in the same channel.
+    pub reply_to: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

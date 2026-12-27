@@ -10,8 +10,8 @@ use axum::{
 use carbonis_protocol::{
     AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateRoleRequest,
     CreateServerRequest, Invite, LoginRequest, Member, Message, MessagesResponse, Permissions,
-    RegisterRequest, Role, SendMessageRequest, Server, ServerDetail, SetMemberRolesRequest,
-    UpdateRoleRequest, User,
+    RegisterRequest, ReplyReference, Role, SendMessageRequest, Server, ServerDetail,
+    SetMemberRolesRequest, UpdateRoleRequest, User,
 };
 use sqlx::Row;
 use uuid::Uuid;

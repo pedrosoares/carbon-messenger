@@ -50,6 +50,8 @@ pub enum Command {
         server_id: Uuid,
         channel_id: Uuid,
         content: String,
+        /// The message this one replies to, if any.
+        reply_to: Option<i64>,
     },
     LoadOlder {
         server_id: Uuid,
@@ -437,11 +439,12 @@ async fn handle_command(
             server_id,
             channel_id,
             content,
+            reply_to,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = SendMessageRequest { content };
+            let body = SendMessageRequest { content, reply_to };
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/messages");
             // The message comes back over the WebSocket; we only surface errors.
             match post_json::<_, Message>(&state.http, &state.base_url, &path, &body, Some(&token))
