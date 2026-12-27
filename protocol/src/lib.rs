@@ -118,6 +118,18 @@ impl Permissions {
         self.0 & other.0 == other.0
     }
 
+    /// Whether `self` grants `other`, treating [`Permissions::ADMINISTRATOR`]
+    /// as holding every permission.
+    ///
+    /// [`contains`](Self::contains) is a plain bit test, so ADMINISTRATOR does
+    /// not contain the individual bits. This is the rule the server enforces,
+    /// stated once here so the client can mirror it without special-casing the
+    /// owner.
+    pub const fn implies(self, other: Self) -> bool {
+        let admin = Self::ADMINISTRATOR;
+        self.contains(admin) || self.contains(other)
+    }
+
     /// The union of two permission sets.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -128,6 +140,30 @@ impl Permissions {
         self.0 == 0
     }
 }
+
+/// Every permission bit with its display name, in bit order.
+///
+/// The client builds its permission editor from this list, and the server uses
+/// it to name the permissions a caller is missing. A new feature (voice,
+/// streaming, moderation) adds a bit and a name here and both sides follow.
+pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
+    (Permissions::VIEW_SERVER, "View Server"),
+    (Permissions::VIEW_CHANNEL, "View Channel"),
+    (Permissions::POST_MESSAGE, "Post Message"),
+    (Permissions::CREATE_CHANNEL, "Create Channel"),
+    (Permissions::CREATE_INVITE, "Create Invite"),
+    (Permissions::MANAGE_SERVER, "Manage Server"),
+    (Permissions::MANAGE_ROLES, "Manage Roles"),
+    (Permissions::KICK_MEMBERS, "Kick Members"),
+    (Permissions::BAN_MEMBERS, "Ban Members"),
+    (Permissions::TIMEOUT_MEMBERS, "Timeout Members"),
+    (Permissions::CONNECT, "Connect"),
+    (Permissions::SPEAK, "Speak"),
+    (Permissions::PRIORITY_SPEAKER, "Priority Speaker"),
+    (Permissions::VIDEO, "Video"),
+    (Permissions::STREAM, "Stream"),
+    (Permissions::ADMINISTRATOR, "Administrator"),
+];
 
 impl std::ops::BitOr for Permissions {
     type Output = Self;

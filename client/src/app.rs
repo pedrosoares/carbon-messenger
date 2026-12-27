@@ -5,11 +5,12 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Channel, Invite, Member, Message, Server, ServerDetail, ServerEvent,
-    User, INVITE_LINK_PREFIX,
+    invite_code_from_input, Channel, Invite, Member, Message, Permissions, Role, Server,
+    ServerDetail, ServerEvent, User, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
-    icon, scroll_area, Button, Card, Dialog, IconButton, Material, TextField, Toast, Toasts,
+    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, TextField, Toast,
+    Toasts,
 };
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
@@ -31,6 +32,62 @@ enum Screen {
 enum AuthMode {
     SignIn,
     Register,
+}
+
+/// What the central panel shows.
+#[derive(PartialEq, Clone, Copy)]
+enum MainView {
+    Chat,
+    Roles,
+}
+
+/// The role being edited in the role-management screen.
+///
+/// `id` is `None` while creating a new role. `granted` holds one flag per bit
+/// in [`PERMISSION_BITS`], in that order, so the checkboxes and the bitset
+/// cannot drift apart.
+struct RoleEditor {
+    id: Option<Uuid>,
+    name: String,
+    position: String,
+    granted: Vec<bool>,
+}
+
+impl RoleEditor {
+    /// Start editing an existing role.
+    fn from_role(role: &Role) -> Self {
+        Self {
+            id: Some(role.id),
+            name: role.name.clone(),
+            position: role.position.to_string(),
+            granted: PERMISSION_BITS
+                .iter()
+                .map(|(bit, _)| role.permissions.contains(*bit))
+                .collect(),
+        }
+    }
+
+    /// Start creating a role. `position` is empty, which means "top of the
+    /// list" and is left to the server.
+    fn new_role() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            position: String::new(),
+            granted: vec![false; PERMISSION_BITS.len()],
+        }
+    }
+
+    /// The bitset the checkboxes currently describe.
+    fn permissions(&self) -> Permissions {
+        let mut out = Permissions::default();
+        for (i, (bit, _)) in PERMISSION_BITS.iter().enumerate() {
+            if self.granted.get(i).copied().unwrap_or(false) {
+                out |= *bit;
+            }
+        }
+        out
+    }
 }
 
 pub struct App {
@@ -57,10 +114,17 @@ pub struct App {
     current_server: Option<Server>,
     channels: Vec<Channel>,
     members: Vec<Member>,
+    /// The server's roles, ordered by position (highest first).
+    roles: Vec<Role>,
     current_channel: Option<Channel>,
     messages: Vec<Message>,
     has_more: bool,
     input: String,
+
+    // role management
+    view: MainView,
+    /// The role open in the editor; `id: None` means a new role.
+    role_editor: Option<RoleEditor>,
 
     // dialogs
     show_add: bool,
@@ -72,6 +136,8 @@ pub struct App {
     create_channel_name: String,
     show_invite: bool,
     invite: Option<Invite>,
+    /// The role awaiting confirmation before deletion.
+    confirm_delete_role: Option<Uuid>,
 
     // status
     ws_connected: bool,
@@ -115,10 +181,13 @@ impl App {
             current_server: None,
             channels: Vec::new(),
             members: Vec::new(),
+            roles: Vec::new(),
             current_channel: None,
             messages: Vec::new(),
             has_more: false,
             input: String::new(),
+            view: MainView::Chat,
+            role_editor: None,
             show_add: false,
             show_create_server: false,
             create_server_name: String::new(),
@@ -128,6 +197,7 @@ impl App {
             create_channel_name: String::new(),
             show_invite: false,
             invite: None,
+            confirm_delete_role: None,
             ws_connected: false,
             toasts: Toasts::default(),
         }
@@ -190,6 +260,17 @@ impl App {
             }
             Event::ServerDetail(detail) => {
                 self.apply_server_detail(detail);
+            }
+            Event::Roles(roles) => {
+                self.roles = sort_roles(roles);
+                // Drop the editor if the role it was editing went away.
+                if let Some(editor) = &self.role_editor {
+                    if let Some(id) = editor.id {
+                        if !self.roles.iter().any(|r| r.id == id) {
+                            self.role_editor = None;
+                        }
+                    }
+                }
             }
             Event::Messages {
                 channel_id,
@@ -277,11 +358,40 @@ impl App {
                     }
                 }
             }
-            // Role changes are enforced server-side; the member list above
-            // already reflects them through MemberRolesUpdated.
-            ServerEvent::RoleCreated { .. }
-            | ServerEvent::RoleUpdated { .. }
-            | ServerEvent::RoleDeleted { .. } => {}
+            // Role changes arrive live so a member's abilities change without
+            // reconnecting, and the role list stays in step with the server.
+            ServerEvent::RoleCreated { server_id, role } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && !self.roles.iter().any(|r| r.id == role.id)
+                {
+                    self.roles.push(role);
+                    self.roles = sort_roles(std::mem::take(&mut self.roles));
+                }
+            }
+            ServerEvent::RoleUpdated { server_id, role } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    match self.roles.iter_mut().find(|r| r.id == role.id) {
+                        Some(existing) => *existing = role,
+                        None => {
+                            self.roles.push(role);
+                            self.roles = sort_roles(std::mem::take(&mut self.roles));
+                        }
+                    }
+                }
+            }
+            ServerEvent::RoleDeleted { server_id, role_id } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.roles.retain(|r| r.id != role_id);
+                    if self
+                        .role_editor
+                        .as_ref()
+                        .and_then(|e| e.id)
+                        .is_some_and(|id| id == role_id)
+                    {
+                        self.role_editor = None;
+                    }
+                }
+            }
             ServerEvent::MessageDeleted { .. } | ServerEvent::Ready => {}
         }
     }
@@ -290,6 +400,7 @@ impl App {
         self.current_server = Some(detail.server.clone());
         self.channels = detail.channels;
         self.members = detail.members;
+        self.roles = sort_roles(detail.roles);
         self.messages.clear();
         self.has_more = false;
         // Auto-open the first channel.
@@ -333,11 +444,109 @@ impl App {
         self.current_server = None;
         self.channels.clear();
         self.members.clear();
+        self.roles.clear();
         self.current_channel = None;
         self.messages.clear();
         self.input.clear();
+        self.view = MainView::Chat;
+        self.role_editor = None;
+        self.confirm_delete_role = None;
         self.ws_connected = false;
         self.password.clear();
+    }
+
+    // -- permissions ------------------------------------------------------
+
+    /// The permissions the signed-in user holds on the current server: the
+    /// union of their roles' permissions, plus everything for the owner.
+    ///
+    /// This mirrors the server's own check so the UI can hide what would be
+    /// refused. The server still decides; this is only for the interface.
+    fn my_permissions(&self) -> Permissions {
+        let mut perms = Permissions::default();
+        let (Some(user), Some(server)) = (&self.user, &self.current_server) else {
+            return perms;
+        };
+        if server.owner_id == user.id {
+            return Permissions::ADMINISTRATOR;
+        }
+        let mine: Vec<Uuid> = self
+            .members
+            .iter()
+            .find(|m| m.user_id == user.id)
+            .map(|m| m.role_ids.clone())
+            .unwrap_or_default();
+        for role in &self.roles {
+            // The managed `@everyone` role applies to every member; the rest
+            // only when assigned.
+            if role.managed || mine.contains(&role.id) {
+                perms |= role.permissions;
+            }
+        }
+        perms
+    }
+
+    /// Whether the role-management screen may be shown at all. Gating it here
+    /// keeps the 403s the server returns out of the interface.
+    fn can_manage_roles(&self) -> bool {
+        self.my_permissions().implies(Permissions::MANAGE_ROLES)
+    }
+
+    /// The position of the caller's highest role, or `i64::MIN` when they have
+    /// none. Roles at or above it are out of reach, exactly as the server
+    /// enforces.
+    fn my_highest_position(&self) -> i64 {
+        let Some(user) = &self.user else {
+            return i64::MIN;
+        };
+        let Some(server) = &self.current_server else {
+            return i64::MIN;
+        };
+        if server.owner_id == user.id {
+            return i64::MAX;
+        }
+        let mine: Vec<Uuid> = self
+            .members
+            .iter()
+            .find(|m| m.user_id == user.id)
+            .map(|m| m.role_ids.clone())
+            .unwrap_or_default();
+        self.roles
+            .iter()
+            .filter(|r| mine.contains(&r.id))
+            .map(|r| r.position)
+            .max()
+            .unwrap_or(i64::MIN)
+    }
+
+    /// The names of a member's roles, highest position first. `@everyone` is
+    /// left out: it applies to everyone and would only add noise.
+    fn role_names_for(&self, member: &Member) -> Vec<String> {
+        let mut names: Vec<(i64, String)> = self
+            .roles
+            .iter()
+            .filter(|r| !r.managed && member.role_ids.contains(&r.id))
+            .map(|r| (r.position, r.name.clone()))
+            .collect();
+        names.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        names.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Open the role-management screen.
+    fn open_roles(&mut self) {
+        self.view = MainView::Roles;
+        self.role_editor = None;
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadRoles {
+                server_id: server.id,
+            });
+        }
+    }
+
+    fn back_to_chat(&mut self) {
+        self.view = MainView::Chat;
+        self.role_editor = None;
+        self.confirm_delete_role = None;
     }
 
     fn send_message(&mut self) {
@@ -529,7 +738,10 @@ impl App {
 
         // Message view (fills the rest, shown last)
         egui::CentralPanel::default().show(ui, |ui| {
-            self.ui_messages(ui);
+            match self.view {
+                MainView::Chat => self.ui_messages(ui),
+                MainView::Roles => self.ui_roles(ui),
+            }
             self.ui_dialogs(ui);
         });
     }
@@ -628,6 +840,24 @@ impl App {
             if self.channels.is_empty() && self.current_server.is_some() {
                 ui.label(RichText::new("No channels yet.").small().weak());
             }
+
+            // Server settings. Only shown when the caller holds MANAGE_ROLES,
+            // so the screen never offers an action the server would refuse.
+            if self.current_server.is_some() && self.can_manage_roles() {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let selected = self.view == MainView::Roles;
+                if ui
+                    .add(Button::tonal("Roles & Permissions").full_width())
+                    .clicked()
+                {
+                    self.open_roles();
+                }
+                if selected {
+                    ui.label(RichText::new("open").small().weak());
+                }
+            }
         });
     }
 
@@ -653,9 +883,29 @@ impl App {
                 .weak(),
         );
         ui.add_space(6.0);
+
+        // Members are grouped by their highest role, highest first, so the
+        // hierarchy is visible at a glance. Members with no role come last.
         let members = self.members.clone();
-        for member in &members {
-            ui.horizontal(|ui| {
+        let mut ranked: Vec<(i64, Member)> = members
+            .iter()
+            .map(|m| {
+                let highest = self
+                    .roles
+                    .iter()
+                    .filter(|r| m.role_ids.contains(&r.id))
+                    .map(|r| r.position)
+                    .max()
+                    .unwrap_or(i64::MIN);
+                (highest, m.clone())
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.username.cmp(&b.1.username)));
+
+        let me = self.user.as_ref().map(|u| u.id);
+        for (_position, member) in &ranked {
+            let roles = self.role_names_for(member);
+            ui.horizontal_top(|ui| {
                 avatar_circle(
                     ui,
                     &member.username,
@@ -663,9 +913,33 @@ impl App {
                     colors_surface(ui),
                     Color32::WHITE,
                 );
-                ui.label(&member.username);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        let label = if Some(member.user_id) == me {
+                            format!("{} (you)", member.username)
+                        } else {
+                            member.username.clone()
+                        };
+                        ui.label(RichText::new(label).strong());
+                    });
+                    if roles.is_empty() {
+                        ui.label(RichText::new("no roles").small().weak());
+                    } else {
+                        // One line per role, highest first.
+                        for role in &roles {
+                            ui.label(
+                                RichText::new(role).small().color(
+                                    carbonis_ui::current_theme(ui.ctx())
+                                        .tokens()
+                                        .colors
+                                        .on_surface_muted,
+                                ),
+                            );
+                        }
+                    }
+                });
             });
-            ui.add_space(4.0);
+            ui.add_space(6.0);
         }
     }
 
@@ -809,6 +1083,327 @@ impl App {
         ui.add_space(8.0);
     }
 
+    // -- role management --------------------------------------------------
+
+    /// The server role-management screen: the role list, the editor for the
+    /// selected role, and role assignment per member.
+    ///
+    /// Everything here is gated on the caller holding MANAGE_ROLES, and the
+    /// controls for roles at or above the caller's highest role are disabled,
+    /// so the 403s the server returns are not reachable from the UI.
+    fn ui_roles(&mut self, ui: &mut Ui) {
+        let Some(server) = self.current_server.clone() else {
+            self.back_to_chat();
+            return;
+        };
+        // The caller may have lost MANAGE_ROLES through a live change.
+        if !self.can_manage_roles() {
+            self.back_to_chat();
+            return;
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Roles & Permissions").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                "{} — roles below your highest role can be edited",
+                server.name
+            ))
+            .small()
+            .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Snapshot what the UI reads, so the editor can borrow `self` mutably.
+        let roles = self.roles.clone();
+        let members = self.members.clone();
+        let selected = self.role_editor.as_ref().and_then(|e| e.id);
+        let is_owner = self
+            .user
+            .as_ref()
+            .map(|u| u.id == server.owner_id)
+            .unwrap_or(false);
+        let my_position = self.my_highest_position();
+        // A role the caller may manage sits strictly below their highest role.
+        let manageable = |role: &Role| is_owner || role.position < my_position;
+
+        // Two columns: the role list on the left, the editor and the member
+        // assignment on the right. Nested panels keep the two borrows of
+        // `self` sequential.
+        let width = ui.available_width();
+        let left_w = 300.0_f32.min(width * 0.42);
+
+        // -- left: the role list ------------------------------------------
+        let mut action: Option<RoleAction> = None;
+        egui::Panel::left("role_list")
+            .exact_size(left_w)
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    if ui.add(Button::filled("New role").full_width()).clicked() {
+                        action = Some(RoleAction::Create);
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("ROLES — top to bottom").small().weak());
+                    ui.add_space(4.0);
+
+                    if roles.is_empty() {
+                        ui.label(RichText::new("No roles yet.").small().weak());
+                    }
+
+                    // Ordered by position, highest first.
+                    let ordered = sort_roles(roles.clone());
+                    for (index, role) in ordered.iter().enumerate() {
+                        let is_selected = selected == Some(role.id);
+                        let editable = manageable(role);
+
+                        let response = role_row(
+                            ui,
+                            role,
+                            is_selected,
+                            editable,
+                            index > 0,
+                            index + 1 < ordered.len(),
+                        );
+                        if response.edit && editable {
+                            action = Some(RoleAction::Edit(role.id));
+                        }
+                        if response.up && editable {
+                            action = Some(RoleAction::MoveUp(role.id));
+                        }
+                        if response.down && editable {
+                            action = Some(RoleAction::MoveDown(role.id));
+                        }
+                        if response.delete && editable && !role.managed {
+                            action = Some(RoleAction::AskDelete(role.id));
+                        }
+                    }
+                });
+            });
+
+        // -- right: the editor and member assignment ----------------------
+        egui::CentralPanel::default().show(ui, |ui| {
+            scroll_area(ui.ctx()).show(ui, |ui| {
+                match &mut self.role_editor {
+                    None => {
+                        ui.add_space(20.0);
+                        ui.label(
+                            RichText::new("Select a role to edit, or create a new one.").weak(),
+                        );
+                    }
+                    Some(editor) => {
+                        let editing_existing = editor.id.is_some();
+                        let title = if editing_existing {
+                            "Edit role"
+                        } else {
+                            "New role"
+                        };
+                        ui.label(RichText::new(title).heading().size(16.0));
+                        ui.add_space(6.0);
+
+                        ui.horizontal(|ui| {
+                            ui.set_width(220.0);
+                            ui.add(TextField::new(&mut editor.name, "Role name").hint("Moderator"));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.set_width(220.0);
+                            let position = ui.add(
+                                TextField::new(&mut editor.position, "Position")
+                                    .hint("higher is above"),
+                            );
+                            if !editing_existing {
+                                position.on_hover_text(
+                                    "Leave empty to put the role at the top of the list.",
+                                );
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        ui.label(RichText::new("PERMISSIONS").small().weak());
+                        ui.add_space(2.0);
+                        // One checkbox per bit in PERMISSION_BITS, in order, so
+                        // the flags and the bitset cannot drift apart.
+                        for (i, (_, name)) in PERMISSION_BITS.iter().enumerate() {
+                            let mut checked = *editor.granted.get(i).unwrap_or(&false);
+                            if ui.add(Checkbox::new(&mut checked, *name)).clicked() {
+                                editor.granted[i] = checked;
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(Button::filled("Save")).clicked() {
+                                action = Some(RoleAction::Save);
+                            }
+                            if ui.add(Button::text("Cancel")).clicked() {
+                                action = Some(RoleAction::Cancel);
+                            }
+                        });
+
+                        // Member assignment, only once the role exists.
+                        if let Some(role_id) = editor.id {
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("MEMBERS WITH THIS ROLE").small().weak());
+                            ui.add_space(4.0);
+
+                            let mut sorted = members.clone();
+                            sorted.sort_by(|a, b| a.username.cmp(&b.username));
+                            // The role being edited decides what may be assigned.
+                            let role = roles.iter().find(|r| r.id == role_id);
+                            let enabled = role.map(manageable).unwrap_or(false);
+                            for member in &sorted {
+                                let mut has = member.role_ids.contains(&role_id);
+                                let mut toggle = ui.add_enabled(
+                                    enabled,
+                                    Checkbox::new(&mut has, &member.username),
+                                );
+                                if !enabled {
+                                    toggle = toggle.on_hover_text(
+                                        "This role is at or above your highest role.",
+                                    );
+                                }
+                                if toggle.clicked() {
+                                    action = Some(RoleAction::Assign {
+                                        user_id: member.user_id,
+                                        role_id,
+                                        add: has,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        // -- apply what the user asked for --------------------------------
+        if let Some(action) = action {
+            self.apply_role_action(&server, action);
+        }
+    }
+
+    /// Turn a UI action into the matching server command.
+    fn apply_role_action(&mut self, server: &Server, action: RoleAction) {
+        match action {
+            RoleAction::Create => {
+                self.role_editor = Some(RoleEditor::new_role());
+            }
+            RoleAction::Edit(role_id) => {
+                if let Some(role) = self.roles.iter().find(|r| r.id == role_id) {
+                    self.role_editor = Some(RoleEditor::from_role(role));
+                }
+            }
+            RoleAction::Cancel => {
+                self.role_editor = None;
+            }
+            RoleAction::Save => {
+                let Some(editor) = self.role_editor.take() else {
+                    return;
+                };
+                let name = editor.name.trim().to_string();
+                if name.is_empty() {
+                    self.toasts.add(Toast::new("Enter a role name."));
+                    // Put the half-finished editor back.
+                    self.role_editor = Some(editor);
+                    return;
+                }
+                let position = editor.position.trim().parse::<i64>().ok();
+                let permissions = editor.permissions();
+                match editor.id {
+                    Some(role_id) => self.net.send(Command::UpdateRole {
+                        server_id: server.id,
+                        role_id,
+                        name,
+                        permissions: permissions.bits(),
+                        position: position.unwrap_or(0),
+                    }),
+                    None => self.net.send(Command::CreateRole {
+                        server_id: server.id,
+                        name,
+                        permissions: permissions.bits(),
+                        position,
+                    }),
+                }
+            }
+            RoleAction::AskDelete(role_id) => {
+                self.confirm_delete_role = Some(role_id);
+            }
+            RoleAction::MoveUp(role_id) => self.move_role(server, role_id, 1),
+            RoleAction::MoveDown(role_id) => self.move_role(server, role_id, -1),
+            RoleAction::Assign {
+                user_id,
+                role_id,
+                add,
+            } => {
+                // The endpoint replaces the member's whole role list, so send
+                // the current list with this role added or removed.
+                let current: Vec<Uuid> = self
+                    .members
+                    .iter()
+                    .find(|m| m.user_id == user_id)
+                    .map(|m| m.role_ids.clone())
+                    .unwrap_or_default();
+                let mut role_ids = current;
+                if add {
+                    if !role_ids.contains(&role_id) {
+                        role_ids.push(role_id);
+                    }
+                } else {
+                    role_ids.retain(|id| *id != role_id);
+                }
+                self.net.send(Command::SetMemberRoles {
+                    server_id: server.id,
+                    user_id,
+                    role_ids,
+                });
+            }
+        }
+    }
+
+    /// Swap a role's position with its neighbour, which is how reordering is
+    /// expressed over the API (there is no bulk reorder endpoint).
+    fn move_role(&mut self, server: &Server, role_id: Uuid, direction: i64) {
+        let ordered = sort_roles(self.roles.clone());
+        let Some(index) = ordered.iter().position(|r| r.id == role_id) else {
+            return;
+        };
+        let target = index as i64 + direction;
+        if target < 0 || target >= ordered.len() as i64 {
+            return;
+        }
+        let Some(neighbour) = ordered.get(target as usize).cloned() else {
+            return;
+        };
+        let Some(role) = ordered.get(index).cloned() else {
+            return;
+        };
+        // Exchange the two positions.
+        self.net.send(Command::UpdateRole {
+            server_id: server.id,
+            role_id: role.id,
+            name: role.name.clone(),
+            permissions: role.permissions.bits(),
+            position: neighbour.position,
+        });
+        self.net.send(Command::UpdateRole {
+            server_id: server.id,
+            role_id: neighbour.id,
+            name: neighbour.name.clone(),
+            permissions: neighbour.permissions.bits(),
+            position: role.position,
+        });
+    }
+
     // -- dialogs ----------------------------------------------------------
 
     fn ui_dialogs(&mut self, ui: &mut Ui) {
@@ -913,6 +1508,50 @@ impl App {
             }
         }
 
+        // Delete a role. Deleting also unassigns it from every member, so it
+        // asks first.
+        if let Some(role_id) = self.confirm_delete_role {
+            let role_name = self
+                .roles
+                .iter()
+                .find(|r| r.id == role_id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "this role".to_string());
+            let mut open = true;
+            let mut confirmed = false;
+            Dialog::new(&mut open, "Delete role")
+                .message(format!(
+                    "Delete \"{role_name}\"? Members will lose it, and the change reaches \
+                     them without reconnecting."
+                ))
+                .action("Delete", ())
+                .cancel("Keep")
+                .show_with(ui, |ui| {
+                    if ui.add(Button::filled("Delete role")).clicked() {
+                        confirmed = true;
+                    }
+                });
+            if confirmed {
+                self.confirm_delete_role = None;
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::DeleteRole {
+                        server_id: server.id,
+                        role_id,
+                    });
+                }
+                if self
+                    .role_editor
+                    .as_ref()
+                    .and_then(|e| e.id)
+                    .is_some_and(|id| id == role_id)
+                {
+                    self.role_editor = None;
+                }
+            } else if !open {
+                self.confirm_delete_role = None;
+            }
+        }
+
         // Toasts float above everything.
         self.toasts.show(ui);
     }
@@ -1002,6 +1641,131 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
         text_color,
     );
     response.clicked()
+}
+
+/// What the user asked the role screen to do, collected during drawing and
+/// applied afterwards so the UI never borrows `self` twice.
+enum RoleAction {
+    Create,
+    Edit(Uuid),
+    Save,
+    Cancel,
+    AskDelete(Uuid),
+    MoveUp(Uuid),
+    MoveDown(Uuid),
+    Assign {
+        user_id: Uuid,
+        role_id: Uuid,
+        add: bool,
+    },
+}
+
+/// The buttons on one row of the role list.
+struct RoleRowResponse {
+    edit: bool,
+    up: bool,
+    down: bool,
+    delete: bool,
+}
+
+/// A row in the role list: the role's name and position, plus edit, reorder
+/// and delete buttons. Roles the caller may not manage are drawn dimmed with
+/// their buttons disabled.
+fn role_row(
+    ui: &mut Ui,
+    role: &Role,
+    selected: bool,
+    editable: bool,
+    can_up: bool,
+    can_down: bool,
+) -> RoleRowResponse {
+    let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+    let mut out = RoleRowResponse {
+        edit: false,
+        up: false,
+        down: false,
+        delete: false,
+    };
+
+    let frame = egui::Frame::default()
+        .fill(if selected {
+            colors.control
+        } else {
+            Color32::TRANSPARENT
+        })
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(6, 4));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            // Reserve the button strip first so a long role name truncates
+            // instead of pushing the buttons out of the panel.
+            let strip = 104.0_f32;
+            let name_width = (ui.available_width() - strip).max(40.0);
+
+            let name = if role.managed {
+                format!("@{}", role.name.trim_start_matches('@'))
+            } else {
+                role.name.clone()
+            };
+            let mut text = RichText::new(name);
+            if !editable {
+                text = text.weak();
+            }
+            let label = ui
+                .scope(|ui| {
+                    ui.set_width(name_width);
+                    ui.add(egui::Label::new(text).truncate())
+                })
+                .inner;
+            if label.clicked() && editable {
+                out.edit = true;
+            }
+            // Pad out to the reserved width so the buttons start at the same
+            // x on every row, whatever the name length.
+            ui.add_space((name_width - label.rect.width()).max(0.0));
+
+            // The icon set has no up/down arrows, so reorder uses text.
+            let up = ui.add_sized(
+                Vec2::new(24.0, 20.0),
+                egui::Button::new(RichText::new("\u{25B2}").size(10.0)),
+            );
+            if up.on_hover_text("Move this role up").clicked() && editable && can_up {
+                out.up = true;
+            }
+            let down = ui.add_sized(
+                Vec2::new(24.0, 20.0),
+                egui::Button::new(RichText::new("\u{25BC}").size(10.0)),
+            );
+            if down.on_hover_text("Move this role down").clicked() && editable && can_down {
+                out.down = true;
+            }
+            let delete = ui
+                .add_enabled(
+                    editable && !role.managed,
+                    IconButton::new(icon::DELETE, "Delete role"),
+                )
+                .on_hover_text(if role.managed {
+                    "The @everyone role cannot be deleted"
+                } else {
+                    "Delete this role"
+                });
+            if delete.clicked() {
+                out.delete = true;
+            }
+        });
+    });
+    out
+}
+
+/// Order roles the way the list is shown: highest position first, ties broken
+/// by name so the order is stable.
+fn sort_roles(mut roles: Vec<Role>) -> Vec<Role> {
+    roles.sort_by(|a, b| {
+        b.position
+            .cmp(&a.position)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    roles
 }
 
 /// Up to two uppercase initials from a name.

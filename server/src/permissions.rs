@@ -162,7 +162,7 @@ pub async fn check(
     match role_context(state, user_id, server_id).await? {
         // The owner holds every permission.
         Some(ctx) if ctx.is_owner => Ok(()),
-        Some(ctx) if ctx.permissions.contains(action.permission()) => Ok(()),
+        Some(ctx) if ctx.permissions.implies(action.permission()) => Ok(()),
         // Not a member, or a member without the permission.
         _ => Err(AppError::Forbidden),
     }
@@ -177,8 +177,10 @@ pub async fn require_manage_roles(
     let ctx = role_context(state, actor_id, server_id)
         .await?
         .ok_or(AppError::Forbidden)?;
-    if !ctx.is_owner && !ctx.permissions.contains(Permissions::MANAGE_ROLES) {
-        return Err(AppError::Forbidden);
+    if !ctx.is_owner && !ctx.permissions.implies(Permissions::MANAGE_ROLES) {
+        return Err(AppError::Denied(
+            "you need the Manage Roles permission to manage roles".into(),
+        ));
     }
     Ok(ctx)
 }
@@ -186,6 +188,9 @@ pub async fn require_manage_roles(
 /// Load `role_id` and verify the actor may manage it: the role must belong to
 /// the server and sit strictly below the actor's highest role. The owner may
 /// manage any role.
+///
+/// The error names the role and the rule it broke, so a client can show the
+/// user what to do instead of a bare 403.
 pub async fn require_can_manage_role(
     state: &AppState,
     actor: &RoleContext,
@@ -204,7 +209,10 @@ pub async fn require_can_manage_role(
 
     let role = role_from_row(&row);
     if !actor.is_owner && role.position >= actor.highest_position {
-        return Err(AppError::Forbidden);
+        return Err(AppError::Denied(format!(
+            "\"{}\" is not below your highest role, so you cannot manage it",
+            role.name
+        )));
     }
     Ok(role)
 }
@@ -212,10 +220,18 @@ pub async fn require_can_manage_role(
 /// A member may only grant permissions they hold themselves. The owner holds
 /// everything and may grant anything.
 pub fn check_grantable(actor: &RoleContext, granted: Permissions) -> Result<()> {
-    if actor.is_owner || actor.permissions.contains(granted) {
+    if actor.is_owner || actor.permissions.implies(granted) {
         Ok(())
     } else {
-        Err(AppError::Forbidden)
+        let missing: Vec<&str> = carbonis_protocol::PERMISSION_BITS
+            .iter()
+            .filter(|(bit, _)| granted.contains(*bit) && !actor.permissions.contains(*bit))
+            .map(|(_, name)| *name)
+            .collect();
+        Err(AppError::Denied(format!(
+            "you cannot grant {} because you do not hold it yourself",
+            missing.join(", ")
+        )))
     }
 }
 

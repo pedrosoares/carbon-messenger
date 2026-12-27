@@ -728,6 +728,8 @@ async fn create_role(
     let actor = permissions::require_manage_roles(&state, user.id, server_id).await?;
 
     let name = clean_name(&body.name).ok_or_else(|| AppError::BadRequest("invalid name".into()))?;
+    // Role names identify a role in the UI, so they are unique per server.
+    ensure_name_free(&state, server_id, &name, None).await?;
     let permissions = body.permissions.unwrap_or_default();
     // A role manager may only grant permissions they hold themselves.
     permissions::check_grantable(&actor, permissions)?;
@@ -746,8 +748,13 @@ async fn create_role(
         }
     };
     // A role manager may not create a role at or above their own highest role.
+    // The default position is "top of the list", which is always above a role
+    // manager, so say so rather than returning a bare 403.
     if !actor.is_owner && position >= actor.highest_position {
-        return Err(AppError::Forbidden);
+        return Err(AppError::Denied(format!(
+            "a new role would sit at position {position}, at or above your own highest role; \
+             ask the owner to create it, or give it a lower position"
+        )));
     }
 
     let role_id = Uuid::new_v4();
@@ -800,7 +807,10 @@ async fn update_role(
 
     let name = match &body.name {
         Some(name) => {
-            Some(clean_name(name).ok_or_else(|| AppError::BadRequest("invalid name".into()))?)
+            let name =
+                clean_name(name).ok_or_else(|| AppError::BadRequest("invalid name".into()))?;
+            ensure_name_free(&state, server_id, &name, Some(role_id)).await?;
+            Some(name)
         }
         None => None,
     };
@@ -817,7 +827,10 @@ async fn update_role(
             // A role manager may not move a role to or above their own
             // highest role.
             if !actor.is_owner && position >= actor.highest_position {
-                return Err(AppError::Forbidden);
+                return Err(AppError::Denied(format!(
+                    "\"{}\" would sit at position {position}, at or above your own highest role",
+                    current.name
+                )));
             }
             Some(position)
         }
@@ -966,6 +979,47 @@ async fn broadcast_role(state: &AppState, server_id: Uuid, event: carbonis_proto
         .hub
         .send_to_server(server_id, &member_ids, event)
         .await;
+}
+
+/// Refuse a role name another role on the server already uses. `keep` is the
+/// role being renamed, which may of course keep its own name.
+///
+/// The comparison ignores case: "mod" and "Mod" are the same role to anyone
+/// reading the member list, so letting both exist would only cause confusion.
+async fn ensure_name_free(
+    state: &AppState,
+    server_id: Uuid,
+    name: &str,
+    keep: Option<Uuid>,
+) -> Result<()> {
+    let taken: Option<String> = match keep {
+        Some(keep) => {
+            sqlx::query_scalar(
+                "SELECT name FROM roles
+                 WHERE server_id = ? AND name COLLATE NOCASE = ? AND id <> ?",
+            )
+            .bind(server_id.to_string())
+            .bind(name)
+            .bind(keep.to_string())
+            .fetch_optional(&state.db)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT name FROM roles WHERE server_id = ? AND name COLLATE NOCASE = ?",
+            )
+            .bind(server_id.to_string())
+            .bind(name)
+            .fetch_optional(&state.db)
+            .await?
+        }
+    };
+    match taken {
+        Some(_) => Err(AppError::Conflict(format!(
+            "a role named \"{name}\" already exists on this server"
+        ))),
+        None => Ok(()),
+    }
 }
 
 async fn invite_preview(

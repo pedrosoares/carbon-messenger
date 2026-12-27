@@ -1489,6 +1489,531 @@ async fn role_manager_cannot_edit_higher_role_or_over_grant() {
     server.stop().await;
 }
 
+// ---------------------------------------------------------------------------
+// Upgrade path: a server that predates the roles table still gets @everyone
+// ---------------------------------------------------------------------------
+
+/// Build a database that looks like it was written by the binary *before*
+/// ticket #2: schema version 1 only, one server with a member, and no `roles`
+/// table at all.
+async fn legacy_db(path: &str) -> (Uuid, Uuid, String) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{path}?mode=rwc"))
+        .await
+        .expect("connect legacy db");
+
+    // Apply 0001 by hand and record it, so `open_db` later sees version 1 as
+    // already applied and runs only 0002 and 0003. The bookkeeping table is
+    // created the same way sqlx creates it.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+            version BIGINT PRIMARY KEY,
+            description TEXT NOT NULL,
+            installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            success BOOLEAN NOT NULL,
+            checksum BLOB NOT NULL,
+            execution_time BIGINT NOT NULL
+        )",
+    )
+    .execute(&pool)
+    .await
+    .expect("create migrations table");
+
+    let migrator = sqlx::migrate!("./migrations");
+    let v1 = migrator
+        .iter()
+        .find(|m| m.version == 1)
+        .expect("migration 1");
+    sqlx::raw_sql(v1.sql.as_ref())
+        .execute(&pool)
+        .await
+        .expect("apply 0001");
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (?, ?, 1, ?, -1)",
+    )
+    .bind(v1.version)
+    .bind(v1.description.as_ref())
+    .bind(v1.checksum.as_ref())
+    .execute(&pool)
+    .await
+    .expect("record 0001");
+
+    let owner = Uuid::new_v4();
+    let member = Uuid::new_v4();
+    let server_id = Uuid::new_v4();
+    let now = 1_700_000_000_000i64;
+    for (id, email) in [(owner, "owner@example.com"), (member, "member@example.com")] {
+        sqlx::query(
+            "INSERT INTO users (id, email, username, password_hash, created_at)
+             VALUES (?, ?, ?, 'not-a-real-hash', ?)",
+        )
+        .bind(id.to_string())
+        .bind(email)
+        .bind("legacy")
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("insert user");
+    }
+    sqlx::query(
+        "INSERT INTO servers (id, name, owner_id, created_at) VALUES (?, 'Old Server', ?, ?)",
+    )
+    .bind(server_id.to_string())
+    .bind(owner.to_string())
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("insert server");
+    sqlx::query(
+        "INSERT INTO channels (id, server_id, name, kind, position, created_at)
+         VALUES (?, ?, 'general', 'text', 0, ?)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(server_id.to_string())
+    .bind(now)
+    .execute(&pool)
+    .await
+    .expect("insert channel");
+    for id in [owner, member] {
+        sqlx::query("INSERT INTO server_members (server_id, user_id, joined_at) VALUES (?, ?, ?)")
+            .bind(server_id.to_string())
+            .bind(id.to_string())
+            .bind(now)
+            .execute(&pool)
+            .await
+            .expect("insert member");
+    }
+
+    (owner, member, server_id.to_string())
+}
+
+#[tokio::test]
+async fn migration_backfills_everyone_for_existing_servers() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let path = tmp.path().to_str().unwrap();
+    let (_owner, _legacy_member, server_id) = legacy_db(path).await;
+
+    // Upgrading runs 0002 (creates the tables) and 0003 (backfills).
+    let db = open_db(path).await.expect("open upgraded db");
+
+    let roles: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT name, position, permissions, managed FROM roles WHERE server_id = ?",
+    )
+    .bind(server_id.clone())
+    .fetch_all(&db)
+    .await
+    .expect("select roles");
+
+    assert_eq!(
+        roles.len(),
+        1,
+        "the legacy server must end up with exactly one role, got {roles:?}"
+    );
+    assert_eq!(roles[0].0, "@everyone");
+    assert_eq!(roles[0].1, 0, "@everyone sits at position 0");
+    assert_eq!(roles[0].2, 31, "@everyone holds the default permissions");
+    assert_eq!(roles[0].3, 1, "@everyone is managed");
+
+    // Running the migration again changes nothing: the guard holds.
+    let db2 = open_db(path).await.expect("re-open upgraded db");
+    let again: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM roles WHERE server_id = ?")
+        .bind(server_id.clone())
+        .fetch_one(&db2)
+        .await
+        .expect("count roles");
+    assert_eq!(again, 1, "the backfill must be idempotent");
+
+    // And the API works for a member again: reading the server and listing its
+    // roles are both allowed, which is what broke before the backfill.
+    let server = TestServer::start(path).await;
+    let alice = register(&server, "newcomer@example.com", "password123").await;
+    sqlx::query("INSERT INTO server_members (server_id, user_id, joined_at) VALUES (?, ?, ?)")
+        .bind(server_id.clone())
+        .bind(alice.user.id.to_string())
+        .bind(now_ms())
+        .execute(&db)
+        .await
+        .expect("join legacy server");
+
+    let resp = get_json(&server, &format!("/api/servers/{server_id}"), &alice.token)
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "a member must be able to read a server that predates the roles table"
+    );
+    let detail: ServerDetail = resp.json().await.unwrap();
+    assert_eq!(detail.server.name, "Old Server");
+
+    let resp = get_json(
+        &server,
+        &format!("/api/servers/{server_id}/roles"),
+        &alice.token,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::OK,
+        "a member must be able to list the roles of a server that predates the roles table"
+    );
+    let listed: Vec<carbonis_protocol::Role> = resp.json().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "@everyone");
+
+    // Posting works too: the backfilled @everyone grants SEND_MESSAGES.
+    let channel_id = detail.channels[0].id;
+    let resp = reqwest::Client::new()
+        .post(server.url(&format!(
+            "/api/servers/{server_id}/channels/{channel_id}/messages"
+        )))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "still works after the upgrade".into(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::CREATED,
+        "a member must still be able to post after the upgrade"
+    );
+
+    server.stop().await;
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+// ---------------------------------------------------------------------------
+// QA round 1: duplicate role names, and errors that say what went wrong
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn duplicate_role_names_are_refused() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let alice = register(&server, "alice@example.com", "password123").await;
+
+    let client = reqwest::Client::new();
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Roles".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // The first "Mod" is fine.
+    let url = server.url(&format!("/api/servers/{}/roles", srv.id));
+    let create = |name: &str| {
+        let client = client.clone();
+        let url = url.clone();
+        let token = alice.token.clone();
+        let name = name.to_string();
+        async move {
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&carbonis_protocol::CreateRoleRequest {
+                    name,
+                    permissions: None,
+                    position: None,
+                })
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    let resp = create("Mod").await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let first: carbonis_protocol::Role = resp.json().await.unwrap();
+
+    // A second one with the same name is refused, with a message that says so.
+    let resp = create("Mod").await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+    let body: ErrorBody = resp.json().await.unwrap();
+    assert!(
+        body.error.contains("already exists"),
+        "unexpected error: {}",
+        body.error
+    );
+
+    // A different case is the same name.
+    let resp = create("mod").await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Renaming a role onto another role's name is refused too.
+    let resp = create("Admin").await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let admin: carbonis_protocol::Role = resp.json().await.unwrap();
+
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, first.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: Some("Admin".into()),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Renaming it to something free works.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, first.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: Some("Moderator".into()),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Keeping its own name is not a conflict.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, first.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: Some("Moderator".into()),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let _: carbonis_protocol::Role = resp.json().await.unwrap();
+    let _ = admin;
+
+    // Two servers may each have a "Mod".
+    let other: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Other".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", other.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Mod".into(),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn role_errors_explain_themselves() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+
+    let client = reqwest::Client::new();
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Roles".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Bob joins and is given MANAGE_ROLES, but nothing else.
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+
+    let manager: carbonis_protocol::Role = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Manager".into(),
+            permissions: Some(carbonis_protocol::Permissions::MANAGE_ROLES),
+            position: Some(5),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .put(server.url(&format!(
+            "/api/servers/{}/members/{}/roles",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetMemberRolesRequest {
+            role_ids: vec![manager.id],
+        })
+        .send()
+        .await
+        .unwrap();
+
+    // Bob now manages roles. Creating one with the default position puts it at
+    // the top of the list, above him: the refusal must say why.
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Too High".into(),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: ErrorBody = resp.json().await.unwrap();
+    assert!(
+        body.error.contains("highest role"),
+        "the error should explain the position rule, got: {}",
+        body.error
+    );
+
+    // The same role at a position below Bob is fine.
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Helper".into(),
+            permissions: None,
+            position: Some(2),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let helper: carbonis_protocol::Role = resp.json().await.unwrap();
+
+    // Granting a permission Bob does not hold is refused, and names it.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, helper.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: None,
+            permissions: Some(carbonis_protocol::Permissions::BAN_MEMBERS),
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: ErrorBody = resp.json().await.unwrap();
+    assert!(
+        body.error.contains("Ban Members"),
+        "the error should name the missing permission, got: {}",
+        body.error
+    );
+
+    // Editing a role above Bob's highest role says which rule broke.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, manager.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: Some("Renamed".into()),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: ErrorBody = resp.json().await.unwrap();
+    assert!(
+        body.error.contains("Manager"),
+        "the error should name the role, got: {}",
+        body.error
+    );
+
+    // A member with no MANAGE_ROLES is told what they need.
+    let carol = register(&server, "carol@example.com", "password123").await;
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&carol.token)
+        .send()
+        .await
+        .unwrap();
+    let resp = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&carol.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Nope".into(),
+            permissions: None,
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let body: ErrorBody = resp.json().await.unwrap();
+    assert!(
+        body.error.contains("Manage Roles"),
+        "the error should name the missing permission, got: {}",
+        body.error
+    );
+
+    server.stop().await;
+}
+
 // Keep the unused-import warning away for types used only in some tests.
 #[allow(dead_code)]
 fn _types(_: Uuid, _: ErrorBody) {}
