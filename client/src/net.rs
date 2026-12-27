@@ -9,7 +9,7 @@ use carbonis_protocol::{
     invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateRoleRequest,
     CreateServerRequest, ErrorBody, Invite, LoginRequest, Message, MessagesResponse, Permissions,
     RegisterRequest, Role, SendMessageRequest, Server, ServerDetail, ServerEvent,
-    SetMemberRolesRequest, UpdateRoleRequest, User,
+    SetMemberRolesRequest, TimeoutMemberRequest, UpdateRoleRequest, User,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -97,6 +97,17 @@ pub enum Command {
         server_id: Uuid,
         user_id: Uuid,
         role_ids: Vec<Uuid>,
+    },
+    /// Time out a member for `duration_secs`.
+    TimeoutMember {
+        server_id: Uuid,
+        user_id: Uuid,
+        duration_secs: i64,
+    },
+    /// End a member's timeout early.
+    RemoveTimeout {
+        server_id: Uuid,
+        user_id: Uuid,
     },
     /// Add or remove the caller's reaction to a message.
     ToggleReaction {
@@ -709,6 +720,43 @@ async fn handle_command(
                     }
                 }
                 Err(e) => send(Event::Error(e)),
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // moderation: timeouts
+        // -------------------------------------------------------------------
+        Command::TimeoutMember {
+            server_id,
+            user_id,
+            duration_secs,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = TimeoutMemberRequest { duration_secs };
+            let path = format!("/api/servers/{server_id}/members/{user_id}/timeout");
+            // The new expiry reaches everyone over the WebSocket, so the
+            // member list updates itself; only errors need surfacing here.
+            if let Err(e) = post_json::<_, serde_json::Value>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                send(Event::Error(e));
+            }
+        }
+        Command::RemoveTimeout { server_id, user_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/members/{user_id}/timeout");
+            if let Err(e) = delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                send(Event::Error(e));
             }
         }
     }

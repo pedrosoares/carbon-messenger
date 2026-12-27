@@ -290,6 +290,44 @@ pub async fn member_role_ids(state: &AppState, server_id: Uuid, user_id: Uuid) -
         .unwrap_or_default()
 }
 
+/// The Unix millisecond timestamp until which `user_id` is timed out on
+/// `server_id`, or `None` when they are not timed out (or the timeout has
+/// already expired).
+///
+/// This is the single source of truth for whether a member is currently muted
+/// in a server; the routes use it to refuse writes.
+pub async fn timeout_until(
+    state: &AppState,
+    user_id: Uuid,
+    server_id: Uuid,
+) -> Result<Option<i64>> {
+    let now = crate::auth::now_ms();
+    let row = sqlx::query(
+        "SELECT expires_at FROM member_timeouts
+         WHERE server_id = ? AND user_id = ? AND expires_at > ?",
+    )
+    .bind(server_id.to_string())
+    .bind(user_id.to_string())
+    .bind(now)
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(row.and_then(|r| r.try_get::<i64, _>("expires_at").ok()))
+}
+
+/// Refuse a write from a member who is currently timed out on this server.
+///
+/// A timed-out member can still read, but cannot post, react or speak. This is
+/// the server-side enforcement of the timeout (NFR-2): the check happens on
+/// every write, so a direct API call cannot bypass it.
+pub async fn require_not_timed_out(state: &AppState, user_id: Uuid, server_id: Uuid) -> Result<()> {
+    if let Some(expires_at) = timeout_until(state, user_id, server_id).await? {
+        return Err(AppError::Denied(format!(
+            "you are timed out in this server until {expires_at}"
+        )));
+    }
+    Ok(())
+}
+
 /// All member ids of a server (for live fan-out).
 pub async fn member_ids(state: &AppState, server_id: Uuid) -> Vec<Uuid> {
     sqlx::query("SELECT user_id FROM server_members WHERE server_id = ?")
