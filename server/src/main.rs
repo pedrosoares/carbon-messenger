@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use carbonis_server::{
-    routes,
+    events, routes,
     state::{open_db, AppState, Hub},
 };
 
@@ -25,6 +25,9 @@ async fn main() {
 
     let db = open_db(&db_path).await.expect("open database");
     let state = AppState::new(db, Arc::new(Hub::default()));
+
+    // Announce events to their members as they start.
+    tokio::spawn(events::run(state.clone()));
 
     let app = routes::router(state);
 

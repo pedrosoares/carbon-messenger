@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod bots;
 pub mod error;
+pub mod events;
 pub mod permissions;
 pub mod routes;
 pub mod state;

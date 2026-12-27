@@ -6,11 +6,11 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, Conversation, ConversationMessage,
-    ConversationMessagesResponse, CreateChannelRequest, CreateRoleRequest, CreateServerRequest,
-    ErrorBody, Invite, LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest,
-    Role, SendMessageRequest, Server, ServerDetail, ServerEvent, SetMemberRolesRequest,
-    StartDmRequest, UpdateRoleRequest, User,
+    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateEventRequest,
+    CreateRoleRequest, CreateServerRequest, ErrorBody, Invite, LoginRequest, Message,
+    MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent, SendMessageRequest,
+    Server, ServerDetail, ServerEvent, SetInterestRequest, SetMemberRolesRequest,
+    UpdateEventRequest, UpdateRoleRequest, User,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -108,14 +108,32 @@ pub enum Command {
         /// `true` to add the reaction, `false` to remove it.
         add: bool,
     },
-    /// Reload the caller's direct-message conversations.
-    RefreshConversations,
-    /// Start (or reuse) a DM with another user.
-    StartDm { user_id: Uuid },
-    /// Open a conversation and load its messages.
-    OpenConversation { conversation_id: Uuid },
-    /// Send a message in a conversation.
-    SendDm { conversation_id: Uuid, content: String },
+    /// The server's upcoming events, soonest first.
+    LoadEvents {
+        server_id: Uuid,
+    },
+    /// Create a scheduled event.
+    CreateEvent {
+        server_id: Uuid,
+        request: CreateEventRequest,
+    },
+    /// Edit a scheduled event.
+    UpdateEvent {
+        server_id: Uuid,
+        event_id: Uuid,
+        request: UpdateEventRequest,
+    },
+    /// Cancel a scheduled event.
+    CancelEvent {
+        server_id: Uuid,
+        event_id: Uuid,
+    },
+    /// Mark or unmark the caller's interest in an event.
+    SetEventInterest {
+        server_id: Uuid,
+        event_id: Uuid,
+        interested: bool,
+    },
 }
 
 /// Background -> UI.
@@ -144,15 +162,8 @@ pub enum Event {
     InviteCreated(Invite),
     /// The server's roles, ordered by position.
     Roles(Vec<Role>),
-    /// The caller's direct-message conversations.
-    Conversations(Vec<Conversation>),
-    /// A conversation was just opened (started or reused); switch to it.
-    ConversationOpened(Conversation),
-    /// A page of the current conversation, oldest first.
-    ConversationMessages {
-        conversation_id: Uuid,
-        messages: Vec<ConversationMessage>,
-    },
+    /// The server's upcoming events, soonest first.
+    Events(Vec<ScheduledEvent>),
     Error(String),
     LoggedOut,
 }
@@ -218,10 +229,6 @@ struct State {
     current_channel: Option<Uuid>,
     /// Highest message id seen in the current channel, for catch-up.
     last_message_id: i64,
-    /// The conversation currently open, for DM catch-up.
-    current_conversation: Option<Uuid>,
-    /// Highest message id seen in the current conversation, for catch-up.
-    last_dm_message_id: i64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -241,8 +248,6 @@ async fn background(
         current_server: None,
         current_channel: None,
         last_message_id: 0,
-        current_conversation: None,
-        last_dm_message_id: 0,
     };
 
     // Events coming from the WebSocket reader task.
@@ -271,10 +276,6 @@ async fn background(
                         {
                             catch_up(&state, server_id, channel_id, &evt_tx, &ctx).await;
                         }
-                        // And in the current conversation, if one is open.
-                        if let Some(conversation_id) = state.current_conversation {
-                            catch_up_dm(&state, conversation_id, &evt_tx, &ctx).await;
-                        }
                     }
                     WsEvent::Event(event) => {
                         // Keep the catch-up watermark fresh from live events too.
@@ -283,13 +284,6 @@ async fn background(
                                 && message.id > state.last_message_id
                             {
                                 state.last_message_id = message.id;
-                            }
-                        }
-                        if let ServerEvent::DmMessageCreated { conversation_id, message } = &*event {
-                            if Some(*conversation_id) == state.current_conversation
-                                && message.id > state.last_dm_message_id
-                            {
-                                state.last_dm_message_id = message.id;
                             }
                         }
                         send(Event::Live(*event));
@@ -396,8 +390,6 @@ async fn handle_command(
             state.current_server = None;
             state.current_channel = None;
             state.last_message_id = 0;
-            state.current_conversation = None;
-            state.last_dm_message_id = 0;
             send(Event::LoggedOut);
         }
         Command::RefreshServers => {
@@ -748,6 +740,142 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+
+        // -------------------------------------------------------------------
+        // scheduled events
+        // -------------------------------------------------------------------
+        Command::LoadEvents { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/events");
+            match get_json::<Vec<ScheduledEvent>>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(events) => send(Event::Events(events)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateEvent { server_id, request } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/events");
+            match post_json::<_, ScheduledEvent>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // list is authoritative.
+                    if let Ok(events) = get_json::<Vec<ScheduledEvent>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Events(events));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::UpdateEvent {
+            server_id,
+            event_id,
+            request,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/events/{event_id}");
+            match patch_json::<_, ScheduledEvent>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    let path = format!("/api/servers/{server_id}/events");
+                    if let Ok(events) = get_json::<Vec<ScheduledEvent>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Events(events));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CancelEvent {
+            server_id,
+            event_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/events/{event_id}");
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(()) => {
+                    let path = format!("/api/servers/{server_id}/events");
+                    if let Ok(events) = get_json::<Vec<ScheduledEvent>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Events(events));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SetEventInterest {
+            server_id,
+            event_id,
+            interested,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = SetInterestRequest { interested };
+            let path = format!("/api/servers/{server_id}/events/{event_id}/interest");
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // interest lists are authoritative.
+                    let path = format!("/api/servers/{server_id}/events");
+                    if let Ok(events) = get_json::<Vec<ScheduledEvent>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Events(events));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
     }
 }
 
@@ -807,38 +935,6 @@ async fn catch_up(
                 messages: page.messages,
                 has_more: false,
                 prepend: false,
-            });
-        }
-    }
-}
-
-/// Fetch the current conversation's messages newer than the watermark.
-async fn catch_up_dm(
-    state: &State,
-    conversation_id: Uuid,
-    evt_tx: &mpsc::UnboundedSender<Event>,
-    ctx: &egui::Context,
-) {
-    let Some(token) = state.token.clone() else {
-        return;
-    };
-    let path = format!(
-        "/api/conversations/{conversation_id}/messages?since={}&limit=100",
-        state.last_dm_message_id
-    );
-    if let Ok(page) = get_json::<ConversationMessagesResponse>(
-        &state.http,
-        &state.base_url,
-        &path,
-        Some(&token),
-    )
-    .await
-    {
-        if !page.messages.is_empty() {
-            ctx.request_repaint();
-            let _ = evt_tx.send(Event::ConversationMessages {
-                conversation_id,
-                messages: page.messages,
             });
         }
     }
