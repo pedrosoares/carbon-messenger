@@ -2559,6 +2559,385 @@ async fn reply_persists_across_restart() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// FR-5: emoji reactions
+// ---------------------------------------------------------------------------
+
+/// Percent-encoded emoji for URL path segments (the client encodes them the
+/// same way).
+const THUMBS_UP: &str = "%F0%9F%91%8D"; // 👍
+const PARTY: &str = "%F0%9F%8E%89"; // 🎉
+
+/// Set up a server with Alice (owner), Bob (member) and one message from
+/// Alice. Returns (server, alice, bob, server_id, channel_id, message_id).
+async fn reaction_setup(server: &TestServer) -> (AuthResponse, AuthResponse, Uuid, Uuid, i64) {
+    let client = reqwest::Client::new();
+    let alice = register(server, "alice@example.com", "password123").await;
+    let bob = register(server, "bob@example.com", "password123").await;
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "React".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let detail: ServerDetail = client
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let channel_id = detail.channels[0].id;
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    let message: Message = client
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            srv.id, channel_id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&SendMessageRequest {
+            content: "react to me".into(),
+            reply_to: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    (alice, bob, srv.id, channel_id, message.id)
+}
+
+fn reaction_path(server_id: Uuid, channel_id: Uuid, message_id: i64, emoji: &str) -> String {
+    format!(
+        "/api/servers/{}/channels/{}/messages/{}/reactions/{}",
+        server_id, channel_id, message_id, emoji
+    )
+}
+
+#[tokio::test]
+async fn reaction_add_remove_and_duplicate_refused() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let (alice, bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
+    let client = reqwest::Client::new();
+    let path = reaction_path(server_id, channel_id, message_id, THUMBS_UP);
+
+    // Alice adds 👍.
+    let resp = client
+        .put(server.url(&path))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "add reaction failed");
+
+    // Bob adds 👍 and 🎉.
+    let resp = client
+        .put(server.url(&path))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let resp = client
+        .put(server.url(&reaction_path(server_id, channel_id, message_id, PARTY)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // The history shows both reactions with their counts and reactors.
+    let page: MessagesResponse = client
+        .get(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            server_id, channel_id
+        )))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let message = page.messages.iter().find(|m| m.id == message_id).unwrap();
+    let thumbs = message
+        .reactions
+        .iter()
+        .find(|r| r.emoji == "👍")
+        .expect("👍 reaction missing");
+    assert_eq!(thumbs.count, 2);
+    assert!(thumbs.user_ids.contains(&alice.user.id));
+    assert!(thumbs.user_ids.contains(&bob.user.id));
+    let party = message
+        .reactions
+        .iter()
+        .find(|r| r.emoji == "🎉")
+        .expect("🎉 reaction missing");
+    assert_eq!(party.count, 1);
+    assert_eq!(party.user_ids, vec![bob.user.id]);
+
+    // A user cannot add the same emoji twice to one message.
+    let resp = client
+        .put(server.url(&path))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Alice removes her 👍 by clicking it again (DELETE).
+    let resp = client
+        .delete(server.url(&path))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // Removing a reaction that is not there is a 404.
+    let resp = client
+        .delete(server.url(&path))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // The count dropped to Bob's single 👍; 🎉 is untouched.
+    let page: MessagesResponse = client
+        .get(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            server_id, channel_id
+        )))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let message = page.messages.iter().find(|m| m.id == message_id).unwrap();
+    let thumbs = message
+        .reactions
+        .iter()
+        .find(|r| r.emoji == "👍")
+        .expect("👍 reaction missing");
+    assert_eq!(thumbs.count, 1);
+    assert_eq!(thumbs.user_ids, vec![bob.user.id]);
+    assert_eq!(
+        message
+            .reactions
+            .iter()
+            .find(|r| r.emoji == "🎉")
+            .unwrap()
+            .count,
+        1
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reaction_updates_are_delivered_live() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let (alice, bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
+    let client = reqwest::Client::new();
+
+    // Bob watches the channel over the WebSocket.
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(server.ws_url(Some(&bob.token)))
+        .await
+        .expect("bob ws");
+    let first = next_event(&mut ws).await;
+    assert!(matches!(first, ServerEvent::Ready));
+
+    // Alice adds 👍; Bob sees the count change live.
+    client
+        .put(server.url(&reaction_path(server_id, channel_id, message_id, THUMBS_UP)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("reaction not delivered within 1s");
+    match event {
+        ServerEvent::MessageReactionsUpdated {
+            channel_id: cid,
+            message_id: mid,
+            reactions,
+            ..
+        } => {
+            assert_eq!(cid, channel_id);
+            assert_eq!(mid, message_id);
+            assert_eq!(reactions.len(), 1);
+            assert_eq!(reactions[0].emoji, "👍");
+            assert_eq!(reactions[0].count, 1);
+            assert_eq!(reactions[0].user_ids, vec![alice.user.id]);
+        }
+        other => panic!("expected MessageReactionsUpdated, got {other:?}"),
+    }
+
+    // Alice removes it; Bob sees the reaction list empty again.
+    client
+        .delete(server.url(&reaction_path(server_id, channel_id, message_id, THUMBS_UP)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("removal not delivered within 1s");
+    match event {
+        ServerEvent::MessageReactionsUpdated { reactions, .. } => {
+            assert!(
+                reactions.is_empty(),
+                "expected empty reactions, got {reactions:?}"
+            );
+        }
+        other => panic!("expected MessageReactionsUpdated, got {other:?}"),
+    }
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reaction_persists_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db");
+    let db_str = db_path.to_str().unwrap().to_string();
+
+    // First run: post a message and react to it.
+    let message_id;
+    let server_id;
+    let channel_id;
+    {
+        let server = TestServer::start(&db_str).await;
+        let (alice, _bob, sid, cid, mid) = reaction_setup(&server).await;
+        server_id = sid;
+        channel_id = cid;
+        message_id = mid;
+        client_put_reaction(
+            &server,
+            &alice.token,
+            &reaction_path(sid, cid, mid, THUMBS_UP),
+        )
+        .await;
+        server.stop().await;
+    }
+
+    // Second run against the same database: the reaction is still there.
+    {
+        let server = TestServer::start(&db_str).await;
+        let alice = login(&server, "alice@example.com", "password123").await;
+        let client = reqwest::Client::new();
+        let page: MessagesResponse = client
+            .get(server.url(&format!(
+                "/api/servers/{}/channels/{}/messages",
+                server_id, channel_id
+            )))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let message = page.messages.iter().find(|m| m.id == message_id).unwrap();
+        assert_eq!(message.reactions.len(), 1);
+        assert_eq!(message.reactions[0].emoji, "👍");
+        assert_eq!(message.reactions[0].count, 1);
+        assert_eq!(message.reactions[0].user_ids, vec![alice.user.id]);
+        server.stop().await;
+    }
+}
+
+async fn client_put_reaction(server: &TestServer, token: &str, path: &str) {
+    let resp = reqwest::Client::new()
+        .put(server.url(path))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "add reaction failed");
+}
+
+#[tokio::test]
+async fn non_member_cannot_react() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let (alice, _bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
+    let mallory = register(&server, "mallory@example.com", "password123").await;
+    let client = reqwest::Client::new();
+    let path = reaction_path(server_id, channel_id, message_id, THUMBS_UP);
+
+    // Mallory is not a member: adding a reaction is forbidden.
+    let resp = client
+        .put(server.url(&path))
+        .bearer_auth(&mallory.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Removing is forbidden too.
+    let resp = client
+        .delete(server.url(&path))
+        .bearer_auth(&mallory.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Unauthenticated callers get 401, not 403.
+    let resp = client.put(server.url(&path)).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let resp = client.delete(server.url(&path)).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // And the reaction was never stored: Alice sees no reactions.
+    let page: MessagesResponse = client
+        .get(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            server_id, channel_id
+        )))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let message = page.messages.iter().find(|m| m.id == message_id).unwrap();
+    assert!(message.reactions.is_empty());
+
+    server.stop().await;
+}
+
 // Keep the unused-import warning away for types used only in some tests.
 #[allow(dead_code)]
 fn _types(_: Uuid, _: ErrorBody) {}

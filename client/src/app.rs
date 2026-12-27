@@ -22,6 +22,26 @@ use crate::net::{self, Command, Event, NetHandle};
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
 const BRAND_ON: Color32 = Color32::from_rgb(0x00, 0x38, 0x2C);
 
+/// The emoji offered by the reaction picker.
+const EMOJI_PICKER: &[&str] = &[
+    "\u{1f44d}",
+    "\u{1f44e}",
+    "\u{1f602}",
+    "\u{2764}\u{fe0f}",
+    "\u{1f389}",
+    "\u{1f525}",
+    "\u{1f440}",
+    "\u{1f64f}",
+    "\u{1f62e}",
+    "\u{1f622}",
+    "\u{2705}",
+    "\u{274c}",
+    "\u{1f914}",
+    "\u{1f44f}",
+    "\u{1f680}",
+    "\u{1f4af}",
+];
+
 #[derive(PartialEq, Clone, Copy)]
 enum Screen {
     Auth,
@@ -127,6 +147,8 @@ pub struct App {
     /// Screen rects of the messages currently rendered, so clicking a reply
     /// quote can scroll to its parent.
     message_rects: std::collections::HashMap<i64, egui::Rect>,
+    /// The message whose emoji picker is currently open, if any.
+    emoji_picker_for: Option<i64>,
 
     // role management
     view: MainView,
@@ -195,6 +217,7 @@ impl App {
             input: String::new(),
             replying_to: None,
             message_rects: std::collections::HashMap::new(),
+            emoji_picker_for: None,
             view: MainView::Chat,
             role_editor: None,
             show_add: false,
@@ -398,6 +421,19 @@ impl App {
                         .is_some_and(|id| id == role_id)
                     {
                         self.role_editor = None;
+                    }
+                }
+            }
+            ServerEvent::MessageReactionsUpdated {
+                channel_id,
+                message_id,
+                reactions,
+                ..
+            } => {
+                let in_current = self.current_channel.as_ref().map(|c| c.id) == Some(channel_id);
+                if in_current {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
+                        m.reactions = reactions;
                     }
                 }
             }
@@ -1145,7 +1181,63 @@ impl App {
                 // Plain text only: user content is never interpreted as markup
                 // or script.
                 ui.add(egui::Label::new(RichText::new(&message.content)).wrap());
+
+                // Emoji reactions: each shows its emoji and count; the viewer's
+                // own are highlighted. Clicking one toggles the reaction.
+                let server_id = self.current_server.as_ref().map(|s| s.id);
+                if !message.reactions.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for reaction in &message.reactions {
+                            let mine = me
+                                .map(|id| reaction.user_ids.contains(&id))
+                                .unwrap_or(false);
+                            let label = format!("{} {}", reaction.emoji, reaction.count);
+                            let btn =
+                                ui.add(
+                                    egui::Button::new(RichText::new(label).size(13.0))
+                                        .fill(if mine { BRAND } else { colors.surface }),
+                                );
+                            if btn.clicked() {
+                                if let Some(server_id) = server_id {
+                                    self.net.send(Command::ToggleReaction {
+                                        server_id,
+                                        channel_id: message.channel_id,
+                                        message_id: message.id,
+                                        emoji: reaction.emoji.clone(),
+                                        add: !mine,
+                                    });
+                                }
+                            }
+                        }
+                    });
+                }
+                // The emoji picker for this message, when open.
+                if self.emoji_picker_for == Some(message.id) {
+                    ui.horizontal_wrapped(|ui| {
+                        for &e in EMOJI_PICKER {
+                            if ui.button(e).clicked() {
+                                if let Some(server_id) = server_id {
+                                    self.net.send(Command::ToggleReaction {
+                                        server_id,
+                                        channel_id: message.channel_id,
+                                        message_id: message.id,
+                                        emoji: e.to_string(),
+                                        add: true,
+                                    });
+                                }
+                                self.emoji_picker_for = None;
+                            }
+                        }
+                        if ui.button("\u{2715}").clicked() {
+                            self.emoji_picker_for = None;
+                        }
+                    });
+                }
             });
+            // Reaction affordance: open the emoji picker for this message.
+            if ui.add(egui::Button::new("\u{1f600} +").small()).clicked() {
+                self.emoji_picker_for = Some(message.id);
+            }
             // Reply affordance: starts composing a reply to this message.
             if ui.add(egui::Button::new("Reply").small()).clicked() {
                 self.replying_to = Some(ReplyReference {

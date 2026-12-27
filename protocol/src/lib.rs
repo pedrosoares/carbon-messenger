@@ -57,6 +57,16 @@ pub struct ReplyReference {
     pub excerpt: Option<String>,
 }
 
+/// One emoji reaction on a message: the emoji, how many users reacted with
+/// it, and which users those are (so the client can highlight the viewer's
+/// own reactions).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    pub emoji: String,
+    pub count: i64,
+    pub user_ids: Vec<Uuid>,
+}
+
 /// A chat message. `id` is assigned by the server and grows monotonically,
 /// which is what history pagination and catch-up order by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +79,8 @@ pub struct Message {
     pub created_at: i64,
     /// The message this one replies to, with a quote of its parent.
     pub reply_to: Option<ReplyReference>,
+    /// Emoji reactions on this message, ordered by first reaction.
+    pub reactions: Vec<Reaction>,
 }
 
 /// A set of permissions, stored as a bitset. Every permission is one bit;
@@ -372,6 +384,13 @@ pub enum ServerEvent {
         server_id: Uuid,
         channel_id: Uuid,
         message: Message,
+    },
+    /// The reactions on one message changed.
+    MessageReactionsUpdated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        reactions: Vec<Reaction>,
     },
     MessageDeleted {
         server_id: Uuid,
