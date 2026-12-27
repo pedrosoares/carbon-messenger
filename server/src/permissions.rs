@@ -47,6 +47,8 @@ pub enum Action {
     ManageRoles,
     /// Create, edit and cancel the server's scheduled events.
     ManageEvents,
+    /// Create, view and revoke a channel's incoming webhooks.
+    ManageWebhooks,
 }
 
 impl Action {
@@ -61,6 +63,7 @@ impl Action {
             Action::ManageServer => Permissions::MANAGE_SERVER,
             Action::ManageRoles => Permissions::MANAGE_ROLES,
             Action::ManageEvents => Permissions::MANAGE_EVENTS,
+            Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
         }
     }
 }

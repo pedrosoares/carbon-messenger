@@ -22,6 +22,8 @@ pub enum AppError {
     Conflict(String),
     #[error("not found")]
     NotFound,
+    #[error("rate limit exceeded")]
+    TooManyRequests,
     #[error("internal error")]
     Internal(#[from] sqlx::Error),
 }
@@ -35,6 +37,7 @@ impl AppError {
             AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::NotFound => StatusCode::NOT_FOUND,
+            AppError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
