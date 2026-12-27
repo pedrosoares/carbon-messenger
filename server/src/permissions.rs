@@ -45,6 +45,8 @@ pub enum Action {
     ManageServer,
     /// Create, edit, reorder and delete roles, and assign roles to members.
     ManageRoles,
+    /// Time members out (moderation).
+    TimeoutMembers,
     /// Create, edit and cancel the server's scheduled events.
     ManageEvents,
     /// Create, view and revoke a channel's incoming webhooks.
@@ -62,6 +64,7 @@ impl Action {
             Action::Invite => Permissions::CREATE_INVITE,
             Action::ManageServer => Permissions::MANAGE_SERVER,
             Action::ManageRoles => Permissions::MANAGE_ROLES,
+            Action::TimeoutMembers => Permissions::TIMEOUT_MEMBERS,
             Action::ManageEvents => Permissions::MANAGE_EVENTS,
             Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
         }
@@ -498,6 +501,42 @@ pub fn check_grantable(actor: &RoleContext, granted: Permissions) -> Result<()> 
     }
 }
 
+/// The actor must hold [`Permissions::TIMEOUT_MEMBERS`] (or own the server),
+/// and the target must be a member of the server who is not the owner and
+/// sits strictly below the actor's highest role.
+///
+/// The error names the rule it broke, so a client can show the user what to
+/// do instead of a bare 403.
+pub async fn require_can_timeout(
+    state: &AppState,
+    actor_id: Uuid,
+    server_id: Uuid,
+    target_id: Uuid,
+) -> Result<RoleContext> {
+    let actor = role_context(state, actor_id, server_id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if !actor.is_owner && !actor.permissions.implies(Permissions::TIMEOUT_MEMBERS) {
+        return Err(AppError::Denied(
+            "you need the Timeout Members permission to time out members".into(),
+        ));
+    }
+    let target = role_context(state, target_id, server_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if target.is_owner {
+        return Err(AppError::Denied(
+            "the server owner cannot be timed out".into(),
+        ));
+    }
+    if !actor.is_owner && target.highest_position >= actor.highest_position {
+        return Err(AppError::Denied(
+            "that member is ranked at or above your own highest role".into(),
+        ));
+    }
+    Ok(actor)
+}
+
 /// The roles assigned to a member (not counting `@everyone`).
 pub async fn member_role_ids(state: &AppState, server_id: Uuid, user_id: Uuid) -> Vec<Uuid> {
     sqlx::query("SELECT role_id FROM member_roles WHERE server_id = ? AND user_id = ?")
@@ -512,6 +551,44 @@ pub async fn member_role_ids(state: &AppState, server_id: Uuid, user_id: Uuid) -
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The Unix millisecond timestamp until which `user_id` is timed out on
+/// `server_id`, or `None` when they are not timed out (or the timeout has
+/// already expired).
+///
+/// This is the single source of truth for whether a member is currently muted
+/// in a server; the routes use it to refuse writes.
+pub async fn timeout_until(
+    state: &AppState,
+    user_id: Uuid,
+    server_id: Uuid,
+) -> Result<Option<i64>> {
+    let now = crate::auth::now_ms();
+    let row = sqlx::query(
+        "SELECT expires_at FROM member_timeouts
+         WHERE server_id = ? AND user_id = ? AND expires_at > ?",
+    )
+    .bind(server_id.to_string())
+    .bind(user_id.to_string())
+    .bind(now)
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(row.and_then(|r| r.try_get::<i64, _>("expires_at").ok()))
+}
+
+/// Refuse a write from a member who is currently timed out on this server.
+///
+/// A timed-out member can still read, but cannot post, react or speak. This is
+/// the server-side enforcement of the timeout (NFR-2): the check happens on
+/// every write, so a direct API call cannot bypass it.
+pub async fn require_not_timed_out(state: &AppState, user_id: Uuid, server_id: Uuid) -> Result<()> {
+    if let Some(expires_at) = timeout_until(state, user_id, server_id).await? {
+        return Err(AppError::Denied(format!(
+            "you are timed out in this server until {expires_at}"
+        )));
+    }
+    Ok(())
 }
 
 /// All member ids of a server (for live fan-out).

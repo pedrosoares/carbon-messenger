@@ -219,6 +219,8 @@ async fn add_bot_to_server(
         joined_at: now_ms(),
         role_ids: Vec::new(),
         is_bot: true,
+        // A bot that just joined cannot be timed out yet.
+        timeout_until: None,
     };
 
     // Tell the server a bot arrived, so member lists update live.
