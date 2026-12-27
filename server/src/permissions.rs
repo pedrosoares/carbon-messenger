@@ -3,8 +3,14 @@
 //! Every route and every live event goes through [`check`]. A user's
 //! effective permissions are the union of the permissions of all their roles
 //! (the `@everyone` role always applies); the server owner implicitly holds
-//! everything. Per-channel overrides will slot into [`check`] later without
-//! touching handlers.
+//! everything.
+//!
+//! On top of that, a channel may override the channel-level permissions of
+//! individual roles ([`channel_permissions`]): an explicit *allow* or *deny*
+//! on that channel wins over the role's server-wide permission, and anything
+//! left on *inherit* keeps the server-wide value. Overrides apply in that one
+//! channel only, and [`check`] applies them for every channel-scoped action,
+//! so HTTP routes and live fan-out cannot drift apart.
 //!
 //! Role management adds two more rules on top:
 //!
@@ -12,7 +18,9 @@
 //!   (the owner may manage any role), and
 //! - a member may only grant permissions they hold themselves.
 
-use carbonis_protocol::{Permissions, Role};
+use carbonis_protocol::{
+    ChannelOverride, OverrideState, Permissions, Role, CHANNEL_PERMISSION_BITS,
+};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -140,6 +148,9 @@ pub async fn role_context(
 ///
 /// This is the single server-side permission check: HTTP routes call it, and
 /// live-event fan-out and (later) media go through the same [`role_context`].
+/// For a channel-scoped action the channel's per-role overrides are applied on
+/// top of the server-wide permissions, so an override takes effect for the
+/// member immediately, without reconnecting.
 pub async fn check(
     state: &AppState,
     user_id: Uuid,
@@ -162,10 +173,252 @@ pub async fn check(
     match role_context(state, user_id, server_id).await? {
         // The owner holds every permission.
         Some(ctx) if ctx.is_owner => Ok(()),
-        Some(ctx) if ctx.permissions.implies(action.permission()) => Ok(()),
-        // Not a member, or a member without the permission.
-        _ => Err(AppError::Forbidden),
+        Some(ctx) => {
+            let permissions = match channel_id {
+                Some(channel_id) => channel_permissions(state, &ctx, channel_id).await?,
+                None => ctx.permissions,
+            };
+            if permissions.implies(action.permission()) {
+                Ok(())
+            } else {
+                Err(AppError::Forbidden)
+            }
+        }
+        // Not a member.
+        None => Err(AppError::Forbidden),
     }
+}
+
+/// The roles whose overrides apply to `user_id` on `server_id`: the managed
+/// `@everyone` role plus the roles assigned to the member.
+pub async fn applicable_role_ids(
+    state: &AppState,
+    server_id: Uuid,
+    user_id: Uuid,
+) -> Vec<Uuid> {
+    sqlx::query(
+        "SELECT r.id FROM roles r
+         LEFT JOIN member_roles mr
+           ON mr.role_id = r.id AND mr.server_id = r.server_id AND mr.user_id = ?
+         WHERE r.server_id = ? AND (r.managed = 1 OR mr.role_id IS NOT NULL)",
+    )
+    .bind(user_id.to_string())
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await
+    .map(|rows| uuid_column(&rows, "id"))
+    .unwrap_or_default()
+}
+
+/// Every override stored on one channel.
+pub async fn channel_overrides(state: &AppState, channel_id: Uuid) -> Result<Vec<ChannelOverride>> {
+    let rows = sqlx::query(
+        "SELECT role_id, allow, deny FROM channel_role_overrides WHERE channel_id = ?",
+    )
+    .bind(channel_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len() * CHANNEL_PERMISSION_BITS.len());
+    for row in &rows {
+        let Some(role_id) = row
+            .try_get::<String, _>("role_id")
+            .ok()
+            .and_then(|s| Uuid::parse_str(&s).ok())
+        else {
+            continue;
+        };
+        let allow = Permissions(row.try_get::<i64, _>("allow").unwrap_or(0) as u64);
+        let deny = Permissions(row.try_get::<i64, _>("deny").unwrap_or(0) as u64);
+        for &(bit, _) in CHANNEL_PERMISSION_BITS {
+            if deny.contains(bit) {
+                out.push(ChannelOverride {
+                    role_id,
+                    permission: bit,
+                    state: OverrideState::Deny,
+                });
+            } else if allow.contains(bit) {
+                out.push(ChannelOverride {
+                    role_id,
+                    permission: bit,
+                    state: OverrideState::Allow,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The permissions `ctx` holds in `channel_id`: the server-wide permissions
+/// with the channel's overrides for the roles that apply to the member applied
+/// on top.
+///
+/// A deny beats an allow, and an allow beats the server-wide value; a bit that
+/// neither side mentions keeps the server-wide value. The owner holds
+/// everything and overrides do not apply to them.
+pub async fn channel_permissions(
+    state: &AppState,
+    ctx: &RoleContext,
+    channel_id: Uuid,
+) -> Result<Permissions> {
+    if ctx.is_owner {
+        return Ok(Permissions::ADMINISTRATOR);
+    }
+    let role_ids = applicable_role_ids(state, ctx_server(ctx), ctx.user_id).await;
+    Ok(apply_overrides(
+        ctx.permissions,
+        &channel_overrides(state, channel_id).await?,
+        &role_ids,
+    ))
+}
+
+/// The server a [`RoleContext`] belongs to. Kept on the context by the caller
+/// because [`RoleContext`] is copied around by value.
+fn ctx_server(ctx: &RoleContext) -> Uuid {
+    ctx.server_id
+}
+
+/// Apply a channel's overrides to a member's server-wide permissions.
+///
+/// `role_ids` are the roles whose overrides count for this member. For every
+/// channel-level bit: a deny from any applicable role removes it, otherwise an
+/// allow from any applicable role adds it, otherwise the server-wide value
+/// stands.
+pub fn apply_overrides(
+    base: Permissions,
+    overrides: &[ChannelOverride],
+    role_ids: &[Uuid],
+) -> Permissions {
+    let mut bits = base.0;
+    for &(bit, _) in CHANNEL_PERMISSION_BITS {
+        let mut allow = false;
+        let mut deny = false;
+        for override_ in overrides {
+            if !role_ids.contains(&override_.role_id) || !override_.permission.contains(bit) {
+                continue;
+            }
+            match override_.state {
+                OverrideState::Allow => allow = true,
+                OverrideState::Deny => deny = true,
+                OverrideState::Inherit => {}
+            }
+        }
+        if deny {
+            bits &= !bit.0;
+        } else if allow {
+            bits |= bit.0;
+        }
+    }
+    Permissions(bits)
+}
+
+/// The members of `server_id` who hold `action` in `channel_id`, for live
+/// fan-out. The owner is always included.
+///
+/// This is [`check`] for a whole server at once: the roles, assignments and
+/// overrides are loaded in a handful of queries instead of one per member, so
+/// a message still reaches everyone quickly.
+pub async fn members_with_permission(
+    state: &AppState,
+    server_id: Uuid,
+    channel_id: Uuid,
+    action: Action,
+) -> Vec<Uuid> {
+    let owner: Option<Uuid> = sqlx::query("SELECT owner_id FROM servers WHERE id = ?")
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| {
+            Uuid::parse_str(&row.try_get::<String, _>("owner_id").ok()?).ok()
+        });
+
+    let roles: Vec<(Uuid, Permissions, bool)> = sqlx::query("SELECT id, permissions, managed FROM roles WHERE server_id = ?")
+        .bind(server_id.to_string())
+        .fetch_all(&state.db)
+        .await
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let id = Uuid::parse_str(&row.try_get::<String, _>("id").ok()?).ok()?;
+                    let permissions = Permissions(row.try_get::<i64, _>("permissions").unwrap_or(0) as u64);
+                    let managed = row.try_get::<i64, _>("managed").unwrap_or(0) != 0;
+                    Some((id, permissions, managed))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let assignments: Vec<(Uuid, Uuid)> = sqlx::query("SELECT user_id, role_id FROM member_roles WHERE server_id = ?")
+        .bind(server_id.to_string())
+        .fetch_all(&state.db)
+        .await
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let user_id = Uuid::parse_str(&row.try_get::<String, _>("user_id").ok()?).ok()?;
+                    let role_id = Uuid::parse_str(&row.try_get::<String, _>("role_id").ok()?).ok()?;
+                    Some((user_id, role_id))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let members = member_ids(state, server_id).await;
+    let overrides = channel_overrides(state, channel_id).await.unwrap_or_default();
+
+    members
+        .into_iter()
+        .filter(|user_id| {
+            if Some(*user_id) == owner {
+                return true;
+            }
+            let mut base = Permissions::default();
+            let mut role_ids = Vec::new();
+            for (role_id, permissions, managed) in &roles {
+                let assigned = *managed
+                    || assignments
+                        .iter()
+                        .any(|(user, role)| user == user_id && role == role_id);
+                if assigned {
+                    base = base.union(*permissions);
+                    role_ids.push(*role_id);
+                }
+            }
+            apply_overrides(base, &overrides, &role_ids).implies(action.permission())
+        })
+        .collect()
+}
+
+/// The channels of `server_id` the user may see: those whose channel-level
+/// overrides leave them [`Permissions::VIEW_CHANNEL`].
+pub async fn visible_channels(
+    state: &AppState,
+    ctx: &RoleContext,
+    server_id: Uuid,
+    channels: Vec<carbonis_protocol::Channel>,
+) -> Result<Vec<carbonis_protocol::Channel>> {
+    if ctx.is_owner {
+        return Ok(channels);
+    }
+    let role_ids = applicable_role_ids(state, server_id, ctx.user_id).await;
+    let mut out = Vec::with_capacity(channels.len());
+    for channel in channels {
+        let overrides = channel_overrides(state, channel.id).await?;
+        let permissions = apply_overrides(ctx.permissions, &overrides, &role_ids);
+        if permissions.implies(Permissions::VIEW_CHANNEL) {
+            out.push(channel);
+        }
+    }
+    Ok(out)
+}
+
+fn uuid_column(rows: &[sqlx::sqlite::SqliteRow], column: &str) -> Vec<Uuid> {
+    rows.iter()
+        .filter_map(|row| row.try_get::<String, _>(column).ok())
+        .filter_map(|s| Uuid::parse_str(&s).ok())
+        .collect()
 }
 
 /// The actor must hold [`Permissions::MANAGE_ROLES`] (or own the server).

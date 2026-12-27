@@ -181,6 +181,62 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
+/// The permissions that can be overridden per channel, with their display
+/// names, in bit order.
+///
+/// These are the permissions that describe what a member may do *in a
+/// channel*; the rest (managing the server, managing roles, creating
+/// channels, inviting) stay server-wide. The client builds the channel
+/// override editor from this list and the server masks overrides to it, so a
+/// new channel-level feature adds a bit here and both sides follow.
+pub const CHANNEL_PERMISSION_BITS: &[(Permissions, &str)] = &[
+    (Permissions::VIEW_CHANNEL, "View Channel"),
+    (Permissions::POST_MESSAGE, "Post Message"),
+    (Permissions::CONNECT, "Connect"),
+    (Permissions::SPEAK, "Speak"),
+    (Permissions::PRIORITY_SPEAKER, "Priority Speaker"),
+    (Permissions::VIDEO, "Video"),
+    (Permissions::STREAM, "Stream"),
+];
+
+/// The mask of every channel-level permission bit.
+pub const CHANNEL_PERMISSIONS: Permissions = Permissions(
+    CHANNEL_PERMISSION_BITS
+        .iter()
+        .fold(0u64, |acc, (bit, _)| acc | bit.0),
+);
+
+impl Permissions {
+    /// Keep only the channel-level bits, dropping everything server-wide.
+    pub const fn channel_level(self) -> Self {
+        Self(self.0 & CHANNEL_PERMISSIONS.0)
+    }
+}
+
+/// How one role's channel-level permission is set on one channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverrideState {
+    /// Follow the role's server-wide permission.
+    Inherit,
+    /// Granted in this channel, whatever the role says server-wide.
+    Allow,
+    /// Refused in this channel, whatever the role says server-wide.
+    Deny,
+}
+
+/// One role's setting for one channel-level permission on one channel.
+///
+/// This is the unit the channel-settings screen edits and the wire format
+/// carries: a channel's overrides are the list of these.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelOverride {
+    pub role_id: Uuid,
+    /// One of the bits in [`CHANNEL_PERMISSION_BITS`].
+    pub permission: Permissions,
+    pub state: OverrideState,
+}
+
 impl std::ops::BitOr for Permissions {
     type Output = Self;
     fn bitor(self, rhs: Self) -> Self {
@@ -316,6 +372,14 @@ pub struct SetMemberRolesRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetChannelOverridesRequest {
+    /// The channel's overrides after the change, replacing all of its current
+    /// ones. Only entries that differ from "inherit" need to be listed; a
+    /// role with no entry follows its server-wide permissions.
+    pub overrides: Vec<ChannelOverride>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MessagesResponse {
     /// Oldest first.
     pub messages: Vec<Message>,
@@ -388,6 +452,15 @@ pub enum ServerEvent {
         server_id: Uuid,
         user_id: Uuid,
         role_ids: Vec<Uuid>,
+    },
+    /// A channel's per-role permission overrides changed. Sent to every member
+    /// of the server: members' abilities in that channel change with it, and a
+    /// channel that just became hidden disappears from their channel list,
+    /// without reconnecting.
+    ChannelOverridesUpdated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        overrides: Vec<ChannelOverride>,
     },
 }
 
