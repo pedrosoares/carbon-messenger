@@ -21,7 +21,10 @@ use crate::config::Session;
 #[derive(Debug)]
 pub enum Command {
     /// Validate a stored token on startup.
-    Restore { server_url: String, token: String },
+    Restore {
+        server_url: String,
+        token: String,
+    },
     Register {
         server_url: String,
         email: String,
@@ -320,15 +323,25 @@ async fn handle_command(
             send(Event::LoggedOut);
         }
         Command::RefreshServers => {
-            let Some(token) = state.token.clone() else { return };
-            match get_json::<Vec<Server>>(&state.http, &state.base_url, "/api/servers", Some(&token)).await
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match get_json::<Vec<Server>>(
+                &state.http,
+                &state.base_url,
+                "/api/servers",
+                Some(&token),
+            )
+            .await
             {
                 Ok(servers) => send(Event::Servers(servers)),
                 Err(e) => send(Event::Error(e)),
             }
         }
         Command::OpenServer { server_id } => {
-            let Some(token) = state.token.clone() else { return };
+            let Some(token) = state.token.clone() else {
+                return;
+            };
             state.current_server = Some(server_id);
             state.current_channel = None;
             state.last_message_id = 0;
@@ -343,12 +356,15 @@ async fn handle_command(
             server_id,
             channel_id,
         } => {
-            let Some(token) = state.token.clone() else { return };
+            let Some(token) = state.token.clone() else {
+                return;
+            };
             state.current_server = Some(server_id);
             state.current_channel = Some(channel_id);
             state.last_message_id = 0;
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/messages");
-            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token)).await
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
             {
                 Ok(page) => {
                     if let Some(last) = page.messages.last() {
@@ -369,11 +385,14 @@ async fn handle_command(
             channel_id,
             before,
         } => {
-            let Some(token) = state.token.clone() else { return };
+            let Some(token) = state.token.clone() else {
+                return;
+            };
             let path = format!(
                 "/api/servers/{server_id}/channels/{channel_id}/messages?before={before}&limit=50"
             );
-            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token)).await
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
             {
                 Ok(page) => send(Event::Messages {
                     channel_id,
@@ -389,25 +408,23 @@ async fn handle_command(
             channel_id,
             content,
         } => {
-            let Some(token) = state.token.clone() else { return };
+            let Some(token) = state.token.clone() else {
+                return;
+            };
             let body = SendMessageRequest { content };
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/messages");
             // The message comes back over the WebSocket; we only surface errors.
-            match post_json::<_, Message>(
-                &state.http,
-                &state.base_url,
-                &path,
-                &body,
-                Some(&token),
-            )
-            .await
+            match post_json::<_, Message>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
             {
                 Ok(_) => {}
                 Err(e) => send(Event::Error(e)),
             }
         }
         Command::CreateServer { name } => {
-            let Some(token) = state.token.clone() else { return };
+            let Some(token) = state.token.clone() else {
+                return;
+            };
             let body = CreateServerRequest { name };
             match post_json::<_, Server>(
                 &state.http,
@@ -439,23 +456,20 @@ async fn handle_command(
             }
         }
         Command::CreateChannel { server_id, name } => {
-            let Some(token) = state.token.clone() else { return };
+            let Some(token) = state.token.clone() else {
+                return;
+            };
             let body = CreateChannelRequest { name, kind: None };
             let path = format!("/api/servers/{server_id}/channels");
-            match post_json::<_, Channel>(
-                &state.http,
-                &state.base_url,
-                &path,
-                &body,
-                Some(&token),
-            )
-            .await
+            match post_json::<_, Channel>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
             {
                 Ok(_) => {
                     // Refresh the server so the new channel shows up.
                     let path = format!("/api/servers/{server_id}");
                     if let Ok(detail) =
-                        get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+                        get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token))
+                            .await
                     {
                         send(Event::ServerDetail(detail));
                     }
@@ -464,7 +478,9 @@ async fn handle_command(
             }
         }
         Command::CreateInvite { server_id } => {
-            let Some(token) = state.token.clone() else { return };
+            let Some(token) = state.token.clone() else {
+                return;
+            };
             let path = format!("/api/servers/{server_id}/invites");
             match post_json::<_, Invite>(
                 &state.http,
@@ -480,7 +496,9 @@ async fn handle_command(
             }
         }
         Command::JoinInvite { input } => {
-            let Some(token) = state.token.clone() else { return };
+            let Some(token) = state.token.clone() else {
+                return;
+            };
             let code = invite_code_from_input(&input);
             let path = format!("/api/invites/{code}/join");
             match post_json::<_, ServerDetail>(
@@ -529,7 +547,9 @@ async fn catch_up(
     evt_tx: &mpsc::UnboundedSender<Event>,
     ctx: &egui::Context,
 ) {
-    let Some(token) = state.token.clone() else { return };
+    let Some(token) = state.token.clone() else {
+        return;
+    };
     let path = format!(
         "/api/servers/{server_id}/channels/{channel_id}/messages?since={}&limit=100",
         state.last_message_id
@@ -610,7 +630,9 @@ async fn stream_ws(
         Ok(pair) => pair,
         Err(_) => return WsOutcome::Failed,
     };
-    if !response.status().is_success() {
+    // A successful WebSocket upgrade answers 101 Switching Protocols. That is
+    // not a 2xx, so `is_success()` would wrongly reject it; check for 101.
+    if response.status().as_u16() != 101 {
         return WsOutcome::Failed;
     }
 

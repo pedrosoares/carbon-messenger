@@ -7,7 +7,7 @@ use std::sync::Arc;
 use carbonis_protocol::{
     AuthResponse, CreateChannelRequest, CreateServerRequest, ErrorBody, Invite, LoginRequest,
     Message, MessagesResponse, RegisterRequest, SendMessageRequest, Server, ServerDetail,
-    ServerEvent, User,
+    ServerEvent,
 };
 use carbonis_server::{
     routes,
@@ -81,7 +81,11 @@ async fn register(server: &TestServer, email: &str, password: &str) -> AuthRespo
         .send()
         .await
         .expect("register request");
-    assert!(resp.status().is_success(), "register failed: {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "register failed: {}",
+        resp.status()
+    );
     resp.json().await.expect("register body")
 }
 
@@ -96,11 +100,15 @@ async fn login(server: &TestServer, email: &str, password: &str) -> AuthResponse
         .send()
         .await
         .expect("login request");
-    assert!(resp.status().is_success(), "login failed: {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "login failed: {}",
+        resp.status()
+    );
     resp.json().await.expect("login body")
 }
 
-async fn get_json<T: serde::de::DeserializeOwned>(
+async fn get_json(
     server: &TestServer,
     path: &str,
     token: &str,
@@ -132,7 +140,7 @@ async fn register_signin_signout() {
     assert_ne!(auth2.token, auth.token);
 
     // The token works.
-    let resp = get_json::<User>(&server, "/api/me", &auth2.token).await.unwrap();
+    let resp = get_json(&server, "/api/me", &auth2.token).await.unwrap();
     assert!(resp.status().is_success());
 
     // Sign out invalidates the token.
@@ -145,7 +153,7 @@ async fn register_signin_signout() {
         .unwrap();
     assert!(resp.status().is_success());
 
-    let resp = get_json::<User>(&server, "/api/me", &auth2.token).await.unwrap();
+    let resp = get_json(&server, "/api/me", &auth2.token).await.unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     server.stop().await;
@@ -451,7 +459,10 @@ async fn message_is_delivered_live_to_members() {
 
     // The first event is Ready.
     let first = next_event(&mut ws).await;
-    assert!(matches!(first, ServerEvent::Ready), "expected Ready, got {first:?}");
+    assert!(
+        matches!(first, ServerEvent::Ready),
+        "expected Ready, got {first:?}"
+    );
 
     // Alice posts a message.
     let messages_path = format!("/api/servers/{}/channels/{}/messages", srv.id, channel_id);
@@ -699,7 +710,10 @@ async fn passwords_are_stored_as_argon2_hashes() {
         hash.starts_with("$argon2"),
         "password not stored as an argon2 hash: {hash}"
     );
-    assert!(!hash.contains(password), "plaintext password leaked into the hash");
+    assert!(
+        !hash.contains(password),
+        "plaintext password leaked into the hash"
+    );
 
     server.stop().await;
 }
@@ -717,9 +731,7 @@ async fn message_content_is_returned_verbatim() {
     let srv: Server = client
         .post(server.url("/api/servers"))
         .bearer_auth(&alice.token)
-        .json(&CreateServerRequest {
-            name: "Xss".into(),
-        })
+        .json(&CreateServerRequest { name: "Xss".into() })
         .send()
         .await
         .unwrap()

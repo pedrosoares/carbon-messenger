@@ -18,10 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::{
-    auth::now_ms,
-    state::AppState,
-};
+use crate::{auth::now_ms, state::AppState};
 
 use carbonis_protocol::ServerEvent;
 
@@ -33,14 +30,13 @@ pub struct WsQuery {
 /// Authenticate the token from the query string. Returns the user id.
 async fn authenticate(state: &AppState, token: Option<&str>) -> Option<Uuid> {
     let token = token?;
-    let row = sqlx::query(
-        "SELECT s.user_id FROM sessions s WHERE s.token = ? AND s.expires_at > ?",
-    )
-    .bind(token)
-    .bind(now_ms())
-    .fetch_optional(&state.db)
-    .await
-    .ok()??;
+    let row =
+        sqlx::query("SELECT s.user_id FROM sessions s WHERE s.token = ? AND s.expires_at > ?")
+            .bind(token)
+            .bind(now_ms())
+            .fetch_optional(&state.db)
+            .await
+            .ok()??;
     let id: String = row.try_get::<String, _>("user_id").ok()?;
     Uuid::parse_str(&id).ok()
 }
@@ -69,10 +65,7 @@ async fn handle_socket(state: AppState, socket: WebSocket, user_id: Uuid) {
     let mut rx = state.hub.register(user_id).await;
 
     // Tell the client it is live; it may now rely on catch-up + events.
-    let _ = state
-        .hub
-        .send_to_user(user_id, ServerEvent::Ready)
-        .await;
+    let _ = state.hub.send_to_user(user_id, ServerEvent::Ready).await;
 
     let (mut sink, mut stream) = socket.split();
     loop {

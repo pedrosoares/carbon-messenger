@@ -1,10 +1,7 @@
 //! Password hashing (argon2id), sessions, and the `AuthUser` extractor that
 //! authenticates every HTTP request.
 
-use axum::{
-    extract::FromRequestParts,
-    http::request::Parts,
-};
+use axum::{extract::FromRequestParts, http::request::Parts};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -46,13 +43,11 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 
 /// Create a session token for `user_id` and store it.
 pub async fn create_session(state: &AppState, user_id: Uuid) -> Result<String> {
-    let token: String = (0..64)
-        .map(|_| {
-            let n = rand::random::<u32>();
-            format!("{:016x}", n)
-        })
-        .collect::<Vec<_>>()
-        .join("");
+    // 32 random bytes, hex-encoded: a 64-character token with 256 bits of
+    // entropy.
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     let now = now_ms();
     sqlx::query(
         "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",

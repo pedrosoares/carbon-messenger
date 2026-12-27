@@ -7,12 +7,12 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use sqlx::Row;
 use carbonis_protocol::{
     AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateServerRequest, Invite,
-    LoginRequest, Member, Message, MessagesResponse, RegisterRequest, SendMessageRequest,
-    Server, ServerDetail, User,
+    LoginRequest, Member, Message, MessagesResponse, RegisterRequest, SendMessageRequest, Server,
+    ServerDetail, User,
 };
+use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
@@ -31,10 +31,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me", get(me))
         .route("/api/servers", post(create_server).get(list_servers))
         .route("/api/servers/{id}", get(server_detail))
-        .route(
-            "/api/servers/{id}/channels",
-            post(create_channel),
-        )
+        .route("/api/servers/{id}/channels", post(create_channel))
         .route(
             "/api/servers/{id}/channels/{channel_id}/messages",
             get(list_messages).post(send_message),
@@ -61,9 +58,8 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
 
 fn uuid_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Uuid> {
     let s: String = row.try_get(column).map_err(AppError::Internal)?;
-    Uuid::parse_str(&s).map_err(|_| AppError::Internal(sqlx::Error::Protocol(format!(
-        "bad uuid in {column}"
-    ))))
+    Uuid::parse_str(&s)
+        .map_err(|_| AppError::Internal(sqlx::Error::Protocol(format!("bad uuid in {column}"))))
 }
 
 fn row_to_server(row: &sqlx::sqlite::SqliteRow) -> Result<Server> {
@@ -166,9 +162,11 @@ async fn register(
         .unwrap_or_else(|| Some(default_username(&email)))
         .ok_or_else(|| AppError::BadRequest("invalid username".into()))?;
 
-    let existing: Option<i64> =
-        sqlx::query("SELECT 1 FROM users WHERE email = ?").bind(&email).fetch_optional(&state.db).await?
-            .map(|_| 1);
+    let existing: Option<i64> = sqlx::query("SELECT 1 FROM users WHERE email = ?")
+        .bind(&email)
+        .fetch_optional(&state.db)
+        .await?
+        .map(|_| 1);
     if existing.is_some() {
         return Err(AppError::Conflict("email already registered".into()));
     }
@@ -176,14 +174,16 @@ async fn register(
     let hash = auth::hash_password(&body.password)?;
     let id = Uuid::new_v4();
     let now = now_ms();
-    sqlx::query("INSERT INTO users (id, email, username, password_hash, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(id.to_string())
-        .bind(&email)
-        .bind(&username)
-        .bind(&hash)
-        .bind(now)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO users (id, email, username, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(&email)
+    .bind(&username)
+    .bind(&hash)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
 
     let token = auth::create_session(&state, id).await?;
     Ok((
@@ -205,10 +205,12 @@ async fn login(
     Json(body): Json<LoginRequest>,
 ) -> Result<Json<AuthResponse>> {
     let email = body.email.trim().to_lowercase();
-    let row = sqlx::query("SELECT id, email, username, password_hash, created_at FROM users WHERE email = ?")
-        .bind(&email)
-        .fetch_optional(&state.db)
-        .await?;
+    let row = sqlx::query(
+        "SELECT id, email, username, password_hash, created_at FROM users WHERE email = ?",
+    )
+    .bind(&email)
+    .fetch_optional(&state.db)
+    .await?;
     let row = row.ok_or(AppError::Unauthenticated)?;
     let hash: String = row.try_get("password_hash").map_err(AppError::Internal)?;
     if !auth::verify_password(&body.password, &hash) {
@@ -371,12 +373,13 @@ async fn create_channel(
     }
     let kind = body.kind.unwrap_or(ChannelKind::Text);
 
-    let position: i64 = sqlx::query("SELECT COALESCE(MAX(position) + 1, 0) AS p FROM channels WHERE server_id = ?")
-        .bind(server_id.to_string())
-        .fetch_one(&state.db)
-        .await?
-        .try_get("p")
-        .map_err(AppError::Internal)?;
+    let position: i64 =
+        sqlx::query("SELECT COALESCE(MAX(position) + 1, 0) AS p FROM channels WHERE server_id = ?")
+            .bind(server_id.to_string())
+            .fetch_one(&state.db)
+            .await?
+            .try_get("p")
+            .map_err(AppError::Internal)?;
 
     let channel = Channel {
         id: Uuid::new_v4(),
@@ -435,7 +438,14 @@ async fn list_messages(
 ) -> Result<Json<MessagesResponse>> {
     let server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
-    permissions::check(&state, user.id, Action::ViewChannel, server_id, Some(channel_id)).await?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
 
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
 
@@ -494,10 +504,7 @@ async fn list_messages(
         .map(row_to_message)
         .collect::<Result<_>>()?;
     messages.reverse(); // oldest first
-    Ok(Json(MessagesResponse {
-        messages,
-        has_more,
-    }))
+    Ok(Json(MessagesResponse { messages, has_more }))
 }
 
 const MAX_MESSAGE_LEN: usize = 2000;
@@ -510,7 +517,14 @@ async fn send_message(
 ) -> Result<(StatusCode, Json<Message>)> {
     let server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
-    permissions::check(&state, user.id, Action::PostMessage, server_id, Some(channel_id)).await?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::PostMessage,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
 
     let content = body.content.trim();
     if content.is_empty() || content.len() > MAX_MESSAGE_LEN {
@@ -598,13 +612,15 @@ async fn create_invite(
     }
 
     let now = now_ms();
-    sqlx::query("INSERT INTO invites (code, server_id, created_by, created_at) VALUES (?, ?, ?, ?)")
-        .bind(&code)
-        .bind(server_id.to_string())
-        .bind(user.id.to_string())
-        .bind(now)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO invites (code, server_id, created_by, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&code)
+    .bind(server_id.to_string())
+    .bind(user.id.to_string())
+    .bind(now)
+    .execute(&state.db)
+    .await?;
 
     let server_name: String = sqlx::query("SELECT name FROM servers WHERE id = ?")
         .bind(server_id.to_string())
@@ -726,10 +742,7 @@ async fn join_by_invite(
         .send_to_server(
             server_id,
             &member_ids,
-            carbonis_protocol::ServerEvent::MemberJoined {
-                server_id,
-                member,
-            },
+            carbonis_protocol::ServerEvent::MemberJoined { server_id, member },
         )
         .await;
 

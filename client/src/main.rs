@@ -10,8 +10,7 @@ fn main() -> eframe::Result {
     // Log to stderr so a packaged build stays quiet unless something is wrong.
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
         )
         .init();
 

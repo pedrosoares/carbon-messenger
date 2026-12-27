@@ -389,12 +389,7 @@ impl App {
                     Card::new().show(ui, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("Carbonis")
-                                    .heading()
-                                    .size(28.0)
-                                    .color(BRAND),
-                            );
+                            ui.label(RichText::new("Carbonis").heading().size(28.0).color(BRAND));
                             ui.label(
                                 RichText::new("Chat for your community's games")
                                     .small()
@@ -437,15 +432,10 @@ impl App {
                                     .hint("optional, defaults to your email"),
                             );
                         }
-                        let pw_response = ui.add(
-                            TextField::new(&mut self.password, "Password").password(),
-                        );
+                        let pw_response =
+                            ui.add(TextField::new(&mut self.password, "Password").password());
                         if self.auth_mode == AuthMode::Register {
-                            ui.label(
-                                RichText::new("At least 8 characters.")
-                                    .small()
-                                    .weak(),
-                            );
+                            ui.label(RichText::new("At least 8 characters.").small().weak());
                         }
 
                         if let Some(err) = &self.auth_error {
@@ -458,15 +448,14 @@ impl App {
                         } else {
                             "Create account"
                         };
-                        let button = Button::filled(if self.busy { "Please wait…" } else { label })
-                            .full_width();
+                        let button =
+                            Button::filled(if self.busy { "Please wait…" } else { label })
+                                .full_width();
                         if self.busy {
                             ui.add_enabled(false, button);
                         } else if ui.add(button).clicked()
                             || (pw_response.has_focus()
-                                && ui
-                                    .ctx()
-                                    .input(|i| i.key_pressed(egui::Key::Enter)))
+                                && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)))
                         {
                             self.submit_auth();
                         }
@@ -528,7 +517,10 @@ impl App {
             // Push the add button to the bottom.
             ui.add_space(ui.available_height().max(0.0));
             ui.vertical_centered(|ui| {
-                if ui.add(IconButton::new(icon::ADD, "Add or join a server")).clicked() {
+                if ui
+                    .add(IconButton::new(icon::ADD, "Add or join a server"))
+                    .clicked()
+                {
                     self.show_add = true;
                 }
                 ui.add_space(8.0);
@@ -547,13 +539,17 @@ impl App {
                 });
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new(if self.ws_connected { "connected" } else { "connecting…" })
-                        .small()
-                        .color(if self.ws_connected {
-                            colors.on_surface_muted
-                        } else {
-                            Color32::from_rgb(0xF2, 0xB8, 0xB5)
-                        }),
+                    RichText::new(if self.ws_connected {
+                        "connected"
+                    } else {
+                        "connecting…"
+                    })
+                    .small()
+                    .color(if self.ws_connected {
+                        colors.on_surface_muted
+                    } else {
+                        Color32::from_rgb(0xF2, 0xB8, 0xB5)
+                    }),
                 );
                 ui.add_space(8.0);
             }
@@ -596,10 +592,7 @@ impl App {
             }
             // Push the sign-out button to the right edge.
             ui.add_space((ui.available_width() - 40.0).max(0.0));
-            if ui
-                .add(IconButton::new(icon::LOGOUT, "Sign out"))
-                .clicked()
-            {
+            if ui.add(IconButton::new(icon::LOGOUT, "Sign out")).clicked() {
                 self.net.send(Command::Logout);
             }
         });
@@ -616,7 +609,13 @@ impl App {
         let members = self.members.clone();
         for member in &members {
             ui.horizontal(|ui| {
-                avatar_circle(ui, &member.username, 24.0, colors_surface(ui), Color32::WHITE);
+                avatar_circle(
+                    ui,
+                    &member.username,
+                    24.0,
+                    colors_surface(ui),
+                    Color32::WHITE,
+                );
                 ui.label(&member.username);
             });
             ui.add_space(4.0);
@@ -628,7 +627,11 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if let Some(channel) = &self.current_channel {
-                ui.label(RichText::new(format!("# {}", channel.name)).heading().size(18.0));
+                ui.label(
+                    RichText::new(format!("# {}", channel.name))
+                        .heading()
+                        .size(18.0),
+                );
                 ui.add_space(8.0);
                 if ui
                     .add(IconButton::new(icon::SHARE, "Create an invite"))
@@ -668,59 +671,59 @@ impl App {
             return;
         }
 
-        // Message list + input. The input bar has a fixed height; the scroll
-        // area takes the rest.
-        let input_height = 48.0;
-        let scroll_height = (ui.available_height() - input_height).max(20.0);
-        ui.allocate_ui(Vec2::new(ui.available_width(), scroll_height), |ui| {
-            scroll_area(ui.ctx())
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    if self.has_more {
-                        if ui.add(Button::text("Load older messages")).clicked() {
-                            if let (Some(server), Some(channel), Some(first)) = (
-                                &self.current_server,
-                                &self.current_channel,
-                                self.messages.first(),
-                            ) {
-                                let _ = server;
-                                let _ = channel;
-                                self.net.send(Command::LoadOlder {
-                                    server_id: server.id,
-                                    channel_id: channel.id,
-                                    before: first.id,
-                                });
-                            }
-                        }
-                        ui.add_space(6.0);
-                    }
-                    let messages = self.messages.clone();
-                    let me = self.user.as_ref().map(|u| u.id);
-                    for message in &messages {
-                        self.ui_message(ui, message, me);
+        // The input bar is pinned to the bottom of the message area. Adding it
+        // as a bottom panel reserves that space up front; the message list
+        // below fills whatever is left. (A plain `allocate_ui` would shrink to
+        // the content, which collapses while the channel is empty.)
+        egui::Panel::bottom("message_input")
+            .exact_size(64.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    // The Send button is added first so it keeps its width; the
+                    // field asks for every pixel that is left and fills the rest.
+                    let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
+                    let field = TextField::new(&mut self.input, "").hint(format!(
+                        "Message #{}",
+                        self.current_channel
+                            .as_ref()
+                            .map(|c| c.name.as_str())
+                            .unwrap_or("")
+                    ));
+                    let response = ui.add(field);
+                    let enter = ctx_input_enter(ui);
+                    if (response.has_focus() && enter) || send_clicked {
+                        self.send_message();
                     }
                 });
-        });
+            });
 
-        ui.add_space(4.0);
-        // Input bar
-        ui.horizontal(|ui| {
-            let field = TextField::new(&mut self.input, "")
-                .hint(format!(
-                    "Message #{}",
-                    self.current_channel.as_ref().map(|c| c.name.as_str()).unwrap_or("")
-                ));
-            let response = ui.add(field);
-            let enter = ctx_input_enter(ui);
-            if (response.has_focus() && enter)
-                || ui
-                    .add(Button::filled("Send").min_width(72.0))
-                    .clicked()
-            {
-                self.send_message();
+        // Message list fills the space above the input bar.
+        scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
+            if self.has_more {
+                if ui.add(Button::text("Load older messages")).clicked() {
+                    if let (Some(server), Some(channel), Some(first)) = (
+                        &self.current_server,
+                        &self.current_channel,
+                        self.messages.first(),
+                    ) {
+                        let _ = server;
+                        let _ = channel;
+                        self.net.send(Command::LoadOlder {
+                            server_id: server.id,
+                            channel_id: channel.id,
+                            before: first.id,
+                        });
+                    }
+                }
+                ui.add_space(6.0);
+            }
+            let messages = self.messages.clone();
+            let me = self.user.as_ref().map(|u| u.id);
+            for message in &messages {
+                self.ui_message(ui, message, me);
             }
         });
-        ui.add_space(4.0);
     }
 
     fn ui_message(&self, ui: &mut Ui, message: &Message, me: Option<Uuid>) {
@@ -785,10 +788,7 @@ impl App {
             .action("Create", ())
             .cancel("Cancel")
             .show_with(ui, |ui| {
-                ui.add(
-                    TextField::new(&mut self.create_server_name, "Server name")
-                        .hint("My Game"),
-                );
+                ui.add(TextField::new(&mut self.create_server_name, "Server name").hint("My Game"));
             });
         self.show_create_server = create;
         if chosen.is_some() {
@@ -882,8 +882,7 @@ fn colors_surface(ui: &Ui) -> Color32 {
 /// A round server button with the server's initials. Returns true when clicked.
 fn server_circle(ui: &mut Ui, server: &Server, selected: bool) -> bool {
     let size = 40.0;
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
 
     // Selected indicator bar on the left.
@@ -899,7 +898,11 @@ fn server_circle(ui: &mut Ui, server: &Server, selected: bool) -> bool {
     }
 
     let fill = if selected { BRAND } else { colors.control };
-    let text_color = if selected { BRAND_ON } else { colors.on_surface };
+    let text_color = if selected {
+        BRAND_ON
+    } else {
+        colors.on_surface
+    };
     ui.painter().circle_filled(rect.center(), size / 2.0, fill);
     ui.painter().text(
         rect.center(),
@@ -927,10 +930,8 @@ fn avatar_circle(ui: &mut Ui, name: &str, size: f32, fill: Color32, text: Color3
 /// A clickable channel row. Returns true when clicked.
 fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 30.0),
-        Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
     let fill = if selected {
         colors.control
     } else if response.hovered() {
