@@ -921,6 +921,13 @@ impl App {
                             member.username.clone()
                         };
                         ui.label(RichText::new(label).strong());
+                        // Bots are marked so members can tell them apart at a
+                        // glance.
+                        if member.is_bot {
+                            ui.label(RichText::new("BOT").small().color(
+                                carbonis_ui::current_theme(ui.ctx()).tokens().colors.primary,
+                            ));
+                        }
                     });
                     if roles.is_empty() {
                         ui.label(RichText::new("no roles").small().weak());

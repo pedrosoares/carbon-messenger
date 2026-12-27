@@ -50,7 +50,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/invites/{code}", get(invite_preview))
         .route("/api/invites/{code}/join", post(join_by_invite))
         .route("/api/ws", get(ws::ws_handler))
-        .with_state(state)
+        .with_state(state.clone())
+        .merge(crate::bots::router(state))
 }
 
 // ---------------------------------------------------------------------------
@@ -66,7 +67,7 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
     })
 }
 
-fn uuid_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Uuid> {
+pub(crate) fn uuid_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Uuid> {
     let s: String = row.try_get(column).map_err(AppError::Internal)?;
     Uuid::parse_str(&s)
         .map_err(|_| AppError::Internal(sqlx::Error::Protocol(format!("bad uuid in {column}"))))
@@ -117,13 +118,14 @@ fn row_to_member(row: &sqlx::sqlite::SqliteRow, role_ids: Vec<Uuid>) -> Result<M
         username: row.try_get("username").map_err(AppError::Internal)?,
         joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
         role_ids,
+        is_bot: row.try_get("is_bot").map_err(AppError::Internal)?,
     })
 }
 
 /// All members of a server with their assigned roles, ordered by join time.
 async fn members_with_roles(state: &AppState, server_id: Uuid) -> Result<Vec<Member>> {
     let member_rows = sqlx::query(
-        "SELECT m.user_id, m.joined_at, u.username FROM server_members m
+        "SELECT m.user_id, m.joined_at, u.username, u.is_bot FROM server_members m
          JOIN users u ON u.id = m.user_id
          WHERE m.server_id = ?
          ORDER BY m.joined_at",
@@ -192,7 +194,7 @@ fn default_username(email: &str) -> String {
     }
 }
 
-fn clean_name(name: &str) -> Option<String> {
+pub(crate) fn clean_name(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 {
         return None;
@@ -1107,6 +1109,7 @@ async fn join_by_invite(
         username: user.username.clone(),
         joined_at: now_ms(),
         role_ids: Vec::new(),
+        is_bot: false,
     };
     let member_ids: Vec<Uuid> = members.iter().map(|m| m.user_id).collect();
     state
@@ -1126,6 +1129,6 @@ async fn join_by_invite(
     }))
 }
 
-fn parse_uuid(s: &str) -> Result<Uuid> {
+pub(crate) fn parse_uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|_| AppError::NotFound)
 }

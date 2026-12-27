@@ -45,9 +45,7 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 pub async fn create_session(state: &AppState, user_id: Uuid) -> Result<String> {
     // 32 random bytes, hex-encoded: a 64-character token with 256 bits of
     // entropy.
-    let mut bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut bytes);
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let token = generate_token();
     let now = now_ms();
     sqlx::query(
         "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
@@ -67,6 +65,53 @@ pub async fn delete_session(state: &AppState, token: &str) -> Result<()> {
         .execute(&state.db)
         .await?;
     Ok(())
+}
+
+/// Generate a fresh 256-bit token (32 random bytes, hex-encoded).
+pub fn generate_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Resolve a bearer token to its user, or `None` when it is unknown or
+/// expired. Accepts both session tokens (users) and bot tokens (bots).
+///
+/// A bot authenticates exactly like a user: once the token resolves to a
+/// user id, every permission check downstream treats it as an ordinary
+/// member.
+pub async fn lookup_user_by_token(state: &AppState, token: &str) -> Result<Option<(Uuid, String)>> {
+    let row = sqlx::query(
+        "SELECT u.id, u.username FROM sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.token = ? AND s.expires_at > ?",
+    )
+    .bind(token)
+    .bind(now_ms())
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some(row) = row {
+        return Ok(Some(row_to_id_username(&row)?));
+    }
+    let row = sqlx::query(
+        "SELECT u.id, u.username FROM bots b
+         JOIN users u ON u.id = b.id
+         WHERE b.token = ?",
+    )
+    .bind(token)
+    .fetch_optional(&state.db)
+    .await?;
+    match row {
+        Some(row) => Ok(Some(row_to_id_username(&row)?)),
+        None => Ok(None),
+    }
+}
+
+fn row_to_id_username(row: &sqlx::sqlite::SqliteRow) -> Result<(Uuid, String)> {
+    let id_str: String = row.try_get("id").map_err(AppError::Internal)?;
+    let id = Uuid::parse_str(&id_str).map_err(|_| AppError::Unauthenticated)?;
+    let username: String = row.try_get("username").map_err(AppError::Internal)?;
+    Ok((id, username))
 }
 
 /// The authenticated user of a request. Fails with 401 when the bearer token
@@ -89,20 +134,9 @@ impl FromRequestParts<AppState> for AuthUser {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(AppError::Unauthenticated)?;
 
-        let row = sqlx::query(
-            "SELECT u.id, u.username FROM sessions s
-             JOIN users u ON u.id = s.user_id
-             WHERE s.token = ? AND s.expires_at > ?",
-        )
-        .bind(header)
-        .bind(now_ms())
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(AppError::Unauthenticated)?;
-
-        let id_str: String = row.try_get("id").map_err(AppError::Internal)?;
-        let id = Uuid::parse_str(&id_str).map_err(|_| AppError::Unauthenticated)?;
-        let username: String = row.try_get("username").map_err(AppError::Internal)?;
+        let (id, username) = lookup_user_by_token(state, header)
+            .await?
+            .ok_or(AppError::Unauthenticated)?;
 
         Ok(AuthUser {
             id,
