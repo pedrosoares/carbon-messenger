@@ -178,6 +178,15 @@ impl App {
             }
             Event::Servers(list) => {
                 self.servers = list;
+                // After a restart nothing is selected; open the first server
+                // so the channel list is not empty until the user clicks.
+                if self.current_server.is_none() {
+                    if let Some(server) = self.servers.first().cloned() {
+                        self.net.send(Command::OpenServer {
+                            server_id: server.id,
+                        });
+                    }
+                }
             }
             Event::ServerDetail(detail) => {
                 self.apply_server_detail(detail);
@@ -505,6 +514,24 @@ impl App {
     }
 
     fn ui_rail(&mut self, ui: &mut Ui) {
+        // The add/join button is pinned to the bottom of the rail. Adding it
+        // as a bottom panel reserves its space up front; a spacer that
+        // consumed all the remaining height would push it off the edge and
+        // clip it away.
+        egui::Panel::bottom("rail_add")
+            .exact_size(56.0)
+            .show(ui, |ui| {
+                ui.add_space(8.0);
+                ui.vertical_centered(|ui| {
+                    if ui
+                        .add(IconButton::new(icon::ADD, "Add or join a server"))
+                        .clicked()
+                    {
+                        self.show_add = true;
+                    }
+                });
+            });
+
         ui.vertical(|ui| {
             ui.add_space(8.0);
             ui.vertical_centered(|ui| {
@@ -518,24 +545,23 @@ impl App {
                     }
                 }
             });
-
-            // Push the add button to the bottom.
-            ui.add_space(ui.available_height().max(0.0));
-            ui.vertical_centered(|ui| {
-                if ui
-                    .add(IconButton::new(icon::ADD, "Add or join a server"))
-                    .clicked()
-                {
-                    self.show_add = true;
-                }
-                ui.add_space(8.0);
-            });
         });
     }
 
     fn ui_channels(&mut self, ui: &mut Ui) {
-        let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+        // The user panel is pinned to the bottom of the sidebar. Adding it as
+        // a bottom panel reserves its space up front; a spacer that consumed
+        // all the remaining height would push the panel (and the Sign out
+        // button) off the edge and clip it away.
+        egui::Panel::bottom("user_panel")
+            .exact_size(52.0)
+            .show(ui, |ui| {
+                ui.separator();
+                self.ui_user_panel(ui);
+            });
+
         ui.vertical(|ui| {
+            let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
             // Server header
             if let Some(server) = &self.current_server {
                 ui.add_space(10.0);
@@ -581,11 +607,6 @@ impl App {
             if self.channels.is_empty() && self.current_server.is_some() {
                 ui.label(RichText::new("No channels yet.").small().weak());
             }
-
-            // Push the user panel to the bottom.
-            ui.add_space(ui.available_height().max(0.0));
-            ui.separator();
-            self.ui_user_panel(ui);
         });
     }
 
