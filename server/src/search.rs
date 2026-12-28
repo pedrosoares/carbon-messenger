@@ -1,6 +1,6 @@
 //! Full-text message search (ticket #6).
 //!
-//! The FTS5 index lives in migration `0011_search.sql` and is kept in sync
+//! The FTS5 index lives in migration `0012_search.sql` and is kept in sync
 //! by database triggers, so edits and deletes never leave stale entries.
 //!
 //! Two rules matter here:
@@ -90,9 +90,15 @@ pub async fn search(
             Err(_) => continue,
         };
         // Permission filter: the user must be able to view this channel.
-        if permissions::check(state, user_id, Action::ViewChannel, server_id, Some(channel_id))
-            .await
-            .is_err()
+        if permissions::check(
+            state,
+            user_id,
+            Action::ViewChannel,
+            server_id,
+            Some(channel_id),
+        )
+        .await
+        .is_err()
         {
             continue;
         }

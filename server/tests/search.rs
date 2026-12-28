@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    AuthResponse, CreateChannelRequest, CreateServerRequest, Invite, RegisterRequest,
-    SearchHit, SearchPlace, SendMessageRequest, Server, StartDmRequest,
+    AuthResponse, CreateServerRequest, Invite, RegisterRequest, SearchHit, SearchPlace,
+    SendMessageRequest, Server, StartDmRequest,
 };
 use carbonis_server::{
     routes,
@@ -96,7 +96,13 @@ fn urlencode(s: &str) -> String {
     out
 }
 
-async fn post_message(server: &TestServer, token: &str, server_id: Uuid, channel_id: Uuid, content: &str) {
+async fn post_message(
+    server: &TestServer,
+    token: &str,
+    server_id: Uuid,
+    channel_id: Uuid,
+    content: &str,
+) {
     let client = reqwest::Client::new();
     let resp = client
         .post(server.url(&format!(
@@ -149,7 +155,14 @@ async fn search_finds_channel_and_dm_messages_and_filters_by_permission() {
         .into_iter()
         .find(|c| c.name == "general")
         .unwrap();
-    post_message(&server, &alice.token, srv.id, general.id, "the pineapple recipe").await;
+    post_message(
+        &server,
+        &alice.token,
+        srv.id,
+        general.id,
+        "the pineapple recipe",
+    )
+    .await;
 
     // Bob joins via invite and can find it.
     let invite: Invite = client
@@ -193,7 +206,9 @@ async fn search_finds_channel_and_dm_messages_and_filters_by_permission() {
     let conv = client
         .post(server.url("/api/conversations/dm"))
         .bearer_auth(&alice.token)
-        .json(&StartDmRequest { user_id: bob.user.id })
+        .json(&StartDmRequest {
+            user_id: bob.user.id,
+        })
         .send()
         .await
         .unwrap()
@@ -238,9 +253,7 @@ async fn search_query_with_quotes_and_operators_does_not_error() {
     let srv: Server = client
         .post(server.url("/api/servers"))
         .bearer_auth(&alice.token)
-        .json(&CreateServerRequest {
-            name: "Ops".into(),
-        })
+        .json(&CreateServerRequest { name: "Ops".into() })
         .send()
         .await
         .unwrap()
@@ -321,9 +334,7 @@ async fn search_index_stays_correct_on_delete() {
     let srv: Server = client
         .post(server.url("/api/servers"))
         .bearer_auth(&alice.token)
-        .json(&CreateServerRequest {
-            name: "Del".into(),
-        })
+        .json(&CreateServerRequest { name: "Del".into() })
         .send()
         .await
         .unwrap()
