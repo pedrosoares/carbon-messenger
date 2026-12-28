@@ -230,3 +230,17 @@ platform-independent Rust and should build on Windows unchanged.
 - Bot tokens are 256-bit random secrets; a bot's password is stored as an
   argon2id hash like every other user's. Resetting a bot's token invalidates
   the old one everywhere at once, live connections included.
+## Forum channels
+
+A channel of kind `forum` holds titled posts instead of chat. Creating a post
+needs **Post Message** and passes the same timeout, verification and AutoMod
+checks as a message; listing and reading need **View Channel**. Messages,
+webhooks and announcement follows cannot target a forum.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/servers/{id}/channels/{channel_id}/posts` | Create a post; `{"title": "...", "content": "..."}` (title up to 100, text up to 2000 characters) |
+| GET | `/api/servers/{id}/channels/{channel_id}/posts` | List posts, newest first |
+| GET | `/api/servers/{id}/channels/{channel_id}/posts/{post_id}` | Read one post |
+
+`server/tests/forum.rs` covers them.

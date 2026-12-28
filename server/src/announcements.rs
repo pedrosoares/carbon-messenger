@@ -221,13 +221,19 @@ async fn follow_channel(
     .await?;
 
     // The target channel must exist in the target server.
-    let target = sqlx::query("SELECT name FROM channels WHERE id = ? AND server_id = ?")
+    let target = sqlx::query("SELECT name, kind FROM channels WHERE id = ? AND server_id = ?")
         .bind(target_channel_id.to_string())
         .bind(target_server_id.to_string())
         .fetch_optional(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
     let target_channel_name: String = target.try_get("name").map_err(AppError::Internal)?;
+    let target_kind: String = target.try_get("kind").map_err(AppError::Internal)?;
+    if target_kind == "forum" {
+        return Err(AppError::BadRequest(
+            "announcements cannot be copied into a forum channel".into(),
+        ));
+    }
     let target_server_name: String = sqlx::query_scalar("SELECT name FROM servers WHERE id = ?")
         .bind(target_server_id.to_string())
         .fetch_one(&state.db)

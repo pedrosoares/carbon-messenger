@@ -60,6 +60,39 @@ pub enum ChannelKind {
     /// servers may follow it, and new announcements are copied into a channel
     /// of their choosing with the source shown.
     Announcement,
+    /// A forum channel: members create titled posts instead of chatting.
+    Forum,
+}
+
+/// A titled post in a forum channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumPost {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub author_id: Uuid,
+    pub author_name: String,
+    pub title: String,
+    /// The post's text: the first message of its discussion.
+    pub content: String,
+    /// The id of that message, which is what a search hit points at.
+    pub message_id: i64,
+    pub created_at: i64,
+}
+
+/// Creating a forum post.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateForumPostRequest {
+    /// 1-100 characters.
+    pub title: String,
+    /// 1-2000 characters.
+    pub content: String,
+}
+
+/// The posts of a forum channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForumPostsResponse {
+    /// Newest first.
+    pub posts: Vec<ForumPost>,
 }
 
 /// A channel inside a server.
@@ -816,6 +849,12 @@ pub enum ServerEvent {
     ChannelCreated {
         server_id: Uuid,
         channel: Channel,
+    },
+    /// A post was created in a forum channel. Sent only to members who may
+    /// view that channel.
+    ForumPostCreated {
+        server_id: Uuid,
+        post: ForumPost,
     },
     ServerCreated {
         server: Server,
