@@ -49,6 +49,8 @@ pub enum Action {
     TimeoutMembers,
     /// Create, edit and cancel the server's scheduled events.
     ManageEvents,
+    /// Create, view and revoke a channel's incoming webhooks.
+    ManageWebhooks,
 }
 
 impl Action {
@@ -64,6 +66,7 @@ impl Action {
             Action::ManageRoles => Permissions::MANAGE_ROLES,
             Action::TimeoutMembers => Permissions::TIMEOUT_MEMBERS,
             Action::ManageEvents => Permissions::MANAGE_EVENTS,
+            Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
         }
     }
 }

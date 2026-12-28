@@ -81,6 +81,11 @@ pub struct Message {
     pub reply_to: Option<ReplyReference>,
     /// Emoji reactions on this message, ordered by first reaction.
     pub reactions: Vec<Reaction>,
+    /// Whether this message was posted through an incoming webhook. The
+    /// author name of a webhook message is the webhook's display name, not a
+    /// member's username.
+    #[serde(default)]
+    pub via_webhook: bool,
 }
 
 /// A set of permissions, stored as a bitset. Every permission is one bit;
@@ -125,6 +130,8 @@ impl Permissions {
     pub const STREAM: Self = Self(1u64 << 14);
     /// Create, edit and cancel the server's scheduled events.
     pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
+    /// Create, view and revoke a channel's incoming webhooks.
+    pub const MANAGE_WEBHOOKS: Self = Self(1u64 << 16);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -193,6 +200,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::VIDEO, "Video"),
     (Permissions::STREAM, "Stream"),
     (Permissions::MANAGE_EVENTS, "Manage Events"),
+    (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -509,6 +517,45 @@ pub struct SetChannelOverridesRequest {
     /// ones. Only entries that differ from "inherit" need to be listed; a
     /// role with no entry follows its server-wide permissions.
     pub overrides: Vec<ChannelOverride>,
+}
+
+/// The body for creating an incoming webhook.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateWebhookRequest {
+    /// The webhook's display name. Messages it posts show this name unless
+    /// the post carries its own display name.
+    pub name: String,
+}
+
+/// An incoming webhook for a channel: a secret address that lets an external
+/// service post into the channel without an account.
+///
+/// The address is `POST /api/webhooks/{token}` with a JSON body of
+/// [`WebhookMessageRequest`]. `token` is the secret half of the address: it
+/// is only present in the response of the create endpoint, the only time the
+/// creator is handed it; the list endpoint never returns it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Webhook {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub server_id: Uuid,
+    pub name: String,
+    /// The user that created the webhook and may revoke it.
+    pub created_by: Uuid,
+    pub created_at: i64,
+    /// Whether the webhook has been revoked. A revoked webhook refuses posts.
+    pub revoked: bool,
+    /// The secret token, present only on create.
+    pub token: Option<String>,
+}
+
+/// The body posted to a webhook address.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebhookMessageRequest {
+    /// The message text. Must be 1-2000 characters.
+    pub content: String,
+    /// The display name for the message. Defaults to the webhook's name.
+    pub username: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

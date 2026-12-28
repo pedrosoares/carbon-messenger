@@ -1504,6 +1504,15 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&message.author_name).strong());
+                    if message.via_webhook {
+                        // Mark messages posted through an incoming webhook so
+                        // members can tell them apart from member messages.
+                        ui.label(
+                            RichText::new("WEBHOOK")
+                                .small()
+                                .color(colors.on_surface_muted),
+                        );
+                    }
                     ui.label(
                         RichText::new(format_time(message.created_at))
                             .small()

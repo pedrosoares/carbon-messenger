@@ -9,6 +9,7 @@ pub mod permissions;
 pub mod routes;
 pub mod search;
 pub mod state;
+pub mod webhooks;
 pub mod ws;
 
 pub use state::{open_db, AppState, Hub, SharedHub};
