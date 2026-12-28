@@ -458,21 +458,18 @@ async fn webhook_post(
         forwarded_from: None,
     };
 
-    // Live fan-out to every member of the server, exactly like a normal
-    // message: the hub only delivers to members' sockets.
-    let members = permissions::member_ids(&state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    // Live fan-out to the channel's viewers, exactly like a normal message.
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel_id,
+        ServerEvent::MessageCreated {
             server_id,
-            &members,
-            ServerEvent::MessageCreated {
-                server_id,
-                channel_id,
-                message: message.clone(),
-            },
-        )
-        .await;
+            channel_id,
+            message: message.clone(),
+        },
+    )
+    .await;
 
     Ok((StatusCode::CREATED, Json(message)).into_response())
 }
