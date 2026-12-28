@@ -165,9 +165,7 @@ async fn set_member_roles(
     role_ids: Vec<Uuid>,
 ) {
     let resp = reqwest::Client::new()
-        .put(server.url(&format!(
-            "/api/servers/{server_id}/members/{user_id}/roles"
-        )))
+        .put(server.url(&format!("/api/servers/{server_id}/members/{user_id}/roles")))
         .bearer_auth(token)
         .json(&carbonis_protocol::SetMemberRolesRequest { role_ids })
         .send()
@@ -176,7 +174,12 @@ async fn set_member_roles(
     assert!(resp.status().is_success());
 }
 
-async fn ban_status(server: &TestServer, token: &str, server_id: Uuid, user_id: Uuid) -> reqwest::StatusCode {
+async fn ban_status(
+    server: &TestServer,
+    token: &str,
+    server_id: Uuid,
+    user_id: Uuid,
+) -> reqwest::StatusCode {
     reqwest::Client::new()
         .post(server.url(&format!("/api/servers/{server_id}/bans/{user_id}")))
         .bearer_auth(token)
@@ -186,7 +189,12 @@ async fn ban_status(server: &TestServer, token: &str, server_id: Uuid, user_id: 
         .status()
 }
 
-async fn unban_status(server: &TestServer, token: &str, server_id: Uuid, user_id: Uuid) -> reqwest::StatusCode {
+async fn unban_status(
+    server: &TestServer,
+    token: &str,
+    server_id: Uuid,
+    user_id: Uuid,
+) -> reqwest::StatusCode {
     reqwest::Client::new()
         .delete(server.url(&format!("/api/servers/{server_id}/bans/{user_id}")))
         .bearer_auth(token)
@@ -279,7 +287,11 @@ async fn moderator_bans_member_who_loses_access_immediately() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_forbidden(), "banned user refused: {}", resp.status());
+    assert!(
+        resp.status() == reqwest::StatusCode::FORBIDDEN,
+        "banned user refused: {}",
+        resp.status()
+    );
 
     // The ban appears in the ban list.
     let bans = list_bans(&server, &f.bob.token, f.server_id).await;
@@ -308,12 +320,18 @@ async fn banned_user_cannot_rejoin_by_invite() {
     // The invite still exists, but joining with it is refused.
     let invite = create_invite(&server, &f.alice.token, f.server_id).await;
     let status = join_status(&server, &f.carol.token, &invite.code).await;
-    assert!(status.is_forbidden(), "banned rejoin refused: {status}");
+    assert!(
+        status == reqwest::StatusCode::FORBIDDEN,
+        "banned rejoin refused: {status}"
+    );
 
     // And the old invite code is refused too.
     let old = create_invite(&server, &f.alice.token, f.server_id).await;
     let status = join_status(&server, &f.carol.token, &old.code).await;
-    assert!(status.is_forbidden(), "banned rejoin refused: {status}");
+    assert!(
+        status == reqwest::StatusCode::FORBIDDEN,
+        "banned rejoin refused: {status}"
+    );
 
     server.stop().await;
     let _ = std::fs::remove_file("bans_rejoin.db");
@@ -333,7 +351,10 @@ async fn unban_lets_the_user_join_again() {
         reqwest::StatusCode::NO_CONTENT
     );
     let invite = create_invite(&server, &f.alice.token, f.server_id).await;
-    assert!(join_status(&server, &f.carol.token, &invite.code).await.is_forbidden());
+    assert_eq!(
+        join_status(&server, &f.carol.token, &invite.code).await,
+        reqwest::StatusCode::FORBIDDEN
+    );
 
     // Unban.
     assert_eq!(
@@ -342,7 +363,9 @@ async fn unban_lets_the_user_join_again() {
     );
 
     // The ban list is empty again.
-    assert!(list_bans(&server, &f.bob.token, f.server_id).await.is_empty());
+    assert!(list_bans(&server, &f.bob.token, f.server_id)
+        .await
+        .is_empty());
 
     // Carol can join again with the same invite.
     let status = join_status(&server, &f.carol.token, &invite.code).await;
@@ -365,7 +388,10 @@ async fn member_without_permission_cannot_ban_or_unban() {
 
     // Carol (no BAN_MEMBERS) cannot ban Bob.
     let status = ban_status(&server, &f.carol.token, f.server_id, f.bob.user.id).await;
-    assert!(status.is_forbidden(), "unpermitted ban refused: {status}");
+    assert!(
+        status == reqwest::StatusCode::FORBIDDEN,
+        "unpermitted ban refused: {status}"
+    );
 
     // She cannot even list the bans.
     let resp = reqwest::Client::new()
@@ -374,16 +400,22 @@ async fn member_without_permission_cannot_ban_or_unban() {
         .send()
         .await
         .unwrap();
-    assert!(resp.status().is_forbidden(), "unpermitted list refused: {}", resp.status());
+    assert!(
+        resp.status() == reqwest::StatusCode::FORBIDDEN,
+        "unpermitted list refused: {}",
+        resp.status()
+    );
 
-    // Ban Bob as the moderator, then check Carol cannot unban him.
+    // Ban Carol as the moderator, then check Carol cannot unban herself.
     assert_eq!(
-        ban_status(&server, &f.bob.token, f.server_id, f.bob.user.id == f.bob.user.id)
-            .await,
+        ban_status(&server, &f.bob.token, f.server_id, f.carol.user.id).await,
         reqwest::StatusCode::NO_CONTENT
     );
-    let status = unban_status(&server, &f.carol.token, f.server_id, f.bob.user.id).await;
-    assert!(status.is_forbidden(), "unpermitted unban refused: {status}");
+    let status = unban_status(&server, &f.carol.token, f.server_id, f.carol.user.id).await;
+    assert!(
+        status == reqwest::StatusCode::FORBIDDEN,
+        "unpermitted unban refused: {status}"
+    );
 
     server.stop().await;
     let _ = std::fs::remove_file("bans_perm.db");
@@ -443,7 +475,10 @@ async fn cannot_ban_the_owner_or_a_higher_ranked_member() {
 
     // Bob cannot ban the owner Alice.
     let status = ban_status(&server, &f.bob.token, f.server_id, f.alice.user.id).await;
-    assert!(status.is_forbidden(), "owner ban refused: {status}");
+    assert!(
+        status == reqwest::StatusCode::FORBIDDEN,
+        "owner ban refused: {status}"
+    );
 
     // A moderator ranked below Carol cannot ban her.
     let low_role = create_role(
@@ -467,12 +502,21 @@ async fn cannot_ban_the_owner_or_a_higher_ranked_member() {
         Some(10),
     )
     .await;
-    set_member_roles(&server, &f.alice.token, f.server_id, f.carol.user.id, vec![high_role.id])
-        .await;
+    set_member_roles(
+        &server,
+        &f.alice.token,
+        f.server_id,
+        f.carol.user.id,
+        vec![high_role.id],
+    )
+    .await;
     let _ = low_role;
 
     let status = ban_status(&server, &f.bob.token, f.server_id, f.carol.user.id).await;
-    assert!(status.is_forbidden(), "higher-ranked ban refused: {status}");
+    assert!(
+        status == reqwest::StatusCode::FORBIDDEN,
+        "higher-ranked ban refused: {status}"
+    );
 
     server.stop().await;
     let _ = std::fs::remove_file("bans_rank.db");
@@ -488,14 +532,20 @@ async fn bans_require_authentication() {
     let f = setup(&server).await;
 
     let resp = reqwest::Client::new()
-        .post(server.url(&format!("/api/servers/{}/bans/{}", f.server_id, f.carol.user.id)))
+        .post(server.url(&format!(
+            "/api/servers/{}/bans/{}",
+            f.server_id, f.carol.user.id
+        )))
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let resp = reqwest::Client::new()
-        .delete(server.url(&format!("/api/servers/{}/bans/{}", f.server_id, f.carol.user.id)))
+        .delete(server.url(&format!(
+            "/api/servers/{}/bans/{}",
+            f.server_id, f.carol.user.id
+        )))
         .send()
         .await
         .unwrap();
