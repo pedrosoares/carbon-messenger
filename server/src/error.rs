@@ -27,6 +27,9 @@ pub enum AppError {
     /// The uploaded file is larger than the server's configured limit.
     #[error("file too large: {0}")]
     PayloadTooLarge(String),
+    /// A bot did not answer a slash command.
+    #[error("{0}")]
+    BotTimeout(String),
     #[error("internal error")]
     Internal(#[from] sqlx::Error),
 }
@@ -42,6 +45,7 @@ impl AppError {
             AppError::NotFound => StatusCode::NOT_FOUND,
             AppError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            AppError::BotTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

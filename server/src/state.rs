@@ -49,6 +49,15 @@ impl Hub {
         let _ = rx;
     }
 
+    /// Whether `user_id` has at least one open socket.
+    pub async fn is_connected(&self, user_id: Uuid) -> bool {
+        self.connections
+            .lock()
+            .await
+            .get(&user_id)
+            .is_some_and(|senders| senders.iter().any(|tx| !tx.is_closed()))
+    }
+
     /// Send `event` to every open socket of `user_id`.
     pub async fn send_to_user(&self, user_id: Uuid, event: ServerEvent) {
         let conns = self.connections.lock().await;
@@ -107,10 +116,17 @@ pub struct AppState {
     /// Maximum size, in bytes, of a single uploaded file. Uploads larger than
     /// this are rejected. Configurable via `CARBONIS_MAX_UPLOAD_BYTES`.
     pub max_upload_bytes: u64,
+    /// Slash commands waiting for their bot to answer.
+    pub interactions: Arc<crate::commands::Interactions>,
+    /// How long a bot has to answer a slash command.
+    pub command_timeout: std::time::Duration,
 }
 
 /// Default per-file upload limit: 10 MiB.
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Default time a bot has to answer a slash command.
+pub const DEFAULT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl AppState {
     pub fn new(db: Db, hub: SharedHub) -> Self {
@@ -120,6 +136,8 @@ impl AppState {
             voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
             storage_dir: std::path::PathBuf::from("uploads"),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            interactions: Arc::default(),
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
         }
     }
 
@@ -138,6 +156,8 @@ impl AppState {
             voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
             storage_dir: storage_dir.into(),
             max_upload_bytes,
+            interactions: Arc::default(),
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
         }
     }
 }

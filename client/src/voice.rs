@@ -204,6 +204,7 @@ async fn run(
                 tokio::select! {
                     evt = sess.events.recv() => {
                         let Some(evt) = evt else { break };
+                        tracing::debug!(?evt, "voice room event");
                         match evt {
                             RoomEvent::ParticipantConnected(_)
                             | RoomEvent::ParticipantDisconnected(_)
@@ -348,10 +349,16 @@ async fn measure_levels(sess: &mut Session) {
         let Some(track) = publication.track() else {
             continue;
         };
-        if publication.kind() == TrackKind::Audio
-            && is_loud(&track.get_stats().await.unwrap_or_default())
-        {
-            sess.last_loud.insert(local.identity(), now);
+        if publication.kind() == TrackKind::Audio {
+            let stats = track.get_stats().await.unwrap_or_default();
+            let level = stats.iter().find_map(|stat| match stat {
+                RtcStats::MediaSource(source) => Some(source.audio.audio_level),
+                _ => None,
+            });
+            tracing::debug!(?level, "local mic level");
+            if level.is_some_and(|l| l >= SPEAKING_LEVEL) {
+                sess.last_loud.insert(local.identity(), now);
+            }
         }
     }
 
@@ -360,10 +367,21 @@ async fn measure_levels(sess: &mut Session) {
             let Some(track) = publication.track() else {
                 continue;
             };
-            if publication.kind() == TrackKind::Audio
-                && is_loud(&track.get_stats().await.unwrap_or_default())
-            {
-                sess.last_loud.insert(remote.identity(), now);
+            if publication.kind() == TrackKind::Audio {
+                let stats = track.get_stats().await.unwrap_or_default();
+                let level = stats.iter().find_map(|stat| match stat {
+                    RtcStats::InboundRtp(inbound) => Some(inbound.inbound.audio_level),
+                    _ => None,
+                });
+                tracing::debug!(
+                    remote = %remote.name(),
+                    enabled = publication.is_enabled(),
+                    ?level,
+                    "received audio level"
+                );
+                if is_loud(&stats) {
+                    sess.last_loud.insert(remote.identity(), now);
+                }
             }
         }
     }
@@ -419,6 +437,13 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
 
     let mut state = state.lock().unwrap();
     let changed = state.participants != participants;
+    if changed {
+        tracing::debug!(
+            local_speaking = local.is_speaking(),
+            participants = ?participants.iter().map(|p| (p.name.clone(), p.speaking)).collect::<Vec<_>>(),
+            "voice participants changed"
+        );
+    }
     state.participants = participants;
     changed
 }

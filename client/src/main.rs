@@ -5,6 +5,7 @@
 mod app;
 mod config;
 mod net;
+mod slash;
 mod voice;
 
 fn main() -> eframe::Result {
