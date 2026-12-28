@@ -133,6 +133,30 @@ pub struct Reaction {
     pub user_ids: Vec<Uuid>,
 }
 
+/// A file attached to a message.
+///
+/// The file itself is stored on the server (self-hosted, no third-party
+/// storage) and is only served to members who can view the message it is
+/// attached to. `content_type` is the MIME type recorded at upload time; the
+/// client uses it to decide whether to show an inline image preview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// The attachment id, which is also the download address's key.
+    pub id: Uuid,
+    /// The message this file is attached to, or `None` while the file has been
+    /// uploaded but not yet sent as part of a message.
+    #[serde(default)]
+    pub message_id: Option<i64>,
+    /// The original file name, as chosen by the uploader.
+    pub filename: String,
+    /// The MIME type recorded at upload time (e.g. `image/png`).
+    pub content_type: String,
+    /// The file size in bytes.
+    pub size: i64,
+    /// Unix milliseconds when the attachment was uploaded.
+    pub created_at: i64,
+}
+
 /// A chat message. `id` is assigned by the server and grows monotonically,
 /// which is what history pagination and catch-up order by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +180,10 @@ pub struct Message {
     /// by following an announcement channel. Shows the source of the copy.
     #[serde(default)]
     pub forwarded_from: Option<ForwardedSource>,
+    /// Files attached to this message, ordered by upload time. Empty for
+    /// messages posted without attachments.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 /// The source of a copied announcement: the server and channel the original
@@ -516,6 +544,12 @@ pub struct SendMessageRequest {
     pub content: String,
     /// The message this one replies to. Must exist in the same channel.
     pub reply_to: Option<i64>,
+    /// Ids of attachments already uploaded to this channel that should be
+    /// attached to the new message. Each must exist, belong to this channel
+    /// and not already be attached to a message. Empty when the message has
+    /// no files.
+    #[serde(default)]
+    pub attachment_ids: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -860,6 +894,14 @@ pub enum ServerEvent {
         channel_id: Uuid,
         message_id: i64,
         reactions: Vec<Reaction>,
+    },
+    /// The files attached to one message changed. Sent to every member who can
+    /// view the channel, so attachments appear live without a reload.
+    MessageAttachmentsUpdated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        attachments: Vec<Attachment>,
     },
     MessageDeleted {
         server_id: Uuid,

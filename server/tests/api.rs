@@ -339,6 +339,7 @@ async fn non_member_cannot_read_or_post() {
         .json(&SendMessageRequest {
             content: "pwned".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -363,6 +364,7 @@ async fn non_member_cannot_read_or_post() {
         .json(&SendMessageRequest {
             content: "pwned".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -474,6 +476,7 @@ async fn message_is_delivered_live_to_members() {
         .json(&SendMessageRequest {
             content: "hello bob".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -558,6 +561,7 @@ async fn catchup_returns_missed_messages() {
         .json(&SendMessageRequest {
             content: "first".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -571,6 +575,7 @@ async fn catchup_returns_missed_messages() {
         .json(&SendMessageRequest {
             content: "second".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -641,6 +646,7 @@ async fn history_persists_across_restart() {
             .json(&SendMessageRequest {
                 content: "remember me".into(),
                 reply_to: None,
+                attachment_ids: Vec::new(),
             })
             .send()
             .await
@@ -766,6 +772,7 @@ async fn message_content_is_returned_verbatim() {
         .json(&SendMessageRequest {
             content: payload.into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -837,6 +844,7 @@ async fn history_is_paginated() {
             .json(&SendMessageRequest {
                 content: format!("msg {i}"),
                 reply_to: None,
+                attachment_ids: Vec::new(),
             })
             .send()
             .await
@@ -1689,6 +1697,7 @@ async fn migration_backfills_everyone_for_existing_servers() {
         .json(&SendMessageRequest {
             content: "still works after the upgrade".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2091,6 +2100,7 @@ async fn reply_quotes_parent_message() {
         .json(&SendMessageRequest {
             content: "hello world".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2118,6 +2128,7 @@ async fn reply_quotes_parent_message() {
         .json(&SendMessageRequest {
             content: "hi alice".into(),
             reply_to: Some(parent.id),
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2238,6 +2249,7 @@ async fn reply_to_message_in_other_channel_is_rejected() {
         .json(&SendMessageRequest {
             content: "in general".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2256,6 +2268,7 @@ async fn reply_to_message_in_other_channel_is_rejected() {
         .json(&SendMessageRequest {
             content: "cross-channel reply".into(),
             reply_to: Some(parent.id),
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2272,6 +2285,7 @@ async fn reply_to_message_in_other_channel_is_rejected() {
         .json(&SendMessageRequest {
             content: "reply to nothing".into(),
             reply_to: Some(999_999),
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2320,6 +2334,7 @@ async fn reply_excerpt_is_truncated() {
         .json(&SendMessageRequest {
             content: long.clone(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2334,6 +2349,7 @@ async fn reply_excerpt_is_truncated() {
         .json(&SendMessageRequest {
             content: "short reply".into(),
             reply_to: Some(parent.id),
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2396,6 +2412,7 @@ async fn reply_survives_when_parent_is_deleted() {
         .json(&SendMessageRequest {
             content: "delete me".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2409,6 +2426,7 @@ async fn reply_survives_when_parent_is_deleted() {
         .json(&SendMessageRequest {
             content: "keep me".into(),
             reply_to: Some(parent.id),
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -2492,6 +2510,7 @@ async fn reply_persists_across_restart() {
             .json(&SendMessageRequest {
                 content: "remember this".into(),
                 reply_to: None,
+                attachment_ids: Vec::new(),
             })
             .send()
             .await
@@ -2506,6 +2525,7 @@ async fn reply_persists_across_restart() {
             .json(&SendMessageRequest {
                 content: "a reply that persists".into(),
                 reply_to: Some(parent.id),
+                attachment_ids: Vec::new(),
             })
             .send()
             .await
@@ -2627,6 +2647,7 @@ async fn reaction_setup(server: &TestServer) -> (AuthResponse, AuthResponse, Uui
         .json(&SendMessageRequest {
             content: "react to me".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await

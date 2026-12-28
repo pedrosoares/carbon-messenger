@@ -6,11 +6,23 @@
 //! [`VoiceCommand`]s and reads the shared [`VoiceState`], so it never blocks
 //! on the network or on audio.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use livekit::prelude::*;
+use livekit::webrtc::stats::RtcStats;
 use livekit::PlatformAudio;
 use tokio::sync::mpsc;
+
+/// How often the audio levels are read to decide who is speaking.
+const LEVEL_POLL: Duration = Duration::from_millis(150);
+/// Audio level (linear, 0 to 1) from which someone counts as speaking; about
+/// -40 dBFS, above the noise of a quiet microphone.
+const SPEAKING_LEVEL: f64 = 0.01;
+/// The highlight stays this long after the last loud sample, so it does not
+/// flicker between words.
+const SPEAKING_HOLD: Duration = Duration::from_millis(500);
 
 /// What the UI shows for one participant in a voice channel.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +127,10 @@ struct Session {
     events: mpsc::UnboundedReceiver<RoomEvent>,
     /// Kept alive so the microphone stream is not dropped while connected.
     _audio: PlatformAudio,
+    /// Ticks when the audio levels are due to be read.
+    level_poll: tokio::time::Interval,
+    /// When each participant's audio was last above [`SPEAKING_LEVEL`].
+    last_loud: HashMap<ParticipantIdentity, Instant>,
 }
 
 async fn run(
@@ -163,7 +179,7 @@ async fn run(
                                 if let Some(sess) = session.as_mut() {
                                     apply_mute(&sess.room, muted);
                                     apply_deafen(&sess.room, deafened);
-                                    refresh_participants(&sess.room, &state);
+                                    refresh_participants(sess, &state);
                                     ctx.request_repaint();
                                 }
                             }
@@ -194,7 +210,7 @@ async fn run(
                             | RoomEvent::TrackPublished { .. }
                             | RoomEvent::TrackUnpublished { .. }
                             | RoomEvent::ActiveSpeakersChanged { .. } => {
-                                refresh_participants(&sess.room, &state);
+                                refresh_participants(sess, &state);
                                 ctx.request_repaint();
                                 // A track published while deafened must start
                                 // disabled.
@@ -212,6 +228,12 @@ async fn run(
                             _ => {}
                         }
                         ctx.request_repaint();
+                    }
+                    _ = sess.level_poll.tick() => {
+                        measure_levels(sess).await;
+                        if refresh_participants(sess, &state) {
+                            ctx.request_repaint();
+                        }
                     }
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else { break };
@@ -280,6 +302,8 @@ async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session,
         room,
         events,
         _audio: audio,
+        level_poll: tokio::time::interval(LEVEL_POLL),
+        last_loud: HashMap::new(),
     })
 }
 
@@ -308,36 +332,89 @@ fn apply_deafen(room: &Room, deafened: bool) {
     }
 }
 
-/// Rebuilds the participant list the UI shows.
-fn refresh_participants(room: &Room, state: &Arc<Mutex<VoiceState>>) {
-    let mut participants = Vec::new();
+/// Notes who is loud right now, from the media engine's own audio levels: the
+/// captured microphone for the local user, the received audio for the others.
+/// The media server's active-speaker events alone are not enough, as they
+/// depend on an RTP header extension this client's audio does not carry.
+async fn measure_levels(sess: &mut Session) {
+    let now = Instant::now();
 
-    let local = room.local_participant();
+    let local = sess.room.local_participant();
+    for publication in local.track_publications().values() {
+        let Some(track) = publication.track() else {
+            continue;
+        };
+        if publication.kind() == TrackKind::Audio
+            && is_loud(&track.get_stats().await.unwrap_or_default())
+        {
+            sess.last_loud.insert(local.identity(), now);
+        }
+    }
+
+    for remote in sess.room.remote_participants().values() {
+        for publication in remote.track_publications().values() {
+            let Some(track) = publication.track() else {
+                continue;
+            };
+            if publication.kind() == TrackKind::Audio
+                && is_loud(&track.get_stats().await.unwrap_or_default())
+            {
+                sess.last_loud.insert(remote.identity(), now);
+            }
+        }
+    }
+}
+
+/// Whether one audio track's statistics show someone speaking.
+fn is_loud(stats: &[RtcStats]) -> bool {
+    stats.iter().any(|stat| {
+        let level = match stat {
+            // What the microphone captures.
+            RtcStats::MediaSource(source) => source.audio.audio_level,
+            // What is received from someone else.
+            RtcStats::InboundRtp(inbound) => inbound.inbound.audio_level,
+            _ => 0.0,
+        };
+        level >= SPEAKING_LEVEL
+    })
+}
+
+/// Rebuilds the participant list the UI shows. Returns whether it changed.
+fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool {
+    let mut participants = Vec::new();
+    let loud = |identity: ParticipantIdentity| {
+        sess.last_loud
+            .get(&identity)
+            .is_some_and(|at| at.elapsed() < SPEAKING_HOLD)
+    };
+
+    let local = sess.room.local_participant();
     let local_muted = local
         .track_publications()
         .values()
         .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
-    let local_speaking = local.is_speaking();
     participants.push(VoiceParticipant {
         name: local.name(),
-        speaking: local_speaking,
+        speaking: !local_muted && (local.is_speaking() || loud(local.identity())),
         muted: local_muted,
         is_self: true,
     });
 
-    for remote in room.remote_participants().values() {
+    for remote in sess.room.remote_participants().values() {
         let muted = remote
             .track_publications()
             .values()
             .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
-        let speaking = remote.is_speaking();
         participants.push(VoiceParticipant {
             name: remote.name(),
-            speaking,
+            speaking: !muted && (remote.is_speaking() || loud(remote.identity())),
             muted,
             is_self: false,
         });
     }
 
-    state.lock().unwrap().participants = participants;
+    let mut state = state.lock().unwrap();
+    let changed = state.participants != participants;
+    state.participants = participants;
+    changed
 }

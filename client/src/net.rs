@@ -6,7 +6,7 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, ChannelFollow, ChannelKind,
+    invite_code_from_input, Attachment, AuthResponse, Channel, ChannelFollow, ChannelKind,
     CreateChannelRequest, CreateEventRequest, CreateForumPostRequest, CreateRoleRequest,
     CreateServerRequest, ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, Invite,
     LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent,
@@ -55,6 +55,29 @@ pub enum Command {
         content: String,
         /// The message this one replies to, if any.
         reply_to: Option<i64>,
+        /// Ids of files already uploaded to the channel that should be
+        /// attached to this message (ticket #21).
+        attachment_ids: Vec<Uuid>,
+    },
+    /// Upload one file to a channel so it can be attached to a message. The
+    /// file is read from `path` on disk and sent as multipart/form-data; the
+    /// server answers with the stored attachment's metadata.
+    UploadAttachment {
+        server_id: Uuid,
+        channel_id: Uuid,
+        path: std::path::PathBuf,
+    },
+    /// Download an attachment's bytes and decode them to RGBA so the UI can
+    /// show an inline image preview (ticket #21).
+    FetchAttachmentImage {
+        id: Uuid,
+    },
+    /// Download an attachment's bytes and save them to `path`, which the UI
+    /// picked with a native save dialog (ticket #21).
+    DownloadAttachment {
+        id: Uuid,
+        filename: String,
+        path: std::path::PathBuf,
     },
     LoadOlder {
         server_id: Uuid,
@@ -273,6 +296,19 @@ pub enum Event {
         url: String,
         token: String,
     },
+    /// A file upload finished; the attachment is ready to be attached to a
+    /// message (ticket #21).
+    AttachmentUploaded(Attachment),
+    /// An attachment's image was downloaded and decoded to RGBA, ready to be
+    /// shown as an inline preview (ticket #21).
+    AttachmentImage {
+        id: Uuid,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    /// An attachment was downloaded and saved to disk (ticket #21).
+    AttachmentDownloaded(String),
     Error(String),
     LoggedOut,
 }
@@ -587,17 +623,57 @@ async fn handle_command(
             channel_id,
             content,
             reply_to,
+            attachment_ids,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = SendMessageRequest { content, reply_to };
+            let body = SendMessageRequest {
+                content,
+                reply_to,
+                attachment_ids,
+            };
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/messages");
             // The message comes back over the WebSocket; we only surface errors.
             match post_json::<_, Message>(&state.http, &state.base_url, &path, &body, Some(&token))
                 .await
             {
                 Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::UploadAttachment {
+            server_id,
+            channel_id,
+            path,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match upload_attachment_file(state, server_id, channel_id, &path, &token).await {
+                Ok(attachment) => send(Event::AttachmentUploaded(attachment)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::FetchAttachmentImage { id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            if let Some((rgba, width, height)) = fetch_attachment_image(state, id, &token).await {
+                send(Event::AttachmentImage {
+                    id,
+                    rgba,
+                    width,
+                    height,
+                });
+            }
+        }
+        Command::DownloadAttachment { id, filename, path } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match download_attachment_file(state, id, &path, &token).await {
+                Ok(()) => send(Event::AttachmentDownloaded(filename)),
                 Err(e) => send(Event::Error(e)),
             }
         }
@@ -1544,6 +1620,117 @@ async fn api_error(resp: reqwest::Response) -> String {
         .await
         .map(|b| b.error)
         .unwrap_or_else(|_| "request failed".into())
+}
+
+/// Guess a MIME type from a file's extension, so image attachments can be
+/// previewed. Anything unknown is treated as a generic binary.
+fn guess_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("txt") => "text/plain",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Upload one file to a channel as multipart/form-data. Returns the stored
+/// attachment's metadata, or the server's error message.
+async fn upload_attachment_file(
+    state: &State,
+    server_id: Uuid,
+    channel_id: Uuid,
+    path: &std::path::Path,
+    token: &str,
+) -> Result<Attachment, String> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("could not read file: {e}"))?;
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let part = reqwest::multipart::Part::bytes(bytes)
+        .file_name(filename)
+        .mime_str(guess_content_type(path))
+        .map_err(|e| e.to_string())?;
+    let form = reqwest::multipart::Form::new().part("file", part);
+    let url = format!(
+        "{}/api/servers/{server_id}/channels/{channel_id}/attachments",
+        state.base_url.trim_end_matches('/')
+    );
+    let resp = state
+        .http
+        .post(&url)
+        .bearer_auth(token)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    resp.json::<Attachment>().await.map_err(|e| e.to_string())
+}
+
+/// Download an attachment's bytes and decode them to RGBA for an inline image
+/// preview. Returns `None` if the download fails or the bytes are not a
+/// decodable image.
+async fn fetch_attachment_image(
+    state: &State,
+    id: Uuid,
+    token: &str,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let url = format!(
+        "{}/api/attachments/{id}",
+        state.base_url.trim_end_matches('/')
+    );
+    let resp = state.http.get(&url).bearer_auth(token).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some((rgba.into_raw(), width, height))
+}
+
+/// Download an attachment's bytes and write them to `path`. Returns the server
+/// error message on failure.
+async fn download_attachment_file(
+    state: &State,
+    id: Uuid,
+    path: &std::path::Path,
+    token: &str,
+) -> Result<(), String> {
+    let url = format!(
+        "{}/api/attachments/{id}",
+        state.base_url.trim_end_matches('/')
+    );
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    tokio::fs::write(path, bytes)
+        .await
+        .map_err(|e| format!("could not save file: {e}"))
 }
 
 /// Validate a stored token by fetching the user. Returns `None` if invalid.
