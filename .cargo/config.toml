@@ -1,0 +1,11 @@
+# Build configuration for the Carbonis workspace.
+#
+# The Activities feature (ticket #17) embeds a sandboxed webview via the `wry`
+# crate. On Linux `wry` uses WebKitGTK, whose build script (`webkit2gtk-sys`)
+# locates the library through `pkg-config`. This sets `PKG_CONFIG_PATH` for
+# build scripts so the WebKitGTK development files are found.
+#
+# `force = false` means an externally supplied PKG_CONFIG_PATH (e.g. a system
+# webkit2gtk4.1-devel install) always wins; this only fills in a fallback.
+[env]
+PKG_CONFIG_PATH = { value = "/home/pedrosoares/.cache/carbonis-webkit/usr/lib64/pkgconfig", force = false, relative = false }

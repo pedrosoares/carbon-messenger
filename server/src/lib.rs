@@ -11,4 +11,6 @@ pub mod state;
 pub mod webhooks;
 pub mod ws;
 
+pub mod activities;
+
 pub use state::{open_db, AppState, Hub, SharedHub};

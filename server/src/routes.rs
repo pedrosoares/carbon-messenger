@@ -82,6 +82,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
         .merge(crate::bots::router(state.clone()))
+        .merge(crate::activities::router(state.clone()))
         .merge(crate::webhooks::router(state))
 }
 

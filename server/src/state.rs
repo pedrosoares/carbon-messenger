@@ -99,10 +99,17 @@ pub async fn open_db(path: &str) -> Result<Db, sqlx::Error> {
 pub struct AppState {
     pub db: Db,
     pub hub: SharedHub,
+    /// In-memory tracking of who is taking part in which Activity (ticket
+    /// #17). Shared by every clone so the relay sees one consistent view.
+    pub activities: Arc<crate::activities::ActivityRegistry>,
 }
 
 impl AppState {
     pub fn new(db: Db, hub: SharedHub) -> Self {
-        Self { db, hub }
+        Self {
+            db,
+            hub,
+            activities: Arc::new(crate::activities::ActivityRegistry::default()),
+        }
     }
 }
