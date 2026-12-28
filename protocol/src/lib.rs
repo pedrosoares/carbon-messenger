@@ -215,6 +215,8 @@ impl Permissions {
     pub const POST_ANNOUNCEMENTS: Self = Self(1u64 << 17);
     /// Create, edit and delete the server's AutoMod message filters.
     pub const MANAGE_AUTOMOD: Self = Self(1u64 << 18);
+    /// View the server's audit log of moderation actions.
+    pub const VIEW_AUDIT_LOG: Self = Self(1u64 << 19);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -286,6 +288,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
     (Permissions::POST_ANNOUNCEMENTS, "Post Announcements"),
     (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
+    (Permissions::VIEW_AUDIT_LOG, "View Audit Log"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -544,6 +547,70 @@ pub struct SetMemberRolesRequest {
 pub struct TimeoutMemberRequest {
     /// How long the timeout lasts, in seconds. Between 1 and 28 days.
     pub duration_secs: i64,
+    /// Why, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The optional body of the other moderation requests: ending a timeout,
+/// banning and unbanning.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ModerationRequest {
+    /// Why, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// A kind of moderation action recorded in the audit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModerationAction {
+    Timeout,
+    TimeoutRemoval,
+    Ban,
+    Unban,
+}
+
+impl ModerationAction {
+    /// The name used on the wire and in the database.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::TimeoutRemoval => "timeout_removal",
+            Self::Ban => "ban",
+            Self::Unban => "unban",
+        }
+    }
+
+    /// The reverse of [`as_str`](Self::as_str).
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Timeout, Self::TimeoutRemoval, Self::Ban, Self::Unban]
+            .into_iter()
+            .find(|action| action.as_str() == name)
+    }
+}
+
+/// One moderation action: who did what to whom, when and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    /// Grows with every entry; the paging cursor.
+    pub id: i64,
+    pub action: ModerationAction,
+    pub actor_id: Uuid,
+    pub actor_name: String,
+    pub target_id: Uuid,
+    pub target_name: String,
+    pub reason: Option<String>,
+    pub created_at: i64,
+}
+
+/// One page of a server's audit log.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditLogResponse {
+    /// Newest first.
+    pub entries: Vec<AuditLogEntry>,
+    /// Whether older entries exist.
+    pub has_more: bool,
 }
 
 /// An active timeout on a member: until when it runs.

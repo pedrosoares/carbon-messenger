@@ -6,13 +6,13 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, ChannelFollow, ChannelKind,
+    invite_code_from_input, AuditLogResponse, AuthResponse, Channel, ChannelFollow, ChannelKind,
     CreateChannelRequest, CreateEventRequest, CreateForumPostRequest, CreateRoleRequest,
     CreateServerRequest, ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, Invite,
-    LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent,
-    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
-    SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
-    UpdateVerificationRequest, User, VerificationLevel,
+    LoginRequest, Message, MessagesResponse, ModerationRequest, Permissions, RegisterRequest, Role,
+    ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
+    SetInterestRequest, SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest,
+    UpdateRoleRequest, UpdateVerificationRequest, User, VerificationLevel,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -144,11 +144,19 @@ pub enum Command {
         server_id: Uuid,
         user_id: Uuid,
         duration_secs: i64,
+        reason: Option<String>,
     },
     /// End a member's timeout early.
     RemoveTimeout {
         server_id: Uuid,
         user_id: Uuid,
+        reason: Option<String>,
+    },
+    /// Load a page of the audit log: the newest, or the entries before
+    /// `before`.
+    LoadAuditLog {
+        server_id: Uuid,
+        before: Option<i64>,
     },
     /// Change the server's verification level: the level new members must
     /// meet before they may post.
@@ -210,6 +218,13 @@ pub enum Command {
 /// Background -> UI.
 #[derive(Debug)]
 pub enum Event {
+    /// A page of a server's audit log; `before` is the cursor it was asked
+    /// with.
+    AuditLog {
+        server_id: Uuid,
+        before: Option<i64>,
+        page: AuditLogResponse,
+    },
     Authenticated {
         user: User,
         token: String,
@@ -999,11 +1014,15 @@ async fn handle_command(
             server_id,
             user_id,
             duration_secs,
+            reason,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = TimeoutMemberRequest { duration_secs };
+            let body = TimeoutMemberRequest {
+                duration_secs,
+                reason,
+            };
             let path = format!("/api/servers/{server_id}/members/{user_id}/timeout");
             // The new expiry reaches everyone over the WebSocket, so the
             // member list updates itself; only errors need surfacing here.
@@ -1019,13 +1038,44 @@ async fn handle_command(
                 send(Event::Error(e));
             }
         }
-        Command::RemoveTimeout { server_id, user_id } => {
+        Command::RemoveTimeout {
+            server_id,
+            user_id,
+            reason,
+        } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
+            let body = ModerationRequest { reason };
             let path = format!("/api/servers/{server_id}/members/{user_id}/timeout");
-            if let Err(e) = delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+            if let Err(e) = request_json::<_, serde_json::Value>(
+                reqwest::Method::DELETE,
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
                 send(Event::Error(e));
+            }
+        }
+        Command::LoadAuditLog { server_id, before } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let mut path = format!("/api/servers/{server_id}/audit-log");
+            if let Some(before) = before {
+                path.push_str(&format!("?before={before}"));
+            }
+            match get_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(page) => send(Event::AuditLog {
+                    server_id,
+                    before,
+                    page,
+                }),
+                Err(e) => send(Event::Error(e)),
             }
         }
 

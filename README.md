@@ -244,3 +244,22 @@ webhooks and announcement follows cannot target a forum.
 | GET | `/api/servers/{id}/channels/{channel_id}/posts/{post_id}` | Read one post |
 
 `server/tests/forum.rs` covers them.
+
+## Moderation audit log
+
+Every timeout, early timeout removal, ban and unban is recorded with who did
+it, to whom, when and the reason if one was given. The owner and roles holding
+**View Audit Log** read it under Server Settings. Moderating permissions alone
+do not grant it.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/servers/{id}/audit-log` | The newest 50 entries; `?before=<entry id>` for older ones |
+
+The timeout request takes an optional `"reason"` (up to 512 characters). Ending
+a timeout, banning and unbanning take the same as an optional JSON body,
+`{"reason": "..."}`.
+
+New moderation features add their entries with `audit::record` in
+`server/src/audit.rs`, inside the transaction of the action.
+`server/tests/audit.rs` covers the log.

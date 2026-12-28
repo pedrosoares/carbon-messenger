@@ -56,6 +56,8 @@ pub enum Action {
     PostAnnouncement,
     /// Create, edit and delete the server's AutoMod message filters.
     ManageAutoMod,
+    /// View the server's audit log of moderation actions.
+    ViewAuditLog,
 }
 
 impl Action {
@@ -74,6 +76,7 @@ impl Action {
             Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
             Action::PostAnnouncement => Permissions::POST_ANNOUNCEMENTS,
             Action::ManageAutoMod => Permissions::MANAGE_AUTOMOD,
+            Action::ViewAuditLog => Permissions::VIEW_AUDIT_LOG,
         }
     }
 }

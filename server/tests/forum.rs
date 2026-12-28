@@ -400,7 +400,10 @@ async fn posting_is_refused_without_permission_or_against_the_rules() {
             f.server_id, f.guest.user.id
         )))
         .bearer_auth(&f.owner.token)
-        .json(&TimeoutMemberRequest { duration_secs: 600 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 600,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();

@@ -630,7 +630,10 @@ async fn webhook_post_refused_while_creator_timed_out() {
             srv.id, bob.user.id
         )))
         .bearer_auth(&alice.token)
-        .json(&TimeoutMemberRequest { duration_secs: 60 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 60,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
