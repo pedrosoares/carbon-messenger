@@ -4,6 +4,8 @@
 //! Timestamps are Unix milliseconds so both sides can format them without
 //! agreeing on a date library.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -725,6 +727,74 @@ pub struct CreateBotRequest {
     pub name: String,
 }
 
+/// The type of a slash command option's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOptionKind {
+    String,
+    Integer,
+    Boolean,
+}
+
+/// One option a slash command accepts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOption {
+    pub name: String,
+    pub description: String,
+    pub kind: CommandOptionKind,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// A slash command as a bot registers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandDefinition {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub options: Vec<CommandOption>,
+}
+
+/// The body a bot sends to register its commands. The list replaces whatever
+/// the bot had registered before.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterCommandsRequest {
+    pub commands: Vec<CommandDefinition>,
+}
+
+/// A command that can be run in a channel, with the bot that handles it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    pub bot_id: Uuid,
+    pub bot_name: String,
+    #[serde(flatten)]
+    pub command: CommandDefinition,
+}
+
+/// The value given for a command option.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OptionValue {
+    Boolean(bool),
+    Integer(i64),
+    String(String),
+}
+
+/// The body for running a command in a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InvokeCommandRequest {
+    pub bot_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub options: BTreeMap<String, OptionValue>,
+}
+
+/// The body a bot sends to answer a command.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InteractionReplyRequest {
+    pub content: String,
+}
+
 /// A conversation: a one-to-one direct message or a group chat.
 ///
 /// DMs have exactly two members and no name; `recipient` is the other
@@ -911,6 +981,17 @@ pub enum ServerEvent {
         server_id: Uuid,
         channel_id: Uuid,
         message: Message,
+    },
+    /// Someone ran one of a bot's slash commands. Sent only to that bot, which
+    /// answers with `POST /api/interactions/{interaction_id}/reply`.
+    CommandInvoked {
+        server_id: Uuid,
+        channel_id: Uuid,
+        interaction_id: Uuid,
+        command: String,
+        options: BTreeMap<String, OptionValue>,
+        user_id: Uuid,
+        username: String,
     },
     /// The reactions on one message changed.
     MessageReactionsUpdated {

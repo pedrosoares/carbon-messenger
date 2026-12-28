@@ -9,10 +9,11 @@ use carbonis_protocol::{
     invite_code_from_input, Attachment, AuthResponse, Channel, ChannelFollow, ChannelKind,
     CreateChannelRequest, CreateEventRequest, CreateForumPostRequest, CreateRoleRequest,
     CreateServerRequest, ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, Invite,
-    LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent,
-    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
-    SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
-    UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen,
+    InvokeCommandRequest, LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest,
+    Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
+    SetInterestRequest, SetMemberRolesRequest, SlashCommand, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, WelcomeScreen,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -48,6 +49,17 @@ pub enum Command {
     SelectChannel {
         server_id: Uuid,
         channel_id: Uuid,
+    },
+    /// The slash commands usable in a channel.
+    LoadCommands {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Run a slash command and wait for the bot's answer.
+    Invoke {
+        server_id: Uuid,
+        channel_id: Uuid,
+        request: InvokeCommandRequest,
     },
     SendMessage {
         server_id: Uuid,
@@ -265,6 +277,17 @@ pub enum Event {
         prepend: bool,
     },
     Live(ServerEvent),
+    /// The slash commands of a channel, or why they cannot be run there.
+    Commands {
+        channel_id: Uuid,
+        result: Result<Vec<SlashCommand>, String>,
+    },
+    /// A slash command ended: the bot's reply was posted, or `error` says why
+    /// not.
+    CommandFinished {
+        name: String,
+        error: Option<String>,
+    },
     /// The posts of a forum channel, newest first.
     Posts {
         channel_id: Uuid,
@@ -620,6 +643,40 @@ async fn handle_command(
                 }),
                 Err(e) => send(Event::Error(e)),
             }
+        }
+        Command::LoadCommands {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/commands");
+            let result = get_json(&state.http, &state.base_url, &path, Some(&token)).await;
+            send(Event::Commands { channel_id, result });
+        }
+        Command::Invoke {
+            server_id,
+            channel_id,
+            request,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/commands");
+            // The answer can take as long as the bot does, so wait for it
+            // aside: other commands and live events keep flowing.
+            let (http, base_url) = (state.http.clone(), state.base_url.clone());
+            let (evt_tx, ctx) = (evt_tx.clone(), ctx.clone());
+            tokio::spawn(async move {
+                let result =
+                    post_json::<_, Message>(&http, &base_url, &path, &request, Some(&token)).await;
+                let _ = evt_tx.send(Event::CommandFinished {
+                    name: request.name,
+                    error: result.err(),
+                });
+                ctx.request_repaint();
+            });
         }
         Command::SendMessage {
             server_id,

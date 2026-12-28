@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use carbonis_protocol::{
     invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, CreateEventRequest,
-    ForumPost, Invite, Member, Message, Permissions, ReplyReference, Role, ScheduledEvent,
-    SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, UpdateEventRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen, WelcomeSuggestion,
-    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
+    ForumPost, Invite, InvokeCommandRequest, Member, Message, Permissions, ReplyReference, Role,
+    ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, SlashCommand,
+    UpdateEventRequest, UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen,
+    WelcomeSuggestion, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
+use crate::slash;
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -41,6 +42,9 @@ const TIMEOUT_PRESETS: &[(&str, i64)] = &[
 ];
 
 /// The emoji offered by the reaction picker.
+/// The most the slash command list grows before scrolling.
+const SLASH_LIST_HEIGHT: f32 = 132.0;
+
 const EMOJI_PICKER: &[&str] = &[
     "\u{1f44d}",
     "\u{1f44e}",
@@ -226,6 +230,9 @@ fn split_local_time(ms: i64) -> (String, String) {
     }
 }
 
+/// The answer to "which slash commands can I run here?".
+type CommandList = Result<Vec<SlashCommand>, String>;
+
 pub struct App {
     // networking
     net: NetHandle,
@@ -256,6 +263,16 @@ pub struct App {
     messages: Vec<Message>,
     has_more: bool,
     input: String,
+    /// The slash commands of one channel, loaded when "/" is typed there:
+    /// `None` inside while loading, an error when they cannot be run.
+    slash_commands: Option<(Uuid, Option<CommandList>)>,
+    /// The bot whose command was picked from the list, for when two bots
+    /// share a command name.
+    picked_bot: Option<Uuid>,
+    /// Put the cursor back at the end of the composer on the next frame.
+    refocus_input: bool,
+    /// Names of the slash commands still waiting for their bot.
+    running_commands: Vec<String>,
     /// The message the next sent message replies to, with its quote. Set by
     /// the reply affordance on a message and cleared once the reply is sent
     /// or cancelled.
@@ -412,6 +429,10 @@ impl App {
             messages: Vec::new(),
             has_more: false,
             input: String::new(),
+            slash_commands: None,
+            picked_bot: None,
+            refocus_input: false,
+            running_commands: Vec::new(),
             replying_to: None,
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
@@ -665,6 +686,21 @@ impl App {
                 self.scroll_pending = true;
             }
             Event::Live(event) => self.handle_live(event),
+            Event::Commands { channel_id, result } => {
+                if let Some((id, commands)) = &mut self.slash_commands {
+                    if *id == channel_id {
+                        *commands = Some(result);
+                    }
+                }
+            }
+            Event::CommandFinished { name, error } => {
+                if let Some(at) = self.running_commands.iter().position(|n| *n == name) {
+                    self.running_commands.remove(at);
+                }
+                if let Some(error) = error {
+                    self.toasts.add(Toast::new(format!("/{name}: {error}")));
+                }
+            }
             Event::WsReady => {
                 self.ws_connected = true;
                 // Catch up on posts created while disconnected.
@@ -910,7 +946,9 @@ impl App {
             // Channel permission overrides are enforced server-side; the
             // client ignores the event for now (hiding channels and filtering
             // live events are follow-up tickets).
+            // Command invocations are only sent to bots.
             ServerEvent::DmMessageCreated { .. }
+            | ServerEvent::CommandInvoked { .. }
             | ServerEvent::MessageDeleted { .. }
             | ServerEvent::ChannelOverridesUpdated { .. }
             | ServerEvent::Ready => {}
@@ -1160,6 +1198,8 @@ impl App {
         self.current_channel = None;
         self.messages.clear();
         self.input.clear();
+        self.slash_commands = None;
+        self.running_commands.clear();
         self.replying_to = None;
         self.message_rects.clear();
         self.view = MainView::Chat;
@@ -1427,7 +1467,198 @@ impl App {
         self.confirm_delete_event = None;
     }
 
+    /// Load the channel's commands once "/" is typed; forget them otherwise,
+    /// so the next "/" sees an up to date list.
+    fn sync_slash_commands(&mut self) {
+        let ids = self
+            .current_server
+            .as_ref()
+            .zip(self.current_channel.as_ref())
+            .map(|(s, c)| (s.id, c.id));
+        match ids {
+            Some((server_id, channel_id)) if self.input.starts_with('/') => {
+                if self.slash_commands.as_ref().map(|c| c.0) != Some(channel_id) {
+                    self.slash_commands = Some((channel_id, None));
+                    self.net.send(Command::LoadCommands {
+                        server_id,
+                        channel_id,
+                    });
+                }
+            }
+            _ => self.slash_commands = None,
+        }
+    }
+
+    /// What to show above the composer while "/…" is being typed: the matching
+    /// commands while the name is being written, then the one being filled in.
+    fn slash_suggestions(&self) -> Vec<SlashCommand> {
+        let Some(text) = self.input.strip_prefix('/') else {
+            return Vec::new();
+        };
+        let Some((_, Some(Ok(commands)))) = &self.slash_commands else {
+            return Vec::new();
+        };
+        let named = text.contains(char::is_whitespace);
+        let typed = text.split_whitespace().next().unwrap_or("");
+        let mut matching: Vec<SlashCommand> = commands
+            .iter()
+            .filter(|c| {
+                if named {
+                    c.command.name == typed
+                } else {
+                    c.command.name.starts_with(typed)
+                }
+            })
+            .cloned()
+            .collect();
+        if named {
+            matching.sort_by_key(|c| Some(c.bot_id) != self.picked_bot);
+            matching.truncate(1);
+        }
+        matching
+    }
+
+    fn pick_command(&mut self, command: &SlashCommand) {
+        self.input = format!("/{} ", command.command.name);
+        self.picked_bot = Some(command.bot_id);
+        self.refocus_input = true;
+    }
+
+    /// Handle the composer's text as a slash command. Returns `false` when it
+    /// is an ordinary message.
+    fn run_slash_command(&mut self) -> bool {
+        let input = self.input.trim().to_string();
+        let Some((name, rest)) = slash::split(&input) else {
+            return false;
+        };
+        let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) else {
+            return false;
+        };
+        let (server_id, channel_id) = (server.id, channel.id);
+        let commands = match &self.slash_commands {
+            Some((_, Some(Ok(commands)))) => commands,
+            Some((_, Some(Err(error)))) => {
+                let error = format!("/{name}: {error}");
+                self.toasts.add(Toast::new(error));
+                return true;
+            }
+            // Still loading: keep the text for another try.
+            _ => return true,
+        };
+        // A channel without commands treats "/…" as any other text.
+        if commands.is_empty() {
+            return false;
+        }
+        let found = commands
+            .iter()
+            .filter(|c| c.command.name == name)
+            .min_by_key(|c| Some(c.bot_id) != self.picked_bot)
+            .cloned();
+        let Some(found) = found else {
+            // Half a name: complete it to the first match.
+            match self.slash_suggestions().first().cloned() {
+                Some(first) if rest.is_empty() => self.pick_command(&first),
+                _ => self
+                    .toasts
+                    .add(Toast::new(format!("There is no command /{name} here."))),
+            }
+            return true;
+        };
+        match slash::parse_options(&found.command, rest) {
+            Ok(options) => {
+                self.running_commands.push(found.command.name.clone());
+                self.net.send(Command::Invoke {
+                    server_id,
+                    channel_id,
+                    request: InvokeCommandRequest {
+                        bot_id: found.bot_id,
+                        name: found.command.name,
+                        options,
+                    },
+                });
+                self.input.clear();
+            }
+            Err(error) => {
+                self.toasts.add(Toast::new(error));
+                if rest.is_empty() {
+                    self.pick_command(&found);
+                }
+            }
+        }
+        true
+    }
+
+    /// The command list and the commands still running, floating above the
+    /// composer. Floating keeps the field's widget id, and so its focus, the
+    /// same whether or not there is anything to show.
+    fn ui_slash_popup(&mut self, ctx: &egui::Context, field: egui::Rect) {
+        let typing = self.input.starts_with('/');
+        if !typing && self.running_commands.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("slash_popup"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(field.left_top() - egui::vec2(0.0, 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(field.width());
+                    for name in &self.running_commands {
+                        ui.label(
+                            RichText::new(format!("Waiting for the bot to answer /{name}…"))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    if typing {
+                        self.ui_slash_suggestions(ui);
+                    }
+                });
+            });
+    }
+
+    /// The command list, or a line saying why there is none.
+    fn ui_slash_suggestions(&mut self, ui: &mut Ui) {
+        match &self.slash_commands {
+            Some((_, Some(Err(error)))) => {
+                ui.label(
+                    RichText::new(format!("You cannot run commands here: {error}"))
+                        .small()
+                        .weak(),
+                );
+            }
+            Some((_, Some(Ok(commands)))) if commands.is_empty() => {
+                ui.label(RichText::new("No commands in this channel.").small().weak());
+            }
+            _ => {
+                let mut picked = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("slash_commands")
+                    .max_height(SLASH_LIST_HEIGHT)
+                    .show(ui, |ui| {
+                        for command in self.slash_suggestions() {
+                            let text = format!(
+                                "{}  —  {}  ({})",
+                                slash::usage(&command.command),
+                                command.command.description,
+                                command.bot_name
+                            );
+                            if ui.selectable_label(false, text).clicked() {
+                                picked = Some(command);
+                            }
+                        }
+                    });
+                if let Some(command) = picked {
+                    self.pick_command(&command);
+                }
+            }
+        }
+    }
+
     fn send_message(&mut self) {
+        if self.run_slash_command() {
+            return;
+        }
         let content = self.input.trim().to_string();
         // A message may be text, files, or both; it is only empty when there
         // is neither.
@@ -2070,6 +2301,7 @@ impl App {
         // their own row above the field.
         let replying = self.replying_to.is_some();
         let has_pending = !self.pending_attachments.is_empty();
+        self.sync_slash_commands();
         let panel_height =
             (if replying { 92.0 } else { 64.0 }) + if has_pending { 48.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
@@ -2123,10 +2355,27 @@ impl App {
                             .unwrap_or("")
                     ));
                     let response = ui.add(field);
-                    let enter = ctx_input_enter(ui);
-                    if (response.has_focus() && enter) || send_clicked {
+                    if std::mem::take(&mut self.refocus_input) {
+                        response.request_focus();
+                        let end = egui::text::CCursor::new(self.input.chars().count());
+                        if let Some(mut edit) =
+                            egui::text_edit::TextEditState::load(ui.ctx(), response.id)
+                        {
+                            edit.cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            edit.store(ui.ctx(), response.id);
+                        }
+                    }
+                    // A single-line field gives up focus on Enter, so that is
+                    // the frame to look for; take the focus back afterwards.
+                    let entered = response.lost_focus() && ctx_input_enter(ui);
+                    if entered {
+                        response.request_focus();
+                    }
+                    if entered || send_clicked {
                         self.send_message();
                     }
+                    self.ui_slash_popup(ui.ctx(), response.rect);
                 });
             });
 
