@@ -11,7 +11,7 @@ use carbonis_protocol::{
     FollowChannelRequest, Invite, LoginRequest, Message, MessagesResponse, Permissions,
     RegisterRequest, Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail,
     ServerEvent, SetInterestRequest, SetMemberRolesRequest, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, User,
+    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, User, VerificationLevel,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -160,6 +160,15 @@ pub enum Command {
     RemoveTimeout {
         server_id: Uuid,
         user_id: Uuid,
+    },
+    /// Change the server's verification level: the level new members must
+    /// meet before they may post.
+    UpdateVerification {
+        server_id: Uuid,
+        level: VerificationLevel,
+        /// How old the account / membership must be, in seconds. Only used
+        /// when `level` is not [`VerificationLevel::None`].
+        duration_secs: i64,
     },
     /// Add or remove the caller's reaction to a message.
     ToggleReaction {
@@ -608,7 +617,7 @@ async fn handle_command(
             let Some(token) = state.token.clone() else {
                 return;
             };
-            match upload_attachment_file(&state, server_id, channel_id, &path, &token).await {
+            match upload_attachment_file(state, server_id, channel_id, &path, &token).await {
                 Ok(attachment) => send(Event::AttachmentUploaded(attachment)),
                 Err(e) => send(Event::Error(e)),
             }
@@ -617,23 +626,20 @@ async fn handle_command(
             let Some(token) = state.token.clone() else {
                 return;
             };
-            match fetch_attachment_image(&state, id, &token).await {
-                Some((rgba, width, height)) => {
-                    send(Event::AttachmentImage {
-                        id,
-                        rgba,
-                        width,
-                        height,
-                    })
-                }
-                None => {}
+            if let Some((rgba, width, height)) = fetch_attachment_image(state, id, &token).await {
+                send(Event::AttachmentImage {
+                    id,
+                    rgba,
+                    width,
+                    height,
+                });
             }
         }
         Command::DownloadAttachment { id, filename, path } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            match download_attachment_file(&state, id, &path, &token).await {
+            match download_attachment_file(state, id, &path, &token).await {
                 Ok(()) => send(Event::AttachmentDownloaded(filename)),
                 Err(e) => send(Event::Error(e)),
             }
@@ -1032,6 +1038,33 @@ async fn handle_command(
             };
             let path = format!("/api/servers/{server_id}/members/{user_id}/timeout");
             if let Err(e) = delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                send(Event::Error(e));
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // server settings: verification level
+        // -------------------------------------------------------------------
+        Command::UpdateVerification {
+            server_id,
+            level,
+            duration_secs,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = UpdateVerificationRequest {
+                level,
+                duration_secs,
+            };
+            let path = format!("/api/servers/{server_id}/verification");
+            // The updated server reaches everyone over the WebSocket
+            // (ServerUpdated), so the UI refreshes itself; only errors need
+            // surfacing here.
+            if let Err(e) =
+                put_json::<_, Server>(&state.http, &state.base_url, &path, &body, Some(&token))
+                    .await
+            {
                 send(Event::Error(e));
             }
         }

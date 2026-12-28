@@ -12,7 +12,7 @@ carbonis-ui = { path = "/home/pedrosoares/Development/carbonis/rust_ui_crate/cra
 eframe = "0.38"
 egui = "0.38"
 tokio = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 serde = { workspace = true }

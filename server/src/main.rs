@@ -32,7 +32,8 @@ async fn main() {
         .unwrap_or(DEFAULT_MAX_UPLOAD_BYTES);
 
     let db = open_db(&db_path).await.expect("open database");
-    let state = AppState::with_upload_config(db, Arc::new(Hub::default()), storage_dir, max_upload_bytes);
+    let state =
+        AppState::with_upload_config(db, Arc::new(Hub::default()), storage_dir, max_upload_bytes);
 
     // Announce events to their members as they start.
     tokio::spawn(events::run(state.clone()));
