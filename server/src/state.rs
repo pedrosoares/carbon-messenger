@@ -99,10 +99,16 @@ pub async fn open_db(path: &str) -> Result<Db, sqlx::Error> {
 pub struct AppState {
     pub db: Db,
     pub hub: SharedHub,
+    /// The voice media backend, chosen by configuration (NFR-4).
+    pub voice: Arc<dyn crate::voice::MediaProvider>,
 }
 
 impl AppState {
     pub fn new(db: Db, hub: SharedHub) -> Self {
-        Self { db, hub }
+        Self {
+            db,
+            hub,
+            voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
+        }
     }
 }

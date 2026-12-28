@@ -1,0 +1,216 @@
+//! Voice channels: the media-provider interface and the self-hosted
+//! LiveKit backend.
+//!
+//! The rest of the server only talks to [`MediaProvider`], so the backend is
+//! chosen by configuration alone (NFR-4): this module ships the LiveKit
+//! backend, and another backend (e.g. Cloudflare) only has to implement the
+//! same trait. Clients never see the backend's credentials — they get a URL
+//! and a signed access token from the voice-token route, which checks join
+//! permission first (NFR-2).
+//!
+//! Configuration comes from environment variables:
+//!   CARBONIS_VOICE_URL    media server URL, default ws://localhost:7880
+//!                         (what `livekit-server --dev` listens on)
+//!   LIVEKIT_API_KEY       media server API key, default devkey
+//!   LIVEKIT_API_SECRET    media server API secret, default secret
+//!
+//! The defaults match `livekit-server --dev`, so a local dev server needs no
+//! configuration and no third-party account.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+/// What the server knows about one participant joining a voice room.
+#[derive(Clone, Debug)]
+pub struct ParticipantGrant {
+    /// The participant's identity on the media server; the Carbonis user id.
+    pub identity: String,
+    /// The display name other participants see.
+    pub display_name: String,
+    /// The room to join; the Carbonis voice channel id.
+    pub room: String,
+    /// Whether the participant may publish audio. The server sets this from
+    /// the member's Speak permission, so a listen-only member cannot send
+    /// audio even with a hand-crafted client.
+    pub can_publish: bool,
+}
+
+/// A voice media backend.
+///
+/// One interface, chosen by configuration: the server code never names a
+/// concrete backend, so switching backends is a configuration change only.
+pub trait MediaProvider: Send + Sync {
+    /// The URL clients connect to, e.g. `ws://localhost:7880`.
+    fn url(&self) -> &str;
+
+    /// Issue an access token for one participant joining `grant.room`.
+    fn access_token(&self, grant: &ParticipantGrant) -> String;
+}
+
+/// The self-hosted LiveKit backend.
+pub struct LiveKitProvider {
+    url: String,
+    api_key: String,
+    api_secret: String,
+}
+
+impl LiveKitProvider {
+    /// Build the provider from the environment (see the module docs).
+    pub fn from_env() -> Self {
+        Self {
+            url: std::env::var("CARBONIS_VOICE_URL")
+                .unwrap_or_else(|_| "ws://localhost:7880".into()),
+            api_key: std::env::var("LIVEKIT_API_KEY").unwrap_or_else(|_| "devkey".into()),
+            api_secret: std::env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".into()),
+        }
+    }
+
+    /// Build the provider from explicit values (used by tests).
+    pub fn new(url: &str, api_key: &str, api_secret: &str) -> Self {
+        Self {
+            url: url.into(),
+            api_key: api_key.into(),
+            api_secret: api_secret.into(),
+        }
+    }
+}
+
+impl MediaProvider for LiveKitProvider {
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn access_token(&self, grant: &ParticipantGrant) -> String {
+        let now = now_secs();
+        // LiveKit access tokens are HS256 JWTs. The claims are camelCase;
+        // `video` carries the room grants the media server enforces.
+        let claims = serde_json::json!({
+            "exp": now + TOKEN_TTL_SECS,
+            "iss": self.api_key,
+            "nbf": now,
+            "sub": grant.identity,
+            "name": grant.display_name,
+            "video": {
+                "room": grant.room,
+                "roomJoin": true,
+                "canPublish": grant.can_publish,
+                "canSubscribe": true,
+                "canPublishData": true,
+            },
+        });
+        sign_hs256(&self.api_secret, &claims)
+    }
+}
+
+/// How long an access token stays valid.
+const TOKEN_TTL_SECS: i64 = 60 * 60 * 6;
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Sign a JSON payload as an HS256 JWT and return the compact token.
+fn sign_hs256(secret: &str, claims: &serde_json::Value) -> String {
+    let header = serde_json::json!({ "alg": "HS256", "typ": "JWT" });
+    let signing_input = format!(
+        "{}.{}",
+        b64url(&serde_json::to_vec(&header).expect("header serializes")),
+        b64url(&serde_json::to_vec(claims).expect("claims serialize")),
+    );
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(signing_input.as_bytes());
+    let signature = b64url(mac.finalize().into_bytes().as_slice());
+    format!("{signing_input}.{signature}")
+}
+
+/// Base64url-encode without padding, as JWTs require.
+fn b64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_is_a_verifiable_hs256_jwt() {
+        let provider = LiveKitProvider::new("ws://localhost:7880", "devkey", "topsecret");
+        let grant = ParticipantGrant {
+            identity: "user-1".into(),
+            display_name: "Alice".into(),
+            room: "room-1".into(),
+            can_publish: true,
+        };
+        let token = provider.access_token(&grant);
+
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3, "a JWT has three dot-separated parts");
+
+        // The header says HS256.
+        let header: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(parts[0])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(header["alg"], "HS256");
+        assert_eq!(header["typ"], "JWT");
+
+        // The claims carry the identity, display name and room grants.
+        let claims: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(parts[1])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["sub"], "user-1");
+        assert_eq!(claims["name"], "Alice");
+        assert_eq!(claims["iss"], "devkey");
+        assert_eq!(claims["video"]["room"], "room-1");
+        assert_eq!(claims["video"]["roomJoin"], true);
+        assert_eq!(claims["video"]["canPublish"], true);
+        assert_eq!(claims["video"]["canSubscribe"], true);
+        assert!(claims["exp"].as_i64().unwrap() > claims["nbf"].as_i64().unwrap());
+
+        // The signature verifies with the same secret.
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"topsecret").unwrap();
+        mac.update(format!("{}.{}", parts[0], parts[1]).as_bytes());
+        let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(mac.finalize().into_bytes().as_slice());
+        assert_eq!(parts[2], expected);
+
+        // A wrong secret does not verify.
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"wrong").unwrap();
+        mac.update(format!("{}.{}", parts[0], parts[1]).as_bytes());
+        let wrong = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(mac.finalize().into_bytes().as_slice());
+        assert_ne!(parts[2], wrong);
+    }
+
+    #[test]
+    fn listen_only_token_cannot_publish() {
+        let provider = LiveKitProvider::new("ws://localhost:7880", "devkey", "secret");
+        let grant = ParticipantGrant {
+            identity: "user-2".into(),
+            display_name: "Bob".into(),
+            room: "room-1".into(),
+            can_publish: false,
+        };
+        let token = provider.access_token(&grant);
+        let claims: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["video"]["canPublish"], false);
+        assert_eq!(claims["video"]["canSubscribe"], true);
+    }
+}

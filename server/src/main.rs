@@ -1,8 +1,12 @@
 //! Carbonis server: HTTP API + WebSocket, SQLite storage.
 //!
 //! Configuration comes from environment variables:
-//!   CARBONIS_LISTEN  listen address, default 0.0.0.0:8080
-//!   CARBONIS_DB      SQLite database path, default carbonis.db
+//!   CARBONIS_LISTEN     listen address, default 0.0.0.0:8080
+//!   CARBONIS_DB         SQLite database path, default carbonis.db
+//!   CARBONIS_VOICE_URL  voice media server URL, default ws://localhost:7880
+//!                       (what `livekit-server --dev` listens on)
+//!   LIVEKIT_API_KEY     voice media server API key, default devkey
+//!   LIVEKIT_API_SECRET  voice media server API secret, default secret
 
 use std::sync::Arc;
 
@@ -29,12 +33,13 @@ async fn main() {
     // Announce events to their members as they start.
     tokio::spawn(events::run(state.clone()));
 
-    let app = routes::router(state);
+    let app = routes::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| panic!("bind {listen}: {e}"));
     tracing::info!("Carbonis server listening on {listen}, database {db_path}");
+    tracing::info!("voice media server: {}", state.voice.url());
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

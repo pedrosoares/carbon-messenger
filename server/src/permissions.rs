@@ -49,6 +49,10 @@ pub enum Action {
     TimeoutMembers,
     /// Create, edit and cancel the server's scheduled events.
     ManageEvents,
+    /// Connect to a voice channel.
+    Connect,
+    /// Speak in a voice channel (publish audio).
+    Speak,
 }
 
 impl Action {
@@ -64,6 +68,8 @@ impl Action {
             Action::ManageRoles => Permissions::MANAGE_ROLES,
             Action::TimeoutMembers => Permissions::TIMEOUT_MEMBERS,
             Action::ManageEvents => Permissions::MANAGE_EVENTS,
+            Action::Connect => Permissions::CONNECT,
+            Action::Speak => Permissions::SPEAK,
         }
     }
 }

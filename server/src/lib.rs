@@ -8,6 +8,7 @@ pub mod events;
 pub mod permissions;
 pub mod routes;
 pub mod state;
+pub mod voice;
 pub mod ws;
 
 pub use state::{open_db, AppState, Hub, SharedHub};

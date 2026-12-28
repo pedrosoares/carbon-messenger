@@ -14,7 +14,7 @@ use carbonis_protocol::{
     CreateRoleRequest, CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message,
     MessagesResponse, Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
     SendMessageRequest, Server, ServerDetail, SetInterestRequest, SetMemberRolesRequest,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User, VoiceTokenResponse,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -24,6 +24,7 @@ use crate::{
     error::{AppError, Result},
     permissions::{self, Action},
     state::AppState,
+    voice::ParticipantGrant,
     ws,
 };
 
@@ -39,6 +40,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/servers/{id}/channels/{channel_id}/messages",
             get(list_messages).post(send_message),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/voice-token",
+            post(voice_token),
         )
         .route(
             "/api/servers/{id}/channels/{channel_id}/messages/{message_id}/reactions/{emoji}",
@@ -113,6 +118,7 @@ fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> Result<Channel> {
         name: row.try_get("name").map_err(AppError::Internal)?,
         kind: match kind.as_str() {
             "text" => ChannelKind::Text,
+            "voice" => ChannelKind::Voice,
             other => {
                 return Err(AppError::Internal(sqlx::Error::Protocol(format!(
                     "unknown channel kind {other}"
@@ -539,6 +545,7 @@ async fn create_channel(
         .bind(&channel.name)
         .bind(match kind {
             ChannelKind::Text => "text",
+            ChannelKind::Voice => "voice",
         })
         .bind(channel.position)
         .bind(channel.created_at)
@@ -558,6 +565,67 @@ async fn create_channel(
         )
         .await;
     Ok((StatusCode::CREATED, Json(channel)))
+}
+
+// ---------------------------------------------------------------------------
+// voice
+// ---------------------------------------------------------------------------
+
+/// Issue a voice access token for a voice channel.
+///
+/// Join permission is checked here, on the server, before a token is handed
+/// out (NFR-2): a member without Connect cannot join, even by requesting a
+/// token directly. The token's publish grant follows the member's Speak
+/// permission, so a listen-only member cannot send audio either.
+async fn voice_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Json<VoiceTokenResponse>> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::Connect,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    // A timed-out member cannot speak (ticket #7).
+    permissions::require_not_timed_out(&state, user.id, server_id).await?;
+
+    // The channel must exist in this server and be a voice channel.
+    let row = sqlx::query("SELECT kind FROM channels WHERE id = ? AND server_id = ?")
+        .bind(channel_id.to_string())
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
+    if kind != "voice" {
+        return Err(AppError::BadRequest(
+            "channel is not a voice channel".into(),
+        ));
+    }
+
+    // Publish only when the member may speak in this channel; everyone else
+    // gets a listen-only token.
+    let can_publish =
+        permissions::check(&state, user.id, Action::Speak, server_id, Some(channel_id))
+            .await
+            .is_ok();
+
+    let token = state.voice.access_token(&ParticipantGrant {
+        identity: user.id.to_string(),
+        display_name: user.username.clone(),
+        room: channel_id.to_string(),
+        can_publish,
+    });
+    Ok(Json(VoiceTokenResponse {
+        url: state.voice.url().to_string(),
+        token,
+    }))
 }
 
 // ---------------------------------------------------------------------------
