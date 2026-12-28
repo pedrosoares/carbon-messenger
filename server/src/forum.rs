@@ -1,0 +1,229 @@
+//! Forum channels (ticket #12): titled posts instead of chat.
+//!
+//! A post is a `forum_posts` row plus its text, stored as the first message
+//! carrying that `post_id`. Creating one goes through the same checks as
+//! sending a message; listing and reading need View Channel.
+
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    routing::get,
+    Json, Router,
+};
+use carbonis_protocol::{CreateForumPostRequest, ForumPost, ForumPostsResponse, ServerEvent};
+use sqlx::{sqlite::SqliteRow, Row};
+use uuid::Uuid;
+
+use crate::{
+    auth::{now_ms, AuthUser},
+    error::{AppError, Result},
+    permissions::{self, Action},
+    routes,
+    state::AppState,
+};
+
+const MAX_TITLE_LEN: usize = 100;
+
+/// Each post with its author and its opening message.
+const POST_SELECT: &str = "SELECT p.id, p.channel_id, p.author_id, p.title, p.created_at,
+               u.username AS author_name, m.id AS message_id, m.content
+        FROM forum_posts p
+        JOIN users u ON u.id = p.author_id
+        JOIN messages m ON m.id = (SELECT MIN(id) FROM messages WHERE post_id = p.id)";
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route(
+            "/api/servers/{server_id}/channels/{channel_id}/posts",
+            get(list_posts).post(create_post),
+        )
+        .route(
+            "/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}",
+            get(read_post),
+        )
+        .with_state(state)
+}
+
+/// Refuse a channel that is not a forum. Call after the permission check, so
+/// the answer tells nothing to someone without access.
+async fn require_forum(state: &AppState, channel_id: Uuid) -> Result<()> {
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM channels WHERE id = ?")
+        .bind(channel_id.to_string())
+        .fetch_optional(&state.db)
+        .await?;
+    if kind.as_deref() != Some("forum") {
+        return Err(AppError::BadRequest("not a forum channel".into()));
+    }
+    Ok(())
+}
+
+fn row_to_post(row: &SqliteRow) -> Result<ForumPost> {
+    Ok(ForumPost {
+        id: routes::uuid_of(row, "id")?,
+        channel_id: routes::uuid_of(row, "channel_id")?,
+        author_id: routes::uuid_of(row, "author_id")?,
+        author_name: row.try_get("author_name").map_err(AppError::Internal)?,
+        title: row.try_get("title").map_err(AppError::Internal)?,
+        content: row.try_get("content").map_err(AppError::Internal)?,
+        message_id: row.try_get("message_id").map_err(AppError::Internal)?,
+        created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+    })
+}
+
+async fn create_post(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((server_id, channel_id)): Path<(String, String)>,
+    Json(body): Json<CreateForumPostRequest>,
+) -> Result<(StatusCode, Json<ForumPost>)> {
+    let server_id = routes::parse_uuid(&server_id)?;
+    let channel_id = routes::parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::PostMessage,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    require_forum(&state, channel_id).await?;
+    permissions::require_not_timed_out(&state, user.id, server_id).await?;
+    crate::verification::check_can_post(&state, server_id, user.id).await?;
+
+    let title = body.title.trim();
+    if title.is_empty() || title.len() > MAX_TITLE_LEN {
+        return Err(AppError::BadRequest(format!(
+            "title must be 1-{MAX_TITLE_LEN} characters"
+        )));
+    }
+    let content = body.content.trim();
+    if content.is_empty() || content.len() > routes::MAX_MESSAGE_LEN {
+        return Err(AppError::BadRequest(format!(
+            "post text must be 1-{} characters",
+            routes::MAX_MESSAGE_LEN
+        )));
+    }
+    // Title and text are filtered together, as the one post they are.
+    crate::automod::check_message(&state, server_id, user.id, &format!("{title}\n{content}"))
+        .await?;
+
+    let id = Uuid::new_v4();
+    let now = now_ms();
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        "INSERT INTO forum_posts (id, channel_id, author_id, title, created_at)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(id.to_string())
+    .bind(channel_id.to_string())
+    .bind(user.id.to_string())
+    .bind(title)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO messages (channel_id, author_id, content, created_at, post_id)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(channel_id.to_string())
+    .bind(user.id.to_string())
+    .bind(content)
+    .bind(now)
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let post = fetch_post(&state, channel_id, id).await?;
+
+    // Live delivery, only to members who may view the channel.
+    let mut viewers = Vec::new();
+    for member in permissions::member_ids(&state, server_id).await {
+        if permissions::check(
+            &state,
+            member,
+            Action::ViewChannel,
+            server_id,
+            Some(channel_id),
+        )
+        .await
+        .is_ok()
+        {
+            viewers.push(member);
+        }
+    }
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &viewers,
+            ServerEvent::ForumPostCreated {
+                server_id,
+                post: post.clone(),
+            },
+        )
+        .await;
+
+    Ok((StatusCode::CREATED, Json(post)))
+}
+
+async fn fetch_post(state: &AppState, channel_id: Uuid, post_id: Uuid) -> Result<ForumPost> {
+    let row = sqlx::query(&format!(
+        "{POST_SELECT} WHERE p.id = ? AND p.channel_id = ?"
+    ))
+    .bind(post_id.to_string())
+    .bind(channel_id.to_string())
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
+    row_to_post(&row)
+}
+
+async fn list_posts(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((server_id, channel_id)): Path<(String, String)>,
+) -> Result<Json<ForumPostsResponse>> {
+    let server_id = routes::parse_uuid(&server_id)?;
+    let channel_id = routes::parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    require_forum(&state, channel_id).await?;
+
+    // The opening message id grows with every post, so it orders posts even
+    // when two share a millisecond.
+    let rows = sqlx::query(&format!(
+        "{POST_SELECT} WHERE p.channel_id = ? ORDER BY m.id DESC"
+    ))
+    .bind(channel_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let posts = rows.iter().map(row_to_post).collect::<Result<_>>()?;
+    Ok(Json(ForumPostsResponse { posts }))
+}
+
+async fn read_post(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((server_id, channel_id, post_id)): Path<(String, String, String)>,
+) -> Result<Json<ForumPost>> {
+    let server_id = routes::parse_uuid(&server_id)?;
+    let channel_id = routes::parse_uuid(&channel_id)?;
+    let post_id = routes::parse_uuid(&post_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    require_forum(&state, channel_id).await?;
+    Ok(Json(fetch_post(&state, channel_id, post_id).await?))
+}

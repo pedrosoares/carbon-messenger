@@ -109,6 +109,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
         .merge(crate::announcements::router(state.clone()))
+        .merge(crate::forum::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))
@@ -157,6 +158,7 @@ fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> Result<Channel> {
         kind: match kind.as_str() {
             "text" => ChannelKind::Text,
             "announcement" => ChannelKind::Announcement,
+            "forum" => ChannelKind::Forum,
             other => {
                 return Err(AppError::Internal(sqlx::Error::Protocol(format!(
                     "unknown channel kind {other}"
@@ -620,6 +622,7 @@ async fn create_channel(
         .bind(match kind {
             ChannelKind::Text => "text",
             ChannelKind::Announcement => "announcement",
+            ChannelKind::Forum => "forum",
         })
         .bind(channel.position)
         .bind(channel.created_at)
@@ -700,7 +703,7 @@ async fn list_messages(
     if let Some(since) = query.since {
         let rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.id > ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id > ?
              ORDER BY m.id ASC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -730,7 +733,7 @@ async fn list_messages(
         // The target and everything before it, newest first, then reversed.
         let before_rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.id <= ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id <= ?
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -748,7 +751,7 @@ async fn list_messages(
                             // Everything after the target, oldest first.
         let after_rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.id > ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id > ?
              ORDER BY m.id ASC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -769,7 +772,7 @@ async fn list_messages(
     let rows = if let Some(before) = query.before {
         sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.id < ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id < ?
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -780,7 +783,7 @@ async fn list_messages(
     } else {
         sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -826,6 +829,12 @@ async fn send_message(
         _ => Action::PostMessage,
     };
     permissions::check(&state, user.id, action, server_id, Some(channel_id)).await?;
+    // A forum channel only takes titled posts (see `crate::forum`).
+    if channel_kind.as_deref() == Some("forum") {
+        return Err(AppError::BadRequest(
+            "this is a forum channel: create a post instead".into(),
+        ));
+    }
     // A timed-out member can read but cannot post (ticket #7).
     permissions::require_not_timed_out(&state, user.id, server_id).await?;
     // A member who does not meet the server's verification level cannot post

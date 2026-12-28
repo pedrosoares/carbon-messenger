@@ -733,3 +733,84 @@ async fn cannot_reuse_attached_upload() {
         "only the first message is stored"
     );
 }
+
+/// A forum channel takes titled posts, not chat messages, so an upload there
+/// could never be attached to anything and is refused.
+#[tokio::test]
+async fn upload_to_forum_channel_is_refused() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice@example.com", "password123").await;
+    let srv = server.create_server(&alice.token, "Uploads").await;
+    let forum: Channel = reqwest::Client::new()
+        .post(server.url(&format!("/api/servers/{}/channels", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "name": "topics", "kind": "forum" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let err = server
+        .upload(
+            &alice.token,
+            srv.id,
+            forum.id,
+            "note.txt",
+            "text/plain",
+            b"nope".to_vec(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(reqwest::StatusCode::BAD_REQUEST));
+}
+
+/// A member who does not meet the server's verification level cannot upload,
+/// while the owner still can.
+#[tokio::test]
+async fn upload_respects_verification_level() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice@example.com", "password123").await;
+    let bob = server.register("bob@example.com", "password456").await;
+    let srv = server.create_server(&alice.token, "Uploads").await;
+    let channel = server.create_channel(&alice.token, srv.id, "files").await;
+    let invite = server.invite(&alice.token, srv.id).await;
+    server.join(&bob.token, &invite.code).await;
+    reqwest::Client::new()
+        .put(server.url(&format!("/api/servers/{}/verification", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "level": "account_age", "duration_secs": 99999 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let err = server
+        .upload(
+            &bob.token,
+            srv.id,
+            channel.id,
+            "note.txt",
+            "text/plain",
+            b"nope".to_vec(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Some(reqwest::StatusCode::FORBIDDEN));
+
+    server
+        .upload(
+            &alice.token,
+            srv.id,
+            channel.id,
+            "note.txt",
+            "text/plain",
+            b"fine".to_vec(),
+        )
+        .await
+        .unwrap();
+}

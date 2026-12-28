@@ -66,9 +66,24 @@ pub async fn upload_attachment(
 
     // Uploading is a posting action: only members who may post in the channel
     // (and are not timed out) may attach files to it.
-    let action = posting_action(&state, server_id, channel_id).await?;
+    let kind = channel_kind(&state, server_id, channel_id).await?;
+    // Announcement channels need `PostAnnouncement`; mirrors `send_message`.
+    let action = match kind.as_deref() {
+        Some("announcement") => Action::PostAnnouncement,
+        _ => Action::PostMessage,
+    };
     permissions::check(&state, user.id, action, server_id, Some(channel_id)).await?;
+    // A forum channel takes no chat messages, so there is nothing a file
+    // uploaded there could ever be attached to.
+    if kind.as_deref() == Some("forum") {
+        return Err(AppError::BadRequest(
+            "files cannot be uploaded to a forum channel".into(),
+        ));
+    }
     permissions::require_not_timed_out(&state, user.id, server_id).await?;
+    // Nor may a member below the server's verification level (ticket #31), who
+    // could not send the message either.
+    crate::verification::check_can_post(&state, server_id, user.id).await?;
 
     // Read the first `file` field, enforcing the configured size limit as the
     // bytes stream in so an oversized upload is rejected without being fully
@@ -267,20 +282,20 @@ pub(crate) async fn attachments_for_messages(
     Ok(by_message)
 }
 
-/// The posting permission required for the given channel: announcement
-/// channels need `PostAnnouncement`, everything else `PostMessage`. Mirrors
-/// the rule in `send_message`.
-async fn posting_action(state: &AppState, server_id: Uuid, channel_id: Uuid) -> Result<Action> {
-    let kind: Option<String> =
+/// The stored kind of the server's channel, or `None` when there is no such
+/// channel (the permission check then refuses it).
+async fn channel_kind(
+    state: &AppState,
+    server_id: Uuid,
+    channel_id: Uuid,
+) -> Result<Option<String>> {
+    Ok(
         sqlx::query_scalar("SELECT kind FROM channels WHERE id = ? AND server_id = ?")
             .bind(channel_id.to_string())
             .bind(server_id.to_string())
             .fetch_optional(&state.db)
-            .await?;
-    Ok(match kind.as_deref() {
-        Some("announcement") => Action::PostAnnouncement,
-        _ => Action::PostMessage,
-    })
+            .await?,
+    )
 }
 
 /// Read a multipart field up to `max` bytes, rejecting anything larger as it
