@@ -483,6 +483,16 @@ pub struct MemberTimeout {
     pub expires_at: i64,
 }
 
+/// A member banned from a server: removed, and unable to rejoin by any
+/// invite until the ban is lifted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BannedMember {
+    pub user_id: Uuid,
+    pub username: String,
+    /// Unix milliseconds when the ban was applied.
+    pub banned_at: i64,
+}
+
 /// What an AutoMod rule filters on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -821,6 +831,18 @@ pub enum ServerEvent {
     /// A member's timeout was removed early. Sent to every member of the
     /// server.
     MemberTimeoutRemoved {
+        server_id: Uuid,
+        user_id: Uuid,
+    },
+    /// A member was banned: removed from the server and unable to rejoin by
+    /// any invite. Sent to every member of the server.
+    MemberBanned {
+        server_id: Uuid,
+        user_id: Uuid,
+    },
+    /// A member's ban was lifted; they may join again. Sent to every member
+    /// of the server.
+    MemberUnbanned {
         server_id: Uuid,
         user_id: Uuid,
     },
