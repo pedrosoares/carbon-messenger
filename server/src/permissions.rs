@@ -19,7 +19,7 @@
 //! - a member may only grant permissions they hold themselves.
 
 use carbonis_protocol::{
-    ChannelOverride, OverrideState, Permissions, Role, CHANNEL_PERMISSION_BITS,
+    ChannelOverride, OverrideState, Permissions, Role, ServerEvent, CHANNEL_PERMISSION_BITS,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -365,28 +365,28 @@ pub async fn members_with_permission(
             })
             .unwrap_or_default();
 
-    let assignments: Vec<(Uuid, Uuid)> =
+    // A failed lookup must not drop a deny, so it delivers to nobody.
+    let Ok(assignment_rows) =
         sqlx::query("SELECT user_id, role_id FROM member_roles WHERE server_id = ?")
             .bind(server_id.to_string())
             .fetch_all(&state.db)
             .await
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|row| {
-                        let user_id =
-                            Uuid::parse_str(&row.try_get::<String, _>("user_id").ok()?).ok()?;
-                        let role_id =
-                            Uuid::parse_str(&row.try_get::<String, _>("role_id").ok()?).ok()?;
-                        Some((user_id, role_id))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    else {
+        return Vec::new();
+    };
+    let assignments: Vec<(Uuid, Uuid)> = assignment_rows
+        .iter()
+        .filter_map(|row| {
+            let user_id = Uuid::parse_str(&row.try_get::<String, _>("user_id").ok()?).ok()?;
+            let role_id = Uuid::parse_str(&row.try_get::<String, _>("role_id").ok()?).ok()?;
+            Some((user_id, role_id))
+        })
+        .collect();
 
     let members = member_ids(state, server_id).await;
-    let overrides = channel_overrides(state, channel_id)
-        .await
-        .unwrap_or_default();
+    let Ok(overrides) = channel_overrides(state, channel_id).await else {
+        return Vec::new();
+    };
 
     members
         .into_iter()
@@ -409,6 +409,19 @@ pub async fn members_with_permission(
             apply_overrides(base, &overrides, &role_ids).implies(action.permission())
         })
         .collect()
+}
+
+/// Send a live event about one channel to the members who may view it right
+/// now. Every channel-scoped event goes out through here, so it follows the
+/// same rules as reading the channel over HTTP.
+pub async fn send_to_channel(
+    state: &AppState,
+    server_id: Uuid,
+    channel_id: Uuid,
+    event: ServerEvent,
+) {
+    let viewers = members_with_permission(state, server_id, channel_id, Action::ViewChannel).await;
+    state.hub.send_to_server(server_id, &viewers, event).await;
 }
 
 /// The channels of `server_id` the user may see: those whose channel-level

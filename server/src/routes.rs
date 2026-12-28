@@ -629,18 +629,16 @@ async fn create_channel(
         .execute(&state.db)
         .await?;
 
-    let members = permissions::member_ids(&state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel.id,
+        carbonis_protocol::ServerEvent::ChannelCreated {
             server_id,
-            &members,
-            carbonis_protocol::ServerEvent::ChannelCreated {
-                server_id,
-                channel: channel.clone(),
-            },
-        )
-        .await;
+            channel: channel.clone(),
+        },
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(channel)))
 }
 
@@ -927,37 +925,33 @@ async fn send_message(
         attachments,
     };
 
-    // Live fan-out to every member of the server. Membership was just checked
-    // above, and the hub only delivers to members' sockets.
-    let members = permissions::member_ids(&state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    // Live fan-out to the members who may view the channel.
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel_id,
+        carbonis_protocol::ServerEvent::MessageCreated {
             server_id,
-            &members,
-            carbonis_protocol::ServerEvent::MessageCreated {
-                server_id,
-                channel_id,
-                message: message.clone(),
-            },
-        )
-        .await;
+            channel_id,
+            message: message.clone(),
+        },
+    )
+    .await;
     // Also push the attachment list explicitly, so connected members see the
     // files even if they join the message list mid-flight.
     if !message.attachments.is_empty() {
-        state
-            .hub
-            .send_to_server(
+        permissions::send_to_channel(
+            &state,
+            server_id,
+            channel_id,
+            carbonis_protocol::ServerEvent::MessageAttachmentsUpdated {
                 server_id,
-                &members,
-                carbonis_protocol::ServerEvent::MessageAttachmentsUpdated {
-                    server_id,
-                    channel_id,
-                    message_id,
-                    attachments: message.attachments.clone(),
-                },
-            )
-            .await;
+                channel_id,
+                message_id,
+                attachments: message.attachments.clone(),
+            },
+        )
+        .await;
     }
 
     // An announcement posted into an announcement channel is copied into every
@@ -1156,20 +1150,18 @@ async fn broadcast_reactions(state: &AppState, server_id: Uuid, channel_id: Uuid
             });
         }
     }
-    let member_ids = permissions::member_ids(state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    permissions::send_to_channel(
+        state,
+        server_id,
+        channel_id,
+        carbonis_protocol::ServerEvent::MessageReactionsUpdated {
             server_id,
-            &member_ids,
-            carbonis_protocol::ServerEvent::MessageReactionsUpdated {
-                server_id,
-                channel_id,
-                message_id,
-                reactions,
-            },
-        )
-        .await;
+            channel_id,
+            message_id,
+            reactions,
+        },
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------

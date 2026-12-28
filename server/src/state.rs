@@ -12,9 +12,9 @@ pub type Db = Pool<Sqlite>;
 
 /// Pushes events to the WebSocket connections of online users.
 ///
-/// Each connected socket registers an unbounded channel; the hub only ever
-/// sends to channels whose owner is a member of the target server, so
-/// authorization happens before anything is queued.
+/// Each connected socket registers an unbounded channel. The hub delivers to
+/// whoever it is given: callers authorize the recipients before anything is
+/// queued (channel events through `permissions::send_to_channel`).
 #[derive(Default)]
 pub struct Hub {
     /// user id -> one sender per open socket
