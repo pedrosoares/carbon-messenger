@@ -7,6 +7,7 @@ pub mod automod;
 pub mod bots;
 pub mod error;
 pub mod events;
+pub mod forum;
 pub mod permissions;
 pub mod routes;
 pub mod search;
