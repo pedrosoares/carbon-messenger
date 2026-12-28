@@ -91,6 +91,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
+        .merge(crate::announcements::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))
@@ -138,6 +139,7 @@ fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> Result<Channel> {
         name: row.try_get("name").map_err(AppError::Internal)?,
         kind: match kind.as_str() {
             "text" => ChannelKind::Text,
+            "announcement" => ChannelKind::Announcement,
             other => {
                 return Err(AppError::Internal(sqlx::Error::Protocol(format!(
                     "unknown channel kind {other}"
@@ -189,6 +191,31 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
         }),
         None => None,
     };
+    // The source of a copied announcement, when this message is a copy made by
+    // following an announcement channel. The four columns are NULL on ordinary
+    // messages, so `forwarded_from` is `None` there.
+    let forwarded_from = match (
+        row.try_get::<Option<String>, _>("forwarded_server_id")
+            .ok()
+            .flatten(),
+        row.try_get::<Option<String>, _>("forwarded_channel_id")
+            .ok()
+            .flatten(),
+    ) {
+        (Some(server_id), Some(channel_id)) => Some(carbonis_protocol::ForwardedSource {
+            server_id: Uuid::parse_str(&server_id)
+                .map_err(|_| AppError::Internal(sqlx::Error::Protocol("bad uuid".into())))?,
+            server_name: row
+                .try_get("forwarded_server_name")
+                .map_err(AppError::Internal)?,
+            channel_id: Uuid::parse_str(&channel_id)
+                .map_err(|_| AppError::Internal(sqlx::Error::Protocol("bad uuid".into())))?,
+            channel_name: row
+                .try_get("forwarded_channel_name")
+                .map_err(AppError::Internal)?,
+        }),
+        _ => None,
+    };
     Ok(Message {
         id: row.try_get("id").map_err(AppError::Internal)?,
         channel_id: uuid_of(row, "channel_id")?,
@@ -199,6 +226,7 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
         reply_to: reply,
         reactions: Vec::new(),
         via_webhook: row.try_get("via_webhook").map_err(AppError::Internal)?,
+        forwarded_from,
     })
 }
 
@@ -571,6 +599,7 @@ async fn create_channel(
         .bind(&channel.name)
         .bind(match kind {
             ChannelKind::Text => "text",
+            ChannelKind::Announcement => "announcement",
         })
         .bind(channel.position)
         .bind(channel.created_at)
@@ -617,7 +646,9 @@ const MESSAGE_SELECT: &str = "SELECT m.id, m.channel_id, m.author_id, m.content,
                m.webhook_id IS NOT NULL AS via_webhook,
                m.reply_to AS reply_to,
                pu.username AS parent_author_name,
-               pc.content AS parent_content
+               pc.content AS parent_content,
+               m.forwarded_server_id, m.forwarded_server_name,
+               m.forwarded_channel_id, m.forwarded_channel_name
         FROM messages m
         JOIN users u ON u.id = m.author_id
         LEFT JOIN messages pc ON pc.id = m.reply_to
@@ -709,14 +740,21 @@ async fn send_message(
 ) -> Result<(StatusCode, Json<Message>)> {
     let server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
-    permissions::check(
-        &state,
-        user.id,
-        Action::PostMessage,
-        server_id,
-        Some(channel_id),
-    )
-    .await?;
+    // An announcement channel only accepts posts from roles holding the Post
+    // Announcements permission; an ordinary channel accepts Post Message. The
+    // kind is read here so the right permission is checked; a channel that
+    // does not exist falls through to the ordinary check, which refuses it.
+    let channel_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM channels WHERE id = ? AND server_id = ?")
+            .bind(channel_id.to_string())
+            .bind(server_id.to_string())
+            .fetch_optional(&state.db)
+            .await?;
+    let action = match channel_kind.as_deref() {
+        Some("announcement") => Action::PostAnnouncement,
+        _ => Action::PostMessage,
+    };
+    permissions::check(&state, user.id, action, server_id, Some(channel_id)).await?;
     // A timed-out member can read but cannot post (ticket #7).
     permissions::require_not_timed_out(&state, user.id, server_id).await?;
     // A member who does not meet the server's verification level cannot post
@@ -786,6 +824,7 @@ async fn send_message(
         reply_to: reply,
         reactions: Vec::new(),
         via_webhook: false,
+        forwarded_from: None,
     };
 
     // Live fan-out to every member of the server. Membership was just checked
@@ -803,6 +842,12 @@ async fn send_message(
             },
         )
         .await;
+
+    // An announcement posted into an announcement channel is copied into every
+    // channel that follows it, marked with the source it came from.
+    if channel_kind.as_deref() == Some("announcement") {
+        crate::announcements::copy_to_follows(&state, channel_id, &message).await?;
+    }
 
     Ok((StatusCode::CREATED, Json(message)))
 }
