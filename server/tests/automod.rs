@@ -189,6 +189,7 @@ async fn post_message(
         .json(&SendMessageRequest {
             content: content.into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await

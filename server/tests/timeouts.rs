@@ -251,6 +251,7 @@ async fn post_message(
         .json(&SendMessageRequest {
             content: content.into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -392,6 +393,7 @@ async fn timeout_blocks_reactions_and_removal_restores_posting() {
         .json(&SendMessageRequest {
             content: "react to me".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
