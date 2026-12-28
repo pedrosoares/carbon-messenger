@@ -81,7 +81,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
-        .merge(crate::bots::router(state))
+        .merge(crate::bots::router(state.clone()))
+        .merge(crate::webhooks::router(state))
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +181,7 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
         reply_to: reply,
         reactions: Vec::new(),
+        via_webhook: row.try_get("via_webhook").map_err(AppError::Internal)?,
     })
 }
 
@@ -588,7 +590,8 @@ pub struct MessagesQuery {
 /// joined columns NULL), letting the client render "original message
 /// unavailable" instead of losing the reply.
 const MESSAGE_SELECT: &str = "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at,
-               u.username AS author_name,
+               COALESCE(m.webhook_name, u.username) AS author_name,
+               m.webhook_id IS NOT NULL AS via_webhook,
                m.reply_to AS reply_to,
                pu.username AS parent_author_name,
                pc.content AS parent_content
@@ -673,7 +676,7 @@ async fn list_messages(
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 
-const MAX_MESSAGE_LEN: usize = 2000;
+pub(crate) const MAX_MESSAGE_LEN: usize = 2000;
 
 async fn send_message(
     State(state): State<AppState>,
@@ -752,6 +755,7 @@ async fn send_message(
         created_at: now,
         reply_to: reply,
         reactions: Vec::new(),
+        via_webhook: false,
     };
 
     // Live fan-out to every member of the server. Membership was just checked
