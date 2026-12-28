@@ -267,6 +267,11 @@ pub struct App {
     /// The channels the announcement channel in [`Self::follow_editor`] is
     /// followed into.
     follows: Vec<ChannelFollow>,
+    /// Cache of the channels of the servers the follow dialog can copy into,
+    /// as (server_id, channels). Loaded on demand with
+    /// [`Command::LoadServerChannels`](crate::net::Command::LoadServerChannels)
+    /// when the dialog picks a target server.
+    follow_target_channels: Vec<(Uuid, Vec<Channel>)>,
     show_invite: bool,
     invite: Option<Invite>,
     /// The role awaiting confirmation before deletion.
@@ -343,6 +348,7 @@ impl App {
             create_channel_kind: ChannelKind::Text,
             follow_editor: None,
             follows: Vec::new(),
+            follow_target_channels: Vec::new(),
             show_invite: false,
             invite: None,
             confirm_delete_role: None,
@@ -435,6 +441,20 @@ impl App {
             }
             Event::Follows(follows) => {
                 self.follows = follows;
+            }
+            Event::ServerChannels {
+                server_id,
+                channels,
+            } => {
+                // Cache the server's channels for the follow dialog's picker.
+                match self
+                    .follow_target_channels
+                    .iter_mut()
+                    .find(|(id, _)| *id == server_id)
+                {
+                    Some((_, cached)) => *cached = channels,
+                    None => self.follow_target_channels.push((server_id, channels)),
+                }
             }
             Event::Messages {
                 channel_id,
@@ -730,11 +750,15 @@ impl App {
             return;
         }
         self.follows.clear();
+        // The target servers' channels are loaded fresh each time the dialog
+        // opens, so the picker never shows a stale list.
+        self.follow_target_channels.clear();
         self.follow_editor = Some(FollowEditor {
             source_server_id: server.id,
             source_channel_id: channel.id,
-            target_server_id: server.id,
-            target_channel_id: channel.id,
+            // Nothing picked yet; the dialog starts with the server list.
+            target_server_id: Uuid::nil(),
+            target_channel_id: Uuid::nil(),
         });
         self.net.send(Command::LoadFollows {
             source_server_id: server.id,
@@ -765,6 +789,7 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.follow_target_channels.clear();
         self.ws_connected = false;
         self.password.clear();
     }
@@ -2427,12 +2452,13 @@ impl App {
                 .find(|c| c.id == editor.source_channel_id)
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| "this channel".to_string());
-            // The channels the caller can copy into. Only the current server's
-            // are loaded, so the target is picked from those; the server still
-            // checks that the caller manages the target server.
-            let channels = self.channels.clone();
+            // The servers the caller can copy into: every server they are in
+            // except the source one. The server still checks that the caller
+            // manages the target server.
+            let servers = self.servers.clone();
             let mut follow = false;
             let mut unfollow: Option<(Uuid, Uuid)> = None;
+            let mut load_channels: Option<Uuid> = None;
             let follows = self.follows.clone();
             let chosen = Dialog::new(&mut open, "Follow announcements")
                 .message(format!(
@@ -2443,28 +2469,69 @@ impl App {
                 .cancel("Close")
                 .show_with(ui, |ui| {
                     ui.set_width(320.0);
-                    for channel in &channels {
-                        if channel.id == editor.source_channel_id {
+                    ui.label(RichText::new("Copy into:").strong());
+                    for server in &servers {
+                        if server.id == editor.source_server_id {
                             continue;
                         }
-                        let picked = editor.target_channel_id == channel.id;
-                        let label = format!(
-                            "{}{}",
-                            if channel.kind == ChannelKind::Announcement {
-                                "\u{1f4e2}"
-                            } else {
-                                "#"
-                            },
-                            channel.name
-                        );
+                        let picked = editor.target_server_id == server.id;
                         if ui
-                            .selectable_label(picked, label)
-                            .on_hover_text("Copy new announcements here")
+                            .selectable_label(picked, server.name.clone())
+                            .on_hover_text("Copy new announcements into this server")
                             .clicked()
                         {
                             if let Some(e) = self.follow_editor.as_mut() {
-                                e.target_server_id = editor.source_server_id;
-                                e.target_channel_id = channel.id;
+                                e.target_server_id = server.id;
+                                // A new server means a new channel pick.
+                                e.target_channel_id = Uuid::nil();
+                            }
+                            // Load the server's channels once, for the picker.
+                            if !self
+                                .follow_target_channels
+                                .iter()
+                                .any(|(id, _)| *id == server.id)
+                            {
+                                load_channels = Some(server.id);
+                            }
+                        }
+                    }
+                    // The channels of the picked server, once loaded.
+                    if editor.target_server_id != Uuid::nil()
+                        && editor.target_server_id != editor.source_server_id
+                    {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Channel:").strong());
+                        let cached = self
+                            .follow_target_channels
+                            .iter()
+                            .find(|(id, _)| *id == editor.target_server_id)
+                            .map(|(_, channels)| channels.clone());
+                        match cached {
+                            Some(channels) => {
+                                for channel in &channels {
+                                    let picked = editor.target_channel_id == channel.id;
+                                    let label = format!(
+                                        "{}{}",
+                                        if channel.kind == ChannelKind::Announcement {
+                                            "\u{1f4e2}"
+                                        } else {
+                                            "#"
+                                        },
+                                        channel.name
+                                    );
+                                    if ui
+                                        .selectable_label(picked, label)
+                                        .on_hover_text("Copy new announcements here")
+                                        .clicked()
+                                    {
+                                        if let Some(e) = self.follow_editor.as_mut() {
+                                            e.target_channel_id = channel.id;
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                ui.label(RichText::new("Loading channels...").weak());
                             }
                         }
                     }
@@ -2498,16 +2565,24 @@ impl App {
             } else if !open {
                 self.follow_editor = None;
             }
+            if let Some(server_id) = load_channels {
+                self.net.send(Command::LoadServerChannels { server_id });
+            }
             if follow {
-                follow_action = Some((
-                    Command::FollowChannel {
-                        source_server_id: editor.source_server_id,
-                        source_channel_id: editor.source_channel_id,
-                        target_server_id: editor.target_server_id,
-                        target_channel_id: editor.target_channel_id,
-                    },
-                    editor.target_channel_id,
-                ));
+                if editor.target_channel_id == Uuid::nil() {
+                    self.toasts
+                        .add(Toast::new("Pick a channel to copy announcements into."));
+                } else {
+                    follow_action = Some((
+                        Command::FollowChannel {
+                            source_server_id: editor.source_server_id,
+                            source_channel_id: editor.source_channel_id,
+                            target_server_id: editor.target_server_id,
+                            target_channel_id: editor.target_channel_id,
+                        },
+                        editor.target_channel_id,
+                    ));
+                }
             }
             if let Some((server_id, channel_id)) = unfollow {
                 follow_action = Some((

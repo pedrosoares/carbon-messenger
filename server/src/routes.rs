@@ -6,16 +6,17 @@ use std::collections::HashMap;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, patch, post, put},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use carbonis_protocol::{
-    AuthResponse, Channel, ChannelKind, Conversation, ConversationMessage,
-    ConversationMessagesResponse, CreateChannelRequest, CreateEventRequest, CreateRoleRequest,
-    CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
-    Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
-    SendMessageRequest, Server, ServerDetail, SetInterestRequest, SetMemberRolesRequest,
-    StartDmRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    AddConversationMemberRequest, AuthResponse, Channel, ChannelKind, Conversation,
+    ConversationMember, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
+    CreateEventRequest, CreateGroupRequest, CreateRoleRequest, CreateServerRequest, Invite,
+    LoginRequest, Member, MemberTimeout, Message, MessagesResponse, Permissions, Reaction,
+    RegisterRequest, ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server,
+    ServerDetail, SetInterestRequest, SetMemberRolesRequest, StartDmRequest, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, User,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -74,15 +75,25 @@ pub fn router(state: AppState) -> Router {
         .route("/api/invites/{code}", get(invite_preview))
         .route("/api/invites/{code}/join", post(join_by_invite))
         .route("/api/conversations/dm", post(start_dm))
+        .route("/api/conversations/group", post(create_group))
         .route("/api/conversations", get(list_conversations))
         .route(
             "/api/conversations/{id}/messages",
             get(list_conversation_messages).post(send_conversation_message),
         )
+        .route(
+            "/api/conversations/{id}/members",
+            get(list_conversation_members).post(add_conversation_member),
+        )
+        .route(
+            "/api/conversations/{id}/members/me",
+            delete(leave_conversation),
+        )
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
         .merge(crate::announcements::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
+        .merge(crate::automod::router(state.clone()))
         .merge(crate::webhooks::router(state))
 }
 
@@ -742,6 +753,10 @@ async fn send_message(
             MAX_MESSAGE_LEN
         )));
     }
+
+    // AutoMod filters (ticket #13): a matching message is blocked before it is
+    // stored or delivered, and the author is told why.
+    crate::automod::check_message(&state, server_id, user.id, content).await?;
 
     // A reply must quote a message that exists in this same channel. Fetch the
     // parent's author and content in the same query so the quote can be built
@@ -1758,7 +1773,8 @@ async fn start_dm(
         Json(Conversation {
             id,
             kind: "dm".into(),
-            recipient: other,
+            name: None,
+            recipient: Some(other),
             created_at,
         }),
     ))
@@ -1768,15 +1784,22 @@ async fn list_conversations(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Vec<Conversation>>> {
-    // For a DM (exactly two members) the "other" member is the recipient.
+    // For a DM the "other" member is the recipient; groups have no recipient
+    // but carry their name. The subquery picks exactly one other member so a
+    // group yields a single row.
     let rows = sqlx::query(
-        "SELECT c.id AS conversation_id, c.kind, c.created_at,
+        "SELECT c.id AS conversation_id, c.kind, c.name, c.created_at,
                 u.id AS user_id, u.email, u.username, u.created_at AS user_created_at
          FROM conversations c
          JOIN conversation_members me ON me.conversation_id = c.id AND me.user_id = ?
-         JOIN conversation_members other ON other.conversation_id = c.id AND other.user_id <> ?
-         JOIN users u ON u.id = other.user_id
-         WHERE c.kind = 'dm'
+         LEFT JOIN conversation_members other
+           ON other.conversation_id = c.id
+          AND other.user_id = (
+              SELECT cm.user_id FROM conversation_members cm
+              WHERE cm.conversation_id = c.id AND cm.user_id <> ?
+              LIMIT 1
+          )
+         LEFT JOIN users u ON u.id = other.user_id
          ORDER BY c.created_at",
     )
     .bind(user.id.to_string())
@@ -1785,15 +1808,22 @@ async fn list_conversations(
     .await?;
     let mut conversations = Vec::with_capacity(rows.len());
     for row in &rows {
-        conversations.push(Conversation {
-            id: uuid_of(row, "conversation_id")?,
-            kind: row.try_get("kind").map_err(AppError::Internal)?,
-            recipient: User {
+        let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
+        let recipient = if kind == "dm" {
+            Some(User {
                 id: uuid_of(row, "user_id")?,
                 email: row.try_get("email").map_err(AppError::Internal)?,
                 username: row.try_get("username").map_err(AppError::Internal)?,
                 created_at: row.try_get("user_created_at").map_err(AppError::Internal)?,
-            },
+            })
+        } else {
+            None
+        };
+        conversations.push(Conversation {
+            id: uuid_of(row, "conversation_id")?,
+            kind,
+            name: row.try_get("name").map_err(AppError::Internal)?,
+            recipient,
             created_at: row.try_get("created_at").map_err(AppError::Internal)?,
         });
     }
@@ -1936,6 +1966,203 @@ async fn send_conversation_message(
     }
 
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+// ---------------------------------------------------------------------------
+// group chats (ticket #22)
+// ---------------------------------------------------------------------------
+
+/// Create a group chat with two or more other users. Every invited user must
+/// share a server with the creator, the same rule DMs use.
+async fn create_group(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<CreateGroupRequest>,
+) -> Result<(StatusCode, Json<Conversation>)> {
+    let name = match &body.name {
+        Some(raw) => {
+            clean_name(raw).ok_or_else(|| AppError::BadRequest("invalid group name".into()))?
+        }
+        None => "Group".to_string(),
+    };
+
+    // At least two distinct users, none of them the creator.
+    let mut invited: Vec<Uuid> = Vec::new();
+    for id in &body.user_ids {
+        if *id == user.id {
+            return Err(AppError::BadRequest(
+                "cannot add yourself to the group".into(),
+            ));
+        }
+        if !invited.contains(id) {
+            invited.push(*id);
+        }
+    }
+    if invited.len() < 2 {
+        return Err(AppError::BadRequest(
+            "a group needs at least two other users".into(),
+        ));
+    }
+
+    for id in &invited {
+        let exists: Option<i64> = sqlx::query("SELECT 1 FROM users WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&state.db)
+            .await?
+            .map(|_| 1);
+        if exists.is_none() {
+            return Err(AppError::NotFound);
+        }
+        if !share_a_server(&state, user.id, *id).await? {
+            return Err(AppError::Forbidden);
+        }
+    }
+
+    let id = Uuid::new_v4();
+    let now = now_ms();
+    sqlx::query("INSERT INTO conversations (id, kind, name, created_at) VALUES (?, 'group', ?, ?)")
+        .bind(id.to_string())
+        .bind(&name)
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+    for member in std::iter::once(user.id).chain(invited.iter().copied()) {
+        sqlx::query(
+            "INSERT INTO conversation_members (conversation_id, user_id, joined_at) VALUES (?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(member.to_string())
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(Conversation {
+            id,
+            kind: "group".into(),
+            name: Some(name),
+            recipient: None,
+            created_at: now,
+        }),
+    ))
+}
+
+/// The members of a conversation, oldest join first. Members only.
+async fn list_conversation_members(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ConversationMember>>> {
+    let conversation_id = parse_uuid(&id)?;
+    require_conversation_member(&state, conversation_id, user.id).await?;
+    let rows = sqlx::query(
+        "SELECT cm.user_id, cm.joined_at, u.username
+         FROM conversation_members cm
+         JOIN users u ON u.id = cm.user_id
+         WHERE cm.conversation_id = ?
+         ORDER BY cm.joined_at",
+    )
+    .bind(conversation_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let members = rows
+        .iter()
+        .map(|row| {
+            Ok(ConversationMember {
+                user_id: uuid_of(row, "user_id")?,
+                username: row.try_get("username").map_err(AppError::Internal)?,
+                joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Json(members))
+}
+
+/// Add a user to a group chat. Any member may add; the added user must share
+/// a server with the caller. Adding an existing member is a no-op.
+async fn add_conversation_member(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<AddConversationMemberRequest>,
+) -> Result<(StatusCode, Json<ConversationMember>)> {
+    let conversation_id = parse_uuid(&id)?;
+    require_conversation_member(&state, conversation_id, user.id).await?;
+
+    let kind: String = sqlx::query("SELECT kind FROM conversations WHERE id = ?")
+        .bind(conversation_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .map(|row| row.try_get("kind").unwrap_or_default())
+        .unwrap_or_default();
+    if kind != "group" {
+        return Err(AppError::BadRequest(
+            "cannot add members to a direct message".into(),
+        ));
+    }
+    if body.user_id == user.id {
+        return Err(AppError::BadRequest(
+            "you are already a member of the group".into(),
+        ));
+    }
+
+    let exists: Option<i64> = sqlx::query("SELECT 1 FROM users WHERE id = ?")
+        .bind(body.user_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .map(|_| 1);
+    if exists.is_none() {
+        return Err(AppError::NotFound);
+    }
+    if !share_a_server(&state, user.id, body.user_id).await? {
+        return Err(AppError::Forbidden);
+    }
+
+    let now = now_ms();
+    sqlx::query(
+        "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, joined_at) VALUES (?, ?, ?)",
+    )
+    .bind(conversation_id.to_string())
+    .bind(body.user_id.to_string())
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    let row = sqlx::query(
+        "SELECT cm.user_id, cm.joined_at, u.username
+         FROM conversation_members cm
+         JOIN users u ON u.id = cm.user_id
+         WHERE cm.conversation_id = ? AND cm.user_id = ?",
+    )
+    .bind(conversation_id.to_string())
+    .bind(body.user_id.to_string())
+    .fetch_one(&state.db)
+    .await?;
+    let member = ConversationMember {
+        user_id: uuid_of(&row, "user_id")?,
+        username: row.try_get("username").map_err(AppError::Internal)?,
+        joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
+    };
+    Ok((StatusCode::CREATED, Json(member)))
+}
+
+/// Leave a conversation. The member stops receiving its messages and can no
+/// longer read or post in it.
+async fn leave_conversation(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let conversation_id = parse_uuid(&id)?;
+    require_conversation_member(&state, conversation_id, user.id).await?;
+    sqlx::query("DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?")
+        .bind(conversation_id.to_string())
+        .bind(user.id.to_string())
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------

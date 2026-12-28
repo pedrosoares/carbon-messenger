@@ -54,6 +54,8 @@ pub enum Action {
     /// Post in an announcement channel. Announcement channels are read by
     /// everyone with access, but only roles holding this permission post.
     PostAnnouncement,
+    /// Create, edit and delete the server's AutoMod message filters.
+    ManageAutoMod,
 }
 
 impl Action {
@@ -71,6 +73,7 @@ impl Action {
             Action::ManageEvents => Permissions::MANAGE_EVENTS,
             Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
             Action::PostAnnouncement => Permissions::POST_ANNOUNCEMENTS,
+            Action::ManageAutoMod => Permissions::MANAGE_AUTOMOD,
         }
     }
 }

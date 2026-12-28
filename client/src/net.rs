@@ -89,6 +89,11 @@ pub enum Command {
         source_server_id: Uuid,
         source_channel_id: Uuid,
     },
+    /// Load the channels of a server other than the current one, for the
+    /// follow dialog's target picker.
+    LoadServerChannels {
+        server_id: Uuid,
+    },
     CreateInvite {
         server_id: Uuid,
     },
@@ -200,6 +205,11 @@ pub enum Event {
     Events(Vec<ScheduledEvent>),
     /// The channels an announcement channel is followed into.
     Follows(Vec<ChannelFollow>),
+    /// The channels of a server loaded for the follow dialog's target picker.
+    ServerChannels {
+        server_id: Uuid,
+        channels: Vec<Channel>,
+    },
     Error(String),
     LoggedOut,
 }
@@ -679,6 +689,20 @@ async fn handle_command(
                 .await
             {
                 Ok(follows) => send(Event::Follows(follows)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadServerChannels { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}");
+            match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(detail) => send(Event::ServerChannels {
+                    server_id,
+                    channels: detail.channels,
+                }),
                 Err(e) => send(Event::Error(e)),
             }
         }

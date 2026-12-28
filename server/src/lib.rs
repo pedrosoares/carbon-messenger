@@ -3,6 +3,7 @@
 
 pub mod announcements;
 pub mod auth;
+pub mod automod;
 pub mod bots;
 pub mod error;
 pub mod events;
