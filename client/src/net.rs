@@ -11,7 +11,7 @@ use carbonis_protocol::{
     FollowChannelRequest, Invite, LoginRequest, Message, MessagesResponse, Permissions,
     RegisterRequest, Role, ScheduledEvent, SendMessageRequest, Server, ServerDetail, ServerEvent,
     SetInterestRequest, SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest,
-    UpdateRoleRequest, User,
+    UpdateRoleRequest, UpdateVerificationRequest, User, VerificationLevel,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -137,6 +137,15 @@ pub enum Command {
     RemoveTimeout {
         server_id: Uuid,
         user_id: Uuid,
+    },
+    /// Change the server's verification level: the level new members must
+    /// meet before they may post.
+    UpdateVerification {
+        server_id: Uuid,
+        level: VerificationLevel,
+        /// How old the account / membership must be, in seconds. Only used
+        /// when `level` is not [`VerificationLevel::None`].
+        duration_secs: i64,
     },
     /// Add or remove the caller's reaction to a message.
     ToggleReaction {
@@ -932,6 +941,33 @@ async fn handle_command(
             };
             let path = format!("/api/servers/{server_id}/members/{user_id}/timeout");
             if let Err(e) = delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                send(Event::Error(e));
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // server settings: verification level
+        // -------------------------------------------------------------------
+        Command::UpdateVerification {
+            server_id,
+            level,
+            duration_secs,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = UpdateVerificationRequest {
+                level,
+                duration_secs,
+            };
+            let path = format!("/api/servers/{server_id}/verification");
+            // The updated server reaches everyone over the WebSocket
+            // (ServerUpdated), so the UI refreshes itself; only errors need
+            // surfacing here.
+            if let Err(e) =
+                put_json::<_, Server>(&state.http, &state.base_url, &path, &body, Some(&token))
+                    .await
+            {
                 send(Event::Error(e));
             }
         }

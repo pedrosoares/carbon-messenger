@@ -7,7 +7,7 @@ use std::sync::Arc;
 use carbonis_protocol::{
     invite_code_from_input, Channel, ChannelFollow, ChannelKind, CreateEventRequest, Invite,
     Member, Message, Permissions, ReplyReference, Role, ScheduledEvent, Server, ServerDetail,
-    ServerEvent, UpdateEventRequest, User, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    ServerEvent, UpdateEventRequest, User, VerificationLevel, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -73,6 +73,7 @@ enum MainView {
     Chat,
     Roles,
     Events,
+    Settings,
 }
 
 /// The role being edited in the role-management screen.
@@ -242,6 +243,13 @@ pub struct App {
     /// The role open in the editor; `id: None` means a new role.
     role_editor: Option<RoleEditor>,
 
+    // server settings
+    /// The verification level picked in the settings screen.
+    settings_level: VerificationLevel,
+    /// The verification duration picked in the settings screen, in seconds,
+    /// held as the user typed it.
+    settings_duration: String,
+
     // scheduled events
     /// The current server's upcoming events, soonest first.
     events: Vec<ScheduledEvent>,
@@ -335,6 +343,8 @@ impl App {
             emoji_picker_for: None,
             view: MainView::Chat,
             role_editor: None,
+            settings_level: VerificationLevel::None,
+            settings_duration: String::new(),
             events: Vec::new(),
             event_editor: None,
             confirm_delete_event: None,
@@ -841,6 +851,12 @@ impl App {
         self.my_permissions().implies(Permissions::MANAGE_ROLES)
     }
 
+    /// Whether the server-settings screen may be shown at all. Gating it here
+    /// keeps the 403s the server returns out of the interface.
+    fn can_manage_server(&self) -> bool {
+        self.my_permissions().implies(Permissions::MANAGE_SERVER)
+    }
+
     /// Whether the caller may time out `member`.
     ///
     /// Mirrors the server's rule: the caller needs the timeout permission and
@@ -881,6 +897,68 @@ impl App {
     /// the interface; the server still decides.
     fn can_manage_events(&self) -> bool {
         self.my_permissions().implies(Permissions::MANAGE_EVENTS)
+    }
+
+    /// The reason the caller cannot post in `server`, if any.
+    ///
+    /// Mirrors the server's verification check so a member who does not meet
+    /// the level is told why before they try to post. The server still decides;
+    /// this is only for the interface.
+    fn verification_block_reason(&self, server: &Server) -> Option<String> {
+        let user = self.user.as_ref()?;
+        if server.verification_level == VerificationLevel::None {
+            return None;
+        }
+        // The owner is always exempt.
+        if server.owner_id == user.id {
+            return None;
+        }
+        // A member who holds a role is exempt: assigning a role is an explicit
+        // act of trust by the owner or a moderator.
+        let holds_role = self
+            .members
+            .iter()
+            .find(|m| m.user_id == user.id)
+            .map(|m| !m.role_ids.is_empty())
+            .unwrap_or(false);
+        if holds_role {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let required_ms = server.verification_duration_secs.saturating_mul(1000);
+        match server.verification_level {
+            VerificationLevel::AccountAge => {
+                let age_ms = now.saturating_sub(user.created_at);
+                if age_ms < required_ms {
+                    Some(format!(
+                        "You cannot post yet: this server requires accounts to be at least {} old.",
+                        format_duration(server.verification_duration_secs)
+                    ))
+                } else {
+                    None
+                }
+            }
+            VerificationLevel::Membership => {
+                let joined_at = self
+                    .members
+                    .iter()
+                    .find(|m| m.user_id == user.id)
+                    .map(|m| m.joined_at)?;
+                let member_ms = now.saturating_sub(joined_at);
+                if member_ms < required_ms {
+                    Some(format!(
+                        "You cannot post yet: this server requires members to be here for at least {}.",
+                        format_duration(server.verification_duration_secs)
+                    ))
+                } else {
+                    None
+                }
+            }
+            VerificationLevel::None => None,
+        }
     }
 
     /// The position of the caller's highest role, or `i64::MIN` when they have
@@ -931,6 +1009,20 @@ impl App {
             self.net.send(Command::LoadRoles {
                 server_id: server.id,
             });
+        }
+    }
+
+    /// Open the server-settings screen, seeded with the server's current
+    /// verification level.
+    fn open_settings(&mut self) {
+        self.view = MainView::Settings;
+        if let Some(server) = &self.current_server {
+            self.settings_level = server.verification_level;
+            self.settings_duration = if server.verification_duration_secs > 0 {
+                server.verification_duration_secs.to_string()
+            } else {
+                String::new()
+            };
         }
     }
 
@@ -1149,6 +1241,7 @@ impl App {
                 MainView::Chat => self.ui_messages(ui),
                 MainView::Roles => self.ui_roles(ui),
                 MainView::Events => self.ui_events(ui),
+                MainView::Settings => self.ui_server_settings(ui),
             }
             self.ui_dialogs(ui);
         });
@@ -1276,6 +1369,25 @@ impl App {
                     .clicked()
                 {
                     self.open_roles();
+                }
+                if selected {
+                    ui.label(RichText::new("open").small().weak());
+                }
+            }
+
+            // Server settings (verification level). Only shown when the caller
+            // holds MANAGE_SERVER, so the screen never offers an action the
+            // server would refuse.
+            if self.current_server.is_some() && self.can_manage_server() {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let selected = self.view == MainView::Settings;
+                if ui
+                    .add(Button::tonal("Server Settings").full_width())
+                    .clicked()
+                {
+                    self.open_settings();
                 }
                 if selected {
                     ui.label(RichText::new("open").small().weak());
@@ -1482,6 +1594,14 @@ impl App {
                         .small()
                         .weak(),
                 );
+            }
+        }
+        // Say the server's verification level, so a member who does not meet
+        // it knows why before they try to post. The server enforces it; this
+        // only tells the member what is going on.
+        if let Some(server) = &self.current_server {
+            if let Some(reason) = self.verification_block_reason(server) {
+                ui.label(RichText::new(reason).small().weak());
             }
         }
         ui.separator();
@@ -2047,6 +2167,119 @@ impl App {
             permissions: neighbour.permissions.bits(),
             position: role.position,
         });
+    }
+
+    // -- server settings --------------------------------------------------
+
+    /// The server-settings screen: the verification level new members must
+    /// meet before they may post. Only the owner (or a member holding
+    /// MANAGE_SERVER) may change it, and the screen gates that so the 403 the
+    /// server returns stays out of the interface.
+    fn ui_server_settings(&mut self, ui: &mut Ui) {
+        let Some(server) = self.current_server.clone() else {
+            self.back_to_chat();
+            return;
+        };
+        // The caller may have lost MANAGE_SERVER through a live change.
+        if !self.can_manage_server() {
+            self.back_to_chat();
+            return;
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Server Settings").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(RichText::new(server.name.clone()).small().weak());
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.label(RichText::new("Verification").heading().size(16.0));
+        ui.label(
+            RichText::new(
+                "The level new members must meet before they may post in this server. \
+                 The owner and members who hold a role are always exempt.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(8.0);
+
+        let levels = [
+            (VerificationLevel::None, "None — anyone may post"),
+            (
+                VerificationLevel::AccountAge,
+                "Account age — accounts must be at least this old",
+            ),
+            (
+                VerificationLevel::Membership,
+                "Membership — members must have been here for at least this long",
+            ),
+        ];
+        for (level, label) in levels {
+            if ui
+                .radio(self.settings_level == level, RichText::new(label))
+                .clicked()
+            {
+                self.settings_level = level;
+            }
+        }
+
+        if self.settings_level != VerificationLevel::None {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Minimum duration:").strong());
+                ui.add(TextField::new(&mut self.settings_duration, "").hint("seconds"));
+            });
+            // Show the parsed duration in human form, so the owner sees what
+            // they typed.
+            if let Ok(secs) = self.settings_duration.trim().parse::<i64>() {
+                if secs > 0 {
+                    ui.label(
+                        RichText::new(format!("That is {}.", format_duration(secs)))
+                            .small()
+                            .weak(),
+                    );
+                }
+            }
+        }
+
+        ui.add_space(12.0);
+        // Nothing to save while the form matches the server's current state.
+        let unchanged = self.settings_level == server.verification_level
+            && (self.settings_level == VerificationLevel::None
+                || self.settings_duration.trim().parse::<i64>().ok()
+                    == Some(server.verification_duration_secs));
+        if ui
+            .add_enabled(!unchanged, Button::filled("Save"))
+            .on_hover_text(if unchanged {
+                "Nothing has changed"
+            } else {
+                "Apply the verification level to this server"
+            })
+            .clicked()
+        {
+            let duration_secs = if self.settings_level == VerificationLevel::None {
+                0
+            } else {
+                self.settings_duration.trim().parse::<i64>().unwrap_or(0)
+            };
+            if self.settings_level != VerificationLevel::None && duration_secs <= 0 {
+                self.toasts
+                    .add(Toast::new("Enter a duration in seconds greater than 0."));
+            } else {
+                self.net.send(Command::UpdateVerification {
+                    server_id: server.id,
+                    level: self.settings_level,
+                    duration_secs,
+                });
+                self.toasts.add(Toast::new("Verification level updated."));
+            }
+        }
     }
 
     // -- scheduled events -------------------------------------------------
