@@ -209,6 +209,10 @@ async fn run(
                             | RoomEvent::ParticipantDisconnected(_)
                             | RoomEvent::TrackPublished { .. }
                             | RoomEvent::TrackUnpublished { .. }
+                            // A track that just became subscribed must be
+                            // disabled right away when deafened: before
+                            // subscription `set_enabled` is a no-op.
+                            | RoomEvent::TrackSubscribed { .. }
                             | RoomEvent::ActiveSpeakersChanged { .. } => {
                                 refresh_participants(sess, &state);
                                 ctx.request_repaint();

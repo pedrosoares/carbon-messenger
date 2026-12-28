@@ -16,6 +16,7 @@ pub mod uploads;
 pub mod verification;
 pub mod voice;
 pub mod webhooks;
+pub mod welcome;
 pub mod ws;
 
 pub use state::{open_db, AppState, Hub, SharedHub};

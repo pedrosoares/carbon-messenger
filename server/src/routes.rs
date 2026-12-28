@@ -118,6 +118,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::bots::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))
+        .merge(crate::welcome::router(state.clone()))
         .merge(crate::webhooks::router(state))
 }
 
@@ -1923,7 +1924,7 @@ async fn join_by_invite(
     }
 
     // Joining is idempotent: re-joining an existing membership is a no-op.
-    sqlx::query(
+    let joined = sqlx::query(
         "INSERT INTO server_members (server_id, user_id, joined_at) VALUES (?, ?, ?)
          ON CONFLICT (server_id, user_id) DO NOTHING",
     )
@@ -1932,6 +1933,9 @@ async fn join_by_invite(
     .bind(now_ms())
     .execute(&state.db)
     .await?;
+    if joined.rows_affected() > 0 {
+        crate::welcome::member_joined(&state, server_id, user.id).await?;
+    }
 
     let row = sqlx::query(
         "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
