@@ -519,6 +519,14 @@ async fn server_detail(
         channels.push(row_to_channel(row)?);
     }
 
+    // Only channels the caller may see: per-role overrides can hide a channel
+    // (or reveal one) on top of the server-wide permissions, so a channel
+    // unlocked by a role granted through onboarding appears right away.
+    let ctx = permissions::role_context(&state, user.id, server_id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    let channels = permissions::visible_channels(&state, &ctx, server_id, channels).await?;
+
     let members = members_with_roles(&state, server_id).await?;
     let roles = roles_of(&state, server_id).await?;
 
@@ -1553,6 +1561,14 @@ async fn join_by_invite(
     for row in &channel_rows {
         channels.push(row_to_channel(row)?);
     }
+
+    // The joiner only sees the channels their roles may see, so a channel
+    // locked to a role they do not hold yet stays hidden until onboarding
+    // grants it.
+    let ctx = permissions::role_context(&state, user.id, server_id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    let channels = permissions::visible_channels(&state, &ctx, server_id, channels).await?;
 
     let members = members_with_roles(&state, server_id).await?;
     let roles = roles_of(&state, server_id).await?;

@@ -167,9 +167,12 @@ pub fn is_privileged(permissions: Permissions) -> bool {
     const PRIVILEGED: u64 = Permissions::ADMINISTRATOR.0
         | Permissions::MANAGE_SERVER.0
         | Permissions::MANAGE_ROLES.0
+        | Permissions::KICK_MEMBERS.0
+        | Permissions::BAN_MEMBERS.0
         | Permissions::TIMEOUT_MEMBERS.0
         | Permissions::MANAGE_EVENTS.0
-        | Permissions::MANAGE_WEBHOOKS.0;
+        | Permissions::MANAGE_WEBHOOKS.0
+        | Permissions::MANAGE_AUTOMOD.0;
     (permissions.0 & PRIVILEGED) != 0
 }
 

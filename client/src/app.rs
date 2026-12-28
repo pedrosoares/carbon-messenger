@@ -2981,9 +2981,12 @@ fn role_is_privileged(permissions: Permissions) -> bool {
     const PRIVILEGED: u64 = Permissions::ADMINISTRATOR.bits()
         | Permissions::MANAGE_SERVER.bits()
         | Permissions::MANAGE_ROLES.bits()
+        | Permissions::KICK_MEMBERS.bits()
+        | Permissions::BAN_MEMBERS.bits()
         | Permissions::TIMEOUT_MEMBERS.bits()
         | Permissions::MANAGE_EVENTS.bits()
-        | Permissions::MANAGE_WEBHOOKS.bits();
+        | Permissions::MANAGE_WEBHOOKS.bits()
+        | Permissions::MANAGE_AUTOMOD.bits();
     (permissions.bits() & PRIVILEGED) != 0
 }
 
