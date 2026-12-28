@@ -244,3 +244,19 @@ webhooks and announcement follows cannot target a forum.
 | GET | `/api/servers/{id}/channels/{channel_id}/posts/{post_id}` | Read one post |
 
 `server/tests/forum.rs` covers them.
+
+## Welcome screen
+
+A manager of a server (the owner, or a role with **Manage Server**) writes a
+welcome screen in **Server Settings**: a description (up to 500 characters) and
+up to 5 suggested channels with a line each. A member who joins while it is
+enabled sees it until they dismiss it or open one of its channels. Channels
+they cannot view are left out.
+
+| Method | Path | Who | What it does |
+| ------ | ---- | --- | ------------ |
+| GET | `/api/servers/{id}/welcome` | a member | The screen as the caller may see it; `show` says whether to display it |
+| PUT | `/api/servers/{id}/welcome` | Manage Server | Replace it: `{"enabled": true, "description": "...", "channels": [{"channel_id": "...", "line": "..."}]}` |
+| POST | `/api/servers/{id}/welcome/dismiss` | a member | Do not show it to the caller again |
+
+`server/tests/welcome.rs` covers it.
