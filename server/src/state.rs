@@ -99,17 +99,51 @@ pub async fn open_db(path: &str) -> Result<Db, sqlx::Error> {
 pub struct AppState {
     pub db: Db,
     pub hub: SharedHub,
+<<<<<<< HEAD
     /// In-memory tracking of who is taking part in which Activity (ticket
     /// #17). Shared by every clone so the relay sees one consistent view.
     pub activities: Arc<crate::activities::ActivityRegistry>,
+=======
+    /// Directory where uploaded files are stored on disk (self-hosted, no
+    /// third-party storage). Created on demand by the uploads module.
+    pub storage_dir: std::path::PathBuf,
+    /// Maximum size, in bytes, of a single uploaded file. Uploads larger than
+    /// this are rejected. Configurable via `CARBONIS_MAX_UPLOAD_BYTES`.
+    pub max_upload_bytes: u64,
+>>>>>>> 6194e4c0acb42185d698a40d6b9eab823bb84384
 }
+
+/// Default per-file upload limit: 10 MiB.
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
 
 impl AppState {
     pub fn new(db: Db, hub: SharedHub) -> Self {
         Self {
             db,
             hub,
+<<<<<<< HEAD
             activities: Arc::new(crate::activities::ActivityRegistry::default()),
+=======
+            storage_dir: std::path::PathBuf::from("uploads"),
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+        }
+    }
+
+    /// Build state with an explicit upload storage directory and size limit.
+    /// Used by `main` (from environment variables) and by tests that exercise
+    /// uploads in a temporary directory.
+    pub fn with_upload_config(
+        db: Db,
+        hub: SharedHub,
+        storage_dir: impl Into<std::path::PathBuf>,
+        max_upload_bytes: u64,
+    ) -> Self {
+        Self {
+            db,
+            hub,
+            storage_dir: storage_dir.into(),
+            max_upload_bytes,
+>>>>>>> 6194e4c0acb42185d698a40d6b9eab823bb84384
         }
     }
 }

@@ -188,7 +188,7 @@ async fn dm_creation_and_id_reuse() {
     assert!(resp.status().is_success(), "dm failed: {}", resp.status());
     let dm: Conversation = resp.json().await.unwrap();
     assert_eq!(dm.kind, "dm");
-    assert_eq!(dm.recipient.id, bob.user.id);
+    assert_eq!(dm.recipient.as_ref().unwrap().id, bob.user.id);
 
     // Bob starts a DM with Alice: the same conversation comes back.
     let resp = start_dm(&server, &bob, alice.user.id).await;
@@ -209,7 +209,7 @@ async fn dm_creation_and_id_reuse() {
         .unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, dm.id);
-    assert_eq!(list[0].recipient.id, bob.user.id);
+    assert_eq!(list[0].recipient.as_ref().unwrap().id, bob.user.id);
 
     let list: Vec<Conversation> = client
         .get(server.url("/api/conversations"))
@@ -222,7 +222,7 @@ async fn dm_creation_and_id_reuse() {
         .unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, dm.id);
-    assert_eq!(list[0].recipient.id, alice.user.id);
+    assert_eq!(list[0].recipient.as_ref().unwrap().id, alice.user.id);
 
     server.stop().await;
 }
@@ -310,6 +310,7 @@ async fn dm_message_is_pushed_to_both_and_readable() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "hey bob".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -400,6 +401,7 @@ async fn dm_persists_across_restart() {
             .json(&carbonis_protocol::SendMessageRequest {
                 content: "remember me".into(),
                 reply_to: None,
+                attachment_ids: Vec::new(),
             })
             .send()
             .await
@@ -425,7 +427,7 @@ async fn dm_persists_across_restart() {
             .unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, dm_id);
-        assert_eq!(list[0].recipient.id, alice.user.id);
+        assert_eq!(list[0].recipient.as_ref().unwrap().id, alice.user.id);
 
         let page: ConversationMessagesResponse = client
             .get(server.url(&format!("/api/conversations/{}/messages", dm_id)))
@@ -491,6 +493,7 @@ async fn third_user_is_refused_and_cannot_see_the_conversation() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "pwned".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await

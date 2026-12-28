@@ -6,11 +6,13 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateEventRequest,
-    CreateRoleRequest, CreateServerRequest, ErrorBody, Invite, LoginRequest, Message,
-    MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent, SendMessageRequest,
-    Server, ServerDetail, ServerEvent, SetInterestRequest, SetMemberRolesRequest,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    invite_code_from_input, Attachment, AuthResponse, Channel, ChannelFollow, ChannelKind,
+    CreateChannelRequest, CreateEventRequest, CreateForumPostRequest, CreateRoleRequest,
+    CreateServerRequest, ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, Invite,
+    LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent,
+    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
+    SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
+    UpdateVerificationRequest, User, VerificationLevel,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -53,6 +55,29 @@ pub enum Command {
         content: String,
         /// The message this one replies to, if any.
         reply_to: Option<i64>,
+        /// Ids of files already uploaded to the channel that should be
+        /// attached to this message (ticket #21).
+        attachment_ids: Vec<Uuid>,
+    },
+    /// Upload one file to a channel so it can be attached to a message. The
+    /// file is read from `path` on disk and sent as multipart/form-data; the
+    /// server answers with the stored attachment's metadata.
+    UploadAttachment {
+        server_id: Uuid,
+        channel_id: Uuid,
+        path: std::path::PathBuf,
+    },
+    /// Download an attachment's bytes and decode them to RGBA so the UI can
+    /// show an inline image preview (ticket #21).
+    FetchAttachmentImage {
+        id: Uuid,
+    },
+    /// Download an attachment's bytes and save them to `path`, which the UI
+    /// picked with a native save dialog (ticket #21).
+    DownloadAttachment {
+        id: Uuid,
+        filename: String,
+        path: std::path::PathBuf,
     },
     LoadOlder {
         server_id: Uuid,
@@ -65,6 +90,44 @@ pub enum Command {
     CreateChannel {
         server_id: Uuid,
         name: String,
+        /// Text, announcement or forum.
+        kind: ChannelKind,
+    },
+    /// Copy new announcements of `source_channel_id` into a channel of
+    /// `target_server_id`.
+    FollowChannel {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
+        target_server_id: Uuid,
+        target_channel_id: Uuid,
+    },
+    /// Stop copying an announcement channel.
+    UnfollowChannel {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
+        target_server_id: Uuid,
+        target_channel_id: Uuid,
+    },
+    /// The channels an announcement channel is followed into.
+    LoadFollows {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
+    },
+    /// Load the channels of a server other than the current one, for the
+    /// follow dialog's target picker.
+    LoadServerChannels {
+        server_id: Uuid,
+    },
+    /// The posts of a forum channel, newest first.
+    LoadPosts {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    CreatePost {
+        server_id: Uuid,
+        channel_id: Uuid,
+        title: String,
+        content: String,
     },
     CreateInvite {
         server_id: Uuid,
@@ -110,6 +173,15 @@ pub enum Command {
         server_id: Uuid,
         user_id: Uuid,
     },
+    /// Change the server's verification level: the level new members must
+    /// meet before they may post.
+    UpdateVerification {
+        server_id: Uuid,
+        level: VerificationLevel,
+        /// How old the account / membership must be, in seconds. Only used
+        /// when `level` is not [`VerificationLevel::None`].
+        duration_secs: i64,
+    },
     /// Add or remove the caller's reaction to a message.
     ToggleReaction {
         server_id: Uuid,
@@ -145,6 +217,17 @@ pub enum Command {
         event_id: Uuid,
         interested: bool,
     },
+    /// Full-text search over the messages the caller may see (ticket #6).
+    SearchMessages {
+        query: String,
+    },
+    /// Open a channel around a specific message, for jumping to a search
+    /// result (ticket #6).
+    JumpToMessage {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+    },
 }
 
 /// Background -> UI.
@@ -167,6 +250,15 @@ pub enum Event {
         prepend: bool,
     },
     Live(ServerEvent),
+    /// The posts of a forum channel, newest first.
+    Posts {
+        channel_id: Uuid,
+        posts: Vec<ForumPost>,
+    },
+    /// The caller's new post was stored.
+    PostCreated(ForumPost),
+    /// The caller's new post was refused; the draft is kept.
+    PostFailed(String),
     /// The socket just (re)connected; the UI should trigger a catch-up.
     WsReady,
     WsDisconnected,
@@ -175,6 +267,36 @@ pub enum Event {
     Roles(Vec<Role>),
     /// The server's upcoming events, soonest first.
     Events(Vec<ScheduledEvent>),
+    /// Message search results, newest first (ticket #6).
+    SearchResults(Vec<SearchHit>),
+    /// A window of messages centred on a target, for jumping to a search
+    /// result (ticket #6). Replaces the current channel's message list.
+    MessagesAround {
+        channel_id: Uuid,
+        messages: Vec<Message>,
+        has_more: bool,
+        target: i64,
+    },
+    /// The channels an announcement channel is followed into.
+    Follows(Vec<ChannelFollow>),
+    /// The channels of a server loaded for the follow dialog's target picker.
+    ServerChannels {
+        server_id: Uuid,
+        channels: Vec<Channel>,
+    },
+    /// A file upload finished; the attachment is ready to be attached to a
+    /// message (ticket #21).
+    AttachmentUploaded(Attachment),
+    /// An attachment's image was downloaded and decoded to RGBA, ready to be
+    /// shown as an inline preview (ticket #21).
+    AttachmentImage {
+        id: Uuid,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    /// An attachment was downloaded and saved to disk (ticket #21).
+    AttachmentDownloaded(String),
     Error(String),
     LoggedOut,
 }
@@ -489,11 +611,16 @@ async fn handle_command(
             channel_id,
             content,
             reply_to,
+            attachment_ids,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = SendMessageRequest { content, reply_to };
+            let body = SendMessageRequest {
+                content,
+                reply_to,
+                attachment_ids,
+            };
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/messages");
             // The message comes back over the WebSocket; we only surface errors.
             match post_json::<_, Message>(&state.http, &state.base_url, &path, &body, Some(&token))
@@ -501,6 +628,83 @@ async fn handle_command(
             {
                 Ok(_) => {}
                 Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::UploadAttachment {
+            server_id,
+            channel_id,
+            path,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match upload_attachment_file(state, server_id, channel_id, &path, &token).await {
+                Ok(attachment) => send(Event::AttachmentUploaded(attachment)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::FetchAttachmentImage { id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            if let Some((rgba, width, height)) = fetch_attachment_image(state, id, &token).await {
+                send(Event::AttachmentImage {
+                    id,
+                    rgba,
+                    width,
+                    height,
+                });
+            }
+        }
+        Command::DownloadAttachment { id, filename, path } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match download_attachment_file(state, id, &path, &token).await {
+                Ok(()) => send(Event::AttachmentDownloaded(filename)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadPosts {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
+            match get_json::<ForumPostsResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::Posts {
+                    channel_id,
+                    posts: page.posts,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreatePost {
+            server_id,
+            channel_id,
+            title,
+            content,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = CreateForumPostRequest { title, content };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
+            match post_json::<_, ForumPost>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(post) => send(Event::PostCreated(post)),
+                Err(e) => send(Event::PostFailed(e)),
             }
         }
         Command::CreateServer { name } => {
@@ -537,11 +741,18 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
-        Command::CreateChannel { server_id, name } => {
+        Command::CreateChannel {
+            server_id,
+            name,
+            kind,
+        } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = CreateChannelRequest { name, kind: None };
+            let body = CreateChannelRequest {
+                name,
+                kind: Some(kind),
+            };
             let path = format!("/api/servers/{server_id}/channels");
             match post_json::<_, Channel>(&state.http, &state.base_url, &path, &body, Some(&token))
                 .await
@@ -556,6 +767,111 @@ async fn handle_command(
                         send(Event::ServerDetail(detail));
                     }
                 }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::FollowChannel {
+            source_server_id,
+            source_channel_id,
+            target_server_id,
+            target_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = FollowChannelRequest {
+                server_id: target_server_id,
+                channel_id: target_channel_id,
+            };
+            let path =
+                format!("/api/servers/{source_server_id}/channels/{source_channel_id}/follow");
+            match post_json::<_, ChannelFollow>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // Show the updated list of follows.
+                    let path = format!(
+                        "/api/servers/{source_server_id}/channels/{source_channel_id}/follows"
+                    );
+                    if let Ok(follows) = get_json::<Vec<ChannelFollow>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Follows(follows));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::UnfollowChannel {
+            source_server_id,
+            source_channel_id,
+            target_server_id,
+            target_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!(
+                "/api/servers/{source_server_id}/channels/{source_channel_id}/follow/\
+                 {target_server_id}/{target_channel_id}"
+            );
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(_) => {
+                    let path = format!(
+                        "/api/servers/{source_server_id}/channels/{source_channel_id}/follows"
+                    );
+                    if let Ok(follows) = get_json::<Vec<ChannelFollow>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Follows(follows));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadFollows {
+            source_server_id,
+            source_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path =
+                format!("/api/servers/{source_server_id}/channels/{source_channel_id}/follows");
+            match get_json::<Vec<ChannelFollow>>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(follows) => send(Event::Follows(follows)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadServerChannels { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}");
+            match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(detail) => send(Event::ServerChannels {
+                    server_id,
+                    channels: detail.channels,
+                }),
                 Err(e) => send(Event::Error(e)),
             }
         }
@@ -790,6 +1106,33 @@ async fn handle_command(
         }
 
         // -------------------------------------------------------------------
+        // server settings: verification level
+        // -------------------------------------------------------------------
+        Command::UpdateVerification {
+            server_id,
+            level,
+            duration_secs,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = UpdateVerificationRequest {
+                level,
+                duration_secs,
+            };
+            let path = format!("/api/servers/{server_id}/verification");
+            // The updated server reaches everyone over the WebSocket
+            // (ServerUpdated), so the UI refreshes itself; only errors need
+            // surfacing here.
+            if let Err(e) =
+                put_json::<_, Server>(&state.http, &state.base_url, &path, &body, Some(&token))
+                    .await
+            {
+                send(Event::Error(e));
+            }
+        }
+
+        // -------------------------------------------------------------------
         // scheduled events
         // -------------------------------------------------------------------
         Command::LoadEvents { server_id } => {
@@ -920,6 +1263,54 @@ async fn handle_command(
                     {
                         send(Event::Events(events));
                     }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SearchMessages { query } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // The query is percent-encoded so quotes, spaces and operators
+            // travel safely; the server escapes it again for FTS5.
+            let path = format!("/api/search?q={}&limit=50", urlencode(&query));
+            match get_json::<Vec<SearchHit>>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(results) => send(Event::SearchResults(results)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::JumpToMessage {
+            server_id,
+            channel_id,
+            message_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // Make this the current channel so live events and catch-up target
+            // it, then ask for a window of messages centred on the target so it
+            // opens in context, however old it is.
+            state.current_server = Some(server_id);
+            state.current_channel = Some(channel_id);
+            let path = format!(
+                "/api/servers/{server_id}/channels/{channel_id}/messages?around={message_id}&limit=50"
+            );
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => {
+                    if let Some(last) = page.messages.last() {
+                        state.last_message_id = last.id;
+                    }
+                    ctx.request_repaint();
+                    let _ = evt_tx.send(Event::MessagesAround {
+                        channel_id,
+                        messages: page.messages,
+                        has_more: page.has_more,
+                        target: message_id,
+                    });
                 }
                 Err(e) => send(Event::Error(e)),
             }
@@ -1192,6 +1583,117 @@ async fn api_error(resp: reqwest::Response) -> String {
         .await
         .map(|b| b.error)
         .unwrap_or_else(|_| "request failed".into())
+}
+
+/// Guess a MIME type from a file's extension, so image attachments can be
+/// previewed. Anything unknown is treated as a generic binary.
+fn guess_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        Some("txt") => "text/plain",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Upload one file to a channel as multipart/form-data. Returns the stored
+/// attachment's metadata, or the server's error message.
+async fn upload_attachment_file(
+    state: &State,
+    server_id: Uuid,
+    channel_id: Uuid,
+    path: &std::path::Path,
+    token: &str,
+) -> Result<Attachment, String> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|e| format!("could not read file: {e}"))?;
+    let filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let part = reqwest::multipart::Part::bytes(bytes)
+        .file_name(filename)
+        .mime_str(guess_content_type(path))
+        .map_err(|e| e.to_string())?;
+    let form = reqwest::multipart::Form::new().part("file", part);
+    let url = format!(
+        "{}/api/servers/{server_id}/channels/{channel_id}/attachments",
+        state.base_url.trim_end_matches('/')
+    );
+    let resp = state
+        .http
+        .post(&url)
+        .bearer_auth(token)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    resp.json::<Attachment>().await.map_err(|e| e.to_string())
+}
+
+/// Download an attachment's bytes and decode them to RGBA for an inline image
+/// preview. Returns `None` if the download fails or the bytes are not a
+/// decodable image.
+async fn fetch_attachment_image(
+    state: &State,
+    id: Uuid,
+    token: &str,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let url = format!(
+        "{}/api/attachments/{id}",
+        state.base_url.trim_end_matches('/')
+    );
+    let resp = state.http.get(&url).bearer_auth(token).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some((rgba.into_raw(), width, height))
+}
+
+/// Download an attachment's bytes and write them to `path`. Returns the server
+/// error message on failure.
+async fn download_attachment_file(
+    state: &State,
+    id: Uuid,
+    path: &std::path::Path,
+    token: &str,
+) -> Result<(), String> {
+    let url = format!(
+        "{}/api/attachments/{id}",
+        state.base_url.trim_end_matches('/')
+    );
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    tokio::fs::write(path, bytes)
+        .await
+        .map_err(|e| format!("could not save file: {e}"))
 }
 
 /// Validate a stored token by fetching the user. Returns `None` if invalid.

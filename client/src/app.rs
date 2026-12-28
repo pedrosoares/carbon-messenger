@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Channel, CreateEventRequest, Invite, Member, Message, Permissions,
-    ReplyReference, Role, ScheduledEvent, Server, ServerDetail, ServerEvent, UpdateEventRequest,
-    User, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, CreateEventRequest,
+    ForumPost, Invite, Member, Message, Permissions, ReplyReference, Role, ScheduledEvent,
+    SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, UpdateEventRequest, User,
+    VerificationLevel, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -22,6 +23,9 @@ use crate::net::{self, Command, Event, NetHandle};
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
 const BRAND_ON: Color32 = Color32::from_rgb(0x00, 0x38, 0x2C);
+/// A subtle tint drawn over the message a search jump landed on, so the user
+/// can find it among the others.
+const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x00, 0xC9, 0xA7, 32);
 
 /// The timeout the dialog offers first: ten minutes.
 const DEFAULT_TIMEOUT_SECS: i64 = 10 * 60;
@@ -73,6 +77,8 @@ enum MainView {
     Chat,
     Roles,
     Events,
+    Search,
+    Settings,
 }
 
 /// The role being edited in the role-management screen.
@@ -172,6 +178,18 @@ impl EventEditor {
     }
 }
 
+/// The announcement channel whose follows are being managed, with the target
+/// picked in the dialog.
+#[derive(Clone)]
+struct FollowEditor {
+    source_server_id: Uuid,
+    source_channel_id: Uuid,
+    /// The server the announcements are copied into.
+    target_server_id: Uuid,
+    /// The channel of that server they are copied into.
+    target_channel_id: Uuid,
+}
+
 /// Render Unix milliseconds as the local `YYYY-MM-DD` and `HH:MM` pair used by
 /// the event editor. Empty strings when the timestamp cannot be rendered.
 fn split_local_time(ms: i64) -> (String, String) {
@@ -225,10 +243,57 @@ pub struct App {
     /// The message whose emoji picker is currently open, if any.
     emoji_picker_for: Option<i64>,
 
+    // file attachments (ticket #21)
+    /// Files uploaded to the current channel that are waiting to be sent with
+    /// the next message. Cleared once the message is sent or the channel
+    /// changes.
+    pending_attachments: Vec<Attachment>,
+    /// Decoded image previews, keyed by attachment id, so an image attachment
+    /// can be shown inline without re-downloading on every frame.
+    attachment_images: std::collections::HashMap<Uuid, egui::ColorImage>,
+
+    // message search (ticket #6)
+    /// The text in the search box.
+    search_query: String,
+    /// The most recent search results, newest first.
+    search_results: Vec<SearchHit>,
+    /// Whether a search has run, so the screen can tell "not searched yet"
+    /// from "no results".
+    search_ran: bool,
+    /// Whether a search is in flight, to show a subtle busy hint.
+    search_busy: bool,
+    /// A search result the user clicked, waiting for its channel to load so
+    /// the jump can be issued.
+    pending_jump: Option<SearchHit>,
+    /// The message to scroll to and highlight once its channel is rendered.
+    scroll_to_message: Option<i64>,
+    /// True right after a jump: scroll to `scroll_to_message` once, then stop
+    /// so the user can scroll away freely.
+    scroll_pending: bool,
+
+    // forum channels
+    /// The current forum channel's posts, newest first.
+    posts: Vec<ForumPost>,
+    /// The post being read; `None` shows the list.
+    open_post: Option<ForumPost>,
+    /// The "New post" form, when open: (title, text).
+    post_draft: Option<(String, String)>,
+    /// A post is being sent.
+    posting: bool,
+    /// A search jump into a forum: the post to open once the list arrives.
+    pending_post_message: Option<i64>,
+
     // role management
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
     role_editor: Option<RoleEditor>,
+
+    // server settings
+    /// The verification level picked in the settings screen.
+    settings_level: VerificationLevel,
+    /// The verification duration picked in the settings screen, in seconds,
+    /// held as the user typed it.
+    settings_duration: String,
 
     // scheduled events
     /// The current server's upcoming events, soonest first.
@@ -246,6 +311,20 @@ pub struct App {
     join_input: String,
     show_create_channel: bool,
     create_channel_name: String,
+    /// The kind picked in the create-channel dialog.
+    create_channel_kind: ChannelKind,
+
+    // announcement channels
+    /// The announcement channel whose follows are being managed.
+    follow_editor: Option<FollowEditor>,
+    /// The channels the announcement channel in [`Self::follow_editor`] is
+    /// followed into.
+    follows: Vec<ChannelFollow>,
+    /// Cache of the channels of the servers the follow dialog can copy into,
+    /// as (server_id, channels). Loaded on demand with
+    /// [`Command::LoadServerChannels`](crate::net::Command::LoadServerChannels)
+    /// when the dialog picks a target server.
+    follow_target_channels: Vec<(Uuid, Vec<Channel>)>,
     show_invite: bool,
     invite: Option<Invite>,
     /// The role awaiting confirmation before deletion.
@@ -307,8 +386,24 @@ impl App {
             replying_to: None,
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
+            pending_attachments: Vec::new(),
+            attachment_images: std::collections::HashMap::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_ran: false,
+            search_busy: false,
+            pending_jump: None,
+            scroll_to_message: None,
+            scroll_pending: false,
+            posts: Vec::new(),
+            open_post: None,
+            post_draft: None,
+            posting: false,
+            pending_post_message: None,
             view: MainView::Chat,
             role_editor: None,
+            settings_level: VerificationLevel::None,
+            settings_duration: String::new(),
             events: Vec::new(),
             event_editor: None,
             confirm_delete_event: None,
@@ -319,6 +414,10 @@ impl App {
             join_input: String::new(),
             show_create_channel: false,
             create_channel_name: String::new(),
+            create_channel_kind: ChannelKind::Text,
+            follow_editor: None,
+            follows: Vec::new(),
+            follow_target_channels: Vec::new(),
             show_invite: false,
             invite: None,
             confirm_delete_role: None,
@@ -409,6 +508,69 @@ impl App {
                     }
                 }
             }
+            Event::Posts { channel_id, posts } => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale
+                }
+                self.posts = posts;
+                if let Some(target) = self.pending_post_message.take() {
+                    self.open_post = self.posts.iter().find(|p| p.message_id == target).cloned();
+                }
+            }
+            Event::PostCreated(post) => {
+                self.posting = false;
+                if self.current_channel.as_ref().map(|c| c.id) == Some(post.channel_id) {
+                    self.post_draft = None;
+                    self.add_post(post);
+                }
+            }
+            Event::PostFailed(msg) => {
+                self.posting = false;
+                self.toasts.add(Toast::new(msg));
+            }
+            Event::Follows(follows) => {
+                self.follows = follows;
+            }
+            Event::ServerChannels {
+                server_id,
+                channels,
+            } => {
+                // Cache the server's channels for the follow dialog's picker.
+                match self
+                    .follow_target_channels
+                    .iter_mut()
+                    .find(|(id, _)| *id == server_id)
+                {
+                    Some((_, cached)) => *cached = channels,
+                    None => self.follow_target_channels.push((server_id, channels)),
+                }
+            }
+            // A file upload finished: show it as a pending attachment in the
+            // composer, and fetch a preview if it is an image.
+            Event::AttachmentUploaded(attachment) => {
+                self.pending_attachments.push(attachment.clone());
+                if self.is_image(&attachment) {
+                    self.net
+                        .send(Command::FetchAttachmentImage { id: attachment.id });
+                }
+            }
+            // An attachment's image was decoded: cache it for the preview.
+            Event::AttachmentImage {
+                id,
+                rgba,
+                width,
+                height,
+            } => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [width as usize, height as usize],
+                    &rgba,
+                );
+                self.attachment_images.insert(id, image);
+            }
+            // An attachment was saved to disk: confirm it.
+            Event::AttachmentDownloaded(filename) => {
+                self.toasts.add(Toast::new(format!("Saved {filename}")));
+            }
             Event::Messages {
                 channel_id,
                 messages,
@@ -431,8 +593,35 @@ impl App {
                     self.append_messages(messages);
                 }
             }
+            Event::SearchResults(results) => {
+                self.search_results = results;
+                self.search_ran = true;
+                self.search_busy = false;
+            }
+            // A window of messages centred on a search result: replace the
+            // current channel's list and scroll to the target once rendered.
+            Event::MessagesAround {
+                channel_id,
+                messages,
+                has_more,
+                target,
+            } => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale
+                }
+                self.messages = messages;
+                self.has_more = has_more;
+                // The window replaced the list, so old rects are stale.
+                self.message_rects.clear();
+                self.scroll_to_message = Some(target);
+                self.scroll_pending = true;
+            }
             Event::Live(event) => self.handle_live(event),
-            Event::WsReady => self.ws_connected = true,
+            Event::WsReady => {
+                self.ws_connected = true;
+                // Catch up on posts created while disconnected.
+                self.load_posts();
+            }
             Event::WsDisconnected => self.ws_connected = false,
             Event::InviteCreated(invite) => {
                 self.invite = Some(invite);
@@ -457,6 +646,13 @@ impl App {
                     self.append_messages(vec![message]);
                 }
             }
+            ServerEvent::ForumPostCreated { server_id, post } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(post.channel_id)
+                {
+                    self.add_post(post);
+                }
+            }
             ServerEvent::ChannelCreated { server_id, channel } => {
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
                     && !self.channels.iter().any(|c| c.id == channel.id)
@@ -475,6 +671,16 @@ impl App {
                     self.servers.push(server);
                 }
                 let _ = channels; // the join command already loaded the detail
+            }
+            // A server's settings changed (for example its verification
+            // level): keep the cached copy in step so the UI reflects it.
+            ServerEvent::ServerUpdated { server_id, server } => {
+                if let Some(existing) = self.servers.iter_mut().find(|s| s.id == server_id) {
+                    *existing = server.clone();
+                }
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.current_server = Some(server);
+                }
             }
             ServerEvent::MemberJoined { server_id, member } => {
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
@@ -516,6 +722,15 @@ impl App {
                     }
                 }
             }
+            // A banned member is removed from the member list at once; the
+            // server also closes their own sockets, so they stop receiving
+            // events immediately.
+            ServerEvent::MemberBanned { server_id, user_id } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.members.retain(|m| m.user_id != user_id);
+                }
+            }
+            ServerEvent::MemberUnbanned { .. } => {}
             // Role changes arrive live so a member's abilities change without
             // reconnecting, and the role list stays in step with the server.
             ServerEvent::RoleCreated { server_id, role } => {
@@ -561,6 +776,22 @@ impl App {
                     if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
                         m.reactions = reactions;
                     }
+                }
+            }
+            // The files attached to a message changed: update them in place so
+            // attachments appear live, then fetch any new image previews.
+            ServerEvent::MessageAttachmentsUpdated {
+                channel_id,
+                message_id,
+                attachments,
+                ..
+            } => {
+                let in_current = self.current_channel.as_ref().map(|c| c.id) == Some(channel_id);
+                if in_current {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
+                        m.attachments = attachments;
+                    }
+                    self.request_missing_previews();
                 }
             }
             // Scheduled events arrive live so every member's list stays in
@@ -657,12 +888,123 @@ impl App {
                 server_id: server.id,
             });
         }
-        // Auto-open the first channel.
+        // Auto-open the first channel, or finish a pending search jump: open
+        // the channel the result pointed at and centre it on the message.
+        if let Some(hit) = self.pending_jump.take() {
+            if let SearchPlace::Channel {
+                server_id,
+                channel_id,
+                ..
+            } = &hit.place
+            {
+                let (server_id, channel_id) = (*server_id, *channel_id);
+                if let Some(channel) = self.channels.iter().find(|c| c.id == channel_id).cloned() {
+                    self.open_channel_around(server_id, channel_id, hit.id, channel);
+                    return;
+                }
+            }
+            // The channel is not visible (access removed since the search) or
+            // the result is a DM; fall through to the default below.
+        }
         if let Some(first) = self.channels.first().cloned() {
             self.select_channel(first);
         } else {
             self.current_channel = None;
         }
+    }
+
+    /// Open `channel` and load a window of messages centred on `message_id`,
+    /// then scroll to it. Used by the search jump.
+    fn open_channel_around(
+        &mut self,
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        channel: Channel,
+    ) {
+        // A forum has no message history: open the post the hit is in.
+        if channel.kind == ChannelKind::Forum {
+            self.select_channel(channel);
+            self.pending_post_message = Some(message_id);
+            return;
+        }
+        self.clear_forum();
+        self.current_channel = Some(channel);
+        self.messages.clear();
+        self.has_more = false;
+        self.replying_to = None;
+        self.message_rects.clear();
+        self.net.send(Command::JumpToMessage {
+            server_id,
+            channel_id,
+            message_id,
+        });
+    }
+
+    /// Open a search result in context: switch to its channel and centre the
+    /// message. If the result is on another server, open that server first and
+    /// finish the jump once its channels load.
+    fn jump_to_hit(&mut self, hit: SearchHit) {
+        self.view = MainView::Chat;
+        let (server_id, channel_id) = match &hit.place {
+            SearchPlace::Channel {
+                server_id,
+                channel_id,
+                ..
+            } => (*server_id, *channel_id),
+            SearchPlace::Dm { .. } => {
+                // The direct-message screens are a separate ticket; the search
+                // still lists DM messages, but they cannot be opened yet.
+                self.toasts
+                    .add(Toast::new("Direct messages cannot be opened yet."));
+                return;
+            }
+        };
+        if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+            match self.channels.iter().find(|c| c.id == channel_id).cloned() {
+                Some(channel) => self.open_channel_around(server_id, channel_id, hit.id, channel),
+                // The channel is not in the list: access was removed since the
+                // search ran. Tell the user instead of opening nothing.
+                None => self
+                    .toasts
+                    .add(Toast::new("That message is no longer available.")),
+            }
+        } else {
+            // Different server: open it; the jump finishes when it loads.
+            self.pending_jump = Some(hit);
+            self.net.send(Command::OpenServer { server_id });
+        }
+    }
+
+    /// Put a post in the list, keeping it newest first and without duplicates.
+    fn add_post(&mut self, post: ForumPost) {
+        if !self.posts.iter().any(|p| p.id == post.id) {
+            let at = self
+                .posts
+                .partition_point(|p| p.message_id > post.message_id);
+            self.posts.insert(at, post);
+        }
+    }
+
+    /// Reload the post list, if a forum channel is selected.
+    fn load_posts(&mut self) {
+        if let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) {
+            if channel.kind == ChannelKind::Forum {
+                self.net.send(Command::LoadPosts {
+                    server_id: server.id,
+                    channel_id: channel.id,
+                });
+            }
+        }
+    }
+
+    /// Drop everything belonging to the forum channel that was open.
+    fn clear_forum(&mut self) {
+        self.posts.clear();
+        self.open_post = None;
+        self.post_draft = None;
+        self.posting = false;
+        self.pending_post_message = None;
     }
 
     fn append_messages(&mut self, mut messages: Vec<Message>) {
@@ -673,6 +1015,27 @@ impl App {
                 self.messages.push(m);
             }
         }
+        self.request_missing_previews();
+    }
+
+    /// Whether an attachment's content type is an image we can preview.
+    fn is_image(&self, attachment: &Attachment) -> bool {
+        attachment.content_type.starts_with("image/")
+    }
+
+    /// Ask the background task to download and decode any image attachment
+    /// that is not yet cached, so the message list can show a preview.
+    fn request_missing_previews(&mut self) {
+        let missing: Vec<Uuid> = self
+            .messages
+            .iter()
+            .flat_map(|m| m.attachments.iter())
+            .filter(|a| self.is_image(a) && !self.attachment_images.contains_key(&a.id))
+            .map(|a| a.id)
+            .collect();
+        for id in missing {
+            self.net.send(Command::FetchAttachmentImage { id });
+        }
     }
 
     fn select_channel(&mut self, channel: Channel) {
@@ -681,13 +1044,49 @@ impl App {
         self.has_more = false;
         // A pending reply belongs to the channel it was started in.
         self.replying_to = None;
+        // So do any files uploaded but not yet sent.
+        self.pending_attachments.clear();
         self.message_rects.clear();
+        // A search jump highlight belongs to the channel it was started in.
+        self.scroll_to_message = None;
+        self.scroll_pending = false;
+        // So does the follow editor and the list of follows.
+        self.follow_editor = None;
+        self.follows.clear();
+        self.clear_forum();
         if let Some(server) = &self.current_server {
             self.net.send(Command::SelectChannel {
                 server_id: server.id,
                 channel_id: channel.id,
             });
         }
+        self.load_posts();
+    }
+
+    /// Open the follow dialog for the announcement channel currently open,
+    /// loading the channels it is already followed into.
+    fn open_follows(&mut self) {
+        let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) else {
+            return;
+        };
+        if channel.kind != ChannelKind::Announcement {
+            return;
+        }
+        self.follows.clear();
+        // The target servers' channels are loaded fresh each time the dialog
+        // opens, so the picker never shows a stale list.
+        self.follow_target_channels.clear();
+        self.follow_editor = Some(FollowEditor {
+            source_server_id: server.id,
+            source_channel_id: channel.id,
+            // Nothing picked yet; the dialog starts with the server list.
+            target_server_id: Uuid::nil(),
+            target_channel_id: Uuid::nil(),
+        });
+        self.net.send(Command::LoadFollows {
+            source_server_id: server.id,
+            source_channel_id: channel.id,
+        });
     }
 
     fn reset_to_auth(&mut self) {
@@ -713,6 +1112,8 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.follow_target_channels.clear();
+        self.clear_forum();
         self.ws_connected = false;
         self.password.clear();
     }
@@ -752,6 +1153,12 @@ impl App {
     /// keeps the 403s the server returns out of the interface.
     fn can_manage_roles(&self) -> bool {
         self.my_permissions().implies(Permissions::MANAGE_ROLES)
+    }
+
+    /// Whether the server-settings screen may be shown at all. Gating it here
+    /// keeps the 403s the server returns out of the interface.
+    fn can_manage_server(&self) -> bool {
+        self.my_permissions().implies(Permissions::MANAGE_SERVER)
     }
 
     /// Whether the caller may time out `member`.
@@ -794,6 +1201,68 @@ impl App {
     /// the interface; the server still decides.
     fn can_manage_events(&self) -> bool {
         self.my_permissions().implies(Permissions::MANAGE_EVENTS)
+    }
+
+    /// The reason the caller cannot post in `server`, if any.
+    ///
+    /// Mirrors the server's verification check so a member who does not meet
+    /// the level is told why before they try to post. The server still decides;
+    /// this is only for the interface.
+    fn verification_block_reason(&self, server: &Server) -> Option<String> {
+        let user = self.user.as_ref()?;
+        if server.verification_level == VerificationLevel::None {
+            return None;
+        }
+        // The owner is always exempt.
+        if server.owner_id == user.id {
+            return None;
+        }
+        // A member who holds a role is exempt: assigning a role is an explicit
+        // act of trust by the owner or a moderator.
+        let holds_role = self
+            .members
+            .iter()
+            .find(|m| m.user_id == user.id)
+            .map(|m| !m.role_ids.is_empty())
+            .unwrap_or(false);
+        if holds_role {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let required_ms = server.verification_duration_secs.saturating_mul(1000);
+        match server.verification_level {
+            VerificationLevel::AccountAge => {
+                let age_ms = now.saturating_sub(user.created_at);
+                if age_ms < required_ms {
+                    Some(format!(
+                        "You cannot post yet: this server requires accounts to be at least {} old.",
+                        format_duration(server.verification_duration_secs)
+                    ))
+                } else {
+                    None
+                }
+            }
+            VerificationLevel::Membership => {
+                let joined_at = self
+                    .members
+                    .iter()
+                    .find(|m| m.user_id == user.id)
+                    .map(|m| m.joined_at)?;
+                let member_ms = now.saturating_sub(joined_at);
+                if member_ms < required_ms {
+                    Some(format!(
+                        "You cannot post yet: this server requires members to be here for at least {}.",
+                        format_duration(server.verification_duration_secs)
+                    ))
+                } else {
+                    None
+                }
+            }
+            VerificationLevel::None => None,
+        }
     }
 
     /// The position of the caller's highest role, or `i64::MIN` when they have
@@ -847,6 +1316,20 @@ impl App {
         }
     }
 
+    /// Open the server-settings screen, seeded with the server's current
+    /// verification level.
+    fn open_settings(&mut self) {
+        self.view = MainView::Settings;
+        if let Some(server) = &self.current_server {
+            self.settings_level = server.verification_level;
+            self.settings_duration = if server.verification_duration_secs > 0 {
+                server.verification_duration_secs.to_string()
+            } else {
+                String::new()
+            };
+        }
+    }
+
     /// Open the scheduled-events screen.
     fn open_events(&mut self) {
         self.view = MainView::Events;
@@ -859,6 +1342,11 @@ impl App {
         }
     }
 
+    /// Open the message-search screen.
+    fn open_search(&mut self) {
+        self.view = MainView::Search;
+    }
+
     fn back_to_chat(&mut self) {
         self.view = MainView::Chat;
         self.role_editor = None;
@@ -869,19 +1357,54 @@ impl App {
 
     fn send_message(&mut self) {
         let content = self.input.trim().to_string();
-        if content.is_empty() {
+        // A message may be text, files, or both; it is only empty when there
+        // is neither.
+        if content.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
         if let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) {
+            let attachment_ids: Vec<Uuid> = self.pending_attachments.iter().map(|a| a.id).collect();
             self.net.send(Command::SendMessage {
                 server_id: server.id,
                 channel_id: channel.id,
                 content,
                 reply_to: self.replying_to.as_ref().map(|r| r.id),
+                attachment_ids,
             });
             self.input.clear();
             self.replying_to = None;
+            self.pending_attachments.clear();
         }
+    }
+
+    /// Open the native file picker and upload the chosen file(s) to the
+    /// current channel. Each upload becomes a pending attachment that rides
+    /// along with the next sent message.
+    fn attach_files(&mut self) {
+        let Some((server_id, channel_id)) = self
+            .current_server
+            .as_ref()
+            .map(|s| s.id)
+            .zip(self.current_channel.as_ref().map(|c| c.id))
+        else {
+            return;
+        };
+        let paths = rfd::FileDialog::new()
+            .set_title("Attach files")
+            .pick_files();
+        let Some(paths) = paths else { return };
+        for path in paths {
+            self.net.send(Command::UploadAttachment {
+                server_id,
+                channel_id,
+                path,
+            });
+        }
+    }
+
+    /// Remove a pending attachment from the composer without sending it.
+    fn remove_pending_attachment(&mut self, id: Uuid) {
+        self.pending_attachments.retain(|a| a.id != id);
     }
 
     fn submit_auth(&mut self) {
@@ -1062,6 +1585,8 @@ impl App {
                 MainView::Chat => self.ui_messages(ui),
                 MainView::Roles => self.ui_roles(ui),
                 MainView::Events => self.ui_events(ui),
+                MainView::Search => self.ui_search(ui),
+                MainView::Settings => self.ui_server_settings(ui),
             }
             self.ui_dialogs(ui);
         });
@@ -1162,6 +1687,21 @@ impl App {
                 ui.label(RichText::new("No channels yet.").small().weak());
             }
 
+            // Message search. Every member may search the messages they can
+            // see; the server filters results by permission.
+            if self.current_server.is_some() {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let selected = self.view == MainView::Search;
+                if ui.add(Button::tonal("Search").full_width()).clicked() {
+                    self.open_search();
+                }
+                if selected {
+                    ui.label(RichText::new("open").small().weak());
+                }
+            }
+
             // Scheduled events. Every member may see them; creating one needs
             // MANAGE_EVENTS, which the screen itself gates.
             if self.current_server.is_some() {
@@ -1189,6 +1729,25 @@ impl App {
                     .clicked()
                 {
                     self.open_roles();
+                }
+                if selected {
+                    ui.label(RichText::new("open").small().weak());
+                }
+            }
+
+            // Server settings (verification level). Only shown when the caller
+            // holds MANAGE_SERVER, so the screen never offers an action the
+            // server would refuse.
+            if self.current_server.is_some() && self.can_manage_server() {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let selected = self.view == MainView::Settings;
+                if ui
+                    .add(Button::tonal("Server Settings").full_width())
+                    .clicked()
+                {
+                    self.open_settings();
                 }
                 if selected {
                     ui.label(RichText::new("open").small().weak());
@@ -1339,10 +1898,11 @@ impl App {
     fn ui_messages(&mut self, ui: &mut Ui) {
         // Header
         ui.add_space(6.0);
+        let mut open_follows = false;
         ui.horizontal(|ui| {
             if let Some(channel) = &self.current_channel {
                 ui.label(
-                    RichText::new(format!("# {}", channel.name))
+                    RichText::new(format!("{} {}", channel_marker(channel.kind), channel.name))
                         .heading()
                         .size(18.0),
                 );
@@ -1357,10 +1917,45 @@ impl App {
                         });
                     }
                 }
+                // An announcement channel can be followed into other servers'
+                // channels.
+                if channel.kind == ChannelKind::Announcement
+                    && ui
+                        .add(Button::tonal("Follow"))
+                        .on_hover_text("Copy new announcements into a channel of your server")
+                        .clicked()
+                {
+                    open_follows = true;
+                }
             } else {
                 ui.label(RichText::new("Carbonis").heading().size(18.0));
             }
         });
+        if open_follows {
+            self.open_follows();
+        }
+        // Say who may post here, so a member who cannot post knows why.
+        if let Some(channel) = &self.current_channel {
+            if channel.kind == ChannelKind::Announcement
+                && !self
+                    .my_permissions()
+                    .implies(Permissions::POST_ANNOUNCEMENTS)
+            {
+                ui.label(
+                    RichText::new("Only roles with Post Announcements can post here.")
+                        .small()
+                        .weak(),
+                );
+            }
+        }
+        // Say the server's verification level, so a member who does not meet
+        // it knows why before they try to post. The server enforces it; this
+        // only tells the member what is going on.
+        if let Some(server) = &self.current_server {
+            if let Some(reason) = self.verification_block_reason(server) {
+                ui.label(RichText::new(reason).small().weak());
+            }
+        }
         ui.separator();
 
         if self.current_channel.is_none() {
@@ -1385,15 +1980,28 @@ impl App {
             return;
         }
 
+        if self
+            .current_channel
+            .as_ref()
+            .is_some_and(|c| c.kind == ChannelKind::Forum)
+        {
+            self.ui_forum(ui);
+            return;
+        }
+
         // The input bar is pinned to the bottom of the message area. Adding it
         // as a bottom panel reserves that space up front; the message list
         // below fills whatever is left. (A plain `allocate_ui` would shrink to
         // the content, which collapses while the channel is empty.)
         // While composing a reply, a bar above the field shows what is being
-        // replied to and offers a way to cancel.
+        // replied to and offers a way to cancel. Files waiting to be sent get
+        // their own row above the field.
         let replying = self.replying_to.is_some();
+        let has_pending = !self.pending_attachments.is_empty();
+        let panel_height =
+            (if replying { 92.0 } else { 64.0 }) + if has_pending { 48.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
-            .exact_size(if replying { 92.0 } else { 64.0 })
+            .exact_size(panel_height)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 if let Some(reply) = self.replying_to.clone() {
@@ -1413,7 +2021,25 @@ impl App {
                         }
                     });
                 }
+                // Files uploaded but not yet sent, shown as chips with a remove
+                // button; images get a small thumbnail.
+                if has_pending {
+                    let pending = self.pending_attachments.clone();
+                    ui.horizontal(|ui| {
+                        for attachment in &pending {
+                            self.ui_pending_attachment(ui, attachment);
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
+                    // The attach button opens the native file picker.
+                    if ui
+                        .add(IconButton::new(icon::UPLOAD, "Attach a file"))
+                        .on_hover_text("Attach a file")
+                        .clicked()
+                    {
+                        self.attach_files();
+                    }
                     // The Send button is added first so it keeps its width; the
                     // field asks for every pixel that is left and fills the rest.
                     let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
@@ -1457,7 +2083,187 @@ impl App {
             for message in &messages {
                 self.ui_message(ui, message, me);
             }
+            // A search jump: scroll to the target message once it is rendered,
+            // then stop so the user can scroll away freely.
+            if self.scroll_pending {
+                if let Some(target) = self.scroll_to_message {
+                    if let Some(rect) = self.message_rects.get(&target).copied() {
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                    }
+                }
+                self.scroll_pending = false;
+            }
         });
+    }
+
+    /// Render one pending attachment as a chip in the composer: a small image
+    /// thumbnail when it is an image, the file name, and a remove button.
+    fn ui_pending_attachment(&mut self, ui: &mut Ui, attachment: &Attachment) {
+        ui.horizontal(|ui| {
+            // Image thumbnail, if we have one decoded.
+            if self.is_image(attachment) {
+                if let Some(image) = self.attachment_images.get(&attachment.id) {
+                    let texture = ui.ctx().load_texture_cached(
+                        format!("attachment-{}", attachment.id),
+                        egui::Id::unique(attachment.id),
+                        image.clone(),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    ui.add(egui::Image::from_texture(&texture).max_size(egui::vec2(32.0, 32.0)));
+                }
+            }
+            ui.label(RichText::new(&attachment.filename).small());
+            if ui
+                .add(IconButton::new(icon::CLOSE, "Remove attachment"))
+                .on_hover_text("Remove")
+                .clicked()
+            {
+                self.remove_pending_attachment(attachment.id);
+            }
+        });
+    }
+
+    /// Render the files attached to a message: an inline preview for images and
+    /// a download chip (name, size, button) for every file.
+    fn ui_attachments(&mut self, ui: &mut Ui, message: &Message) {
+        if message.attachments.is_empty() {
+            return;
+        }
+        for attachment in &message.attachments {
+            ui.add_space(4.0);
+            // Image preview, when it is an image and we have it decoded.
+            if self.is_image(attachment) {
+                if let Some(image) = self.attachment_images.get(&attachment.id) {
+                    let texture = ui.ctx().load_texture_cached(
+                        format!("attachment-{}", attachment.id),
+                        egui::Id::unique(attachment.id),
+                        image.clone(),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    ui.add(egui::Image::from_texture(&texture).max_size(egui::vec2(240.0, 180.0)));
+                }
+            }
+            // File name, size and a download button.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&attachment.filename).small());
+                ui.label(
+                    RichText::new(format!("({})", format_size(attachment.size)))
+                        .small()
+                        .weak(),
+                );
+                if ui.small_button("Download").clicked() {
+                    self.download_attachment(attachment);
+                }
+            });
+        }
+    }
+
+    /// Open a native save dialog and download the attachment to the chosen
+    /// path. The bytes are fetched by the background task with the caller's
+    /// token, so only a member who can view the message can save it.
+    fn download_attachment(&mut self, attachment: &Attachment) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&attachment.filename)
+            .save_file()
+        else {
+            return;
+        };
+        self.net.send(Command::DownloadAttachment {
+            id: attachment.id,
+            filename: attachment.filename.clone(),
+            path,
+        });
+    }
+
+    /// A forum channel: the post list with its "New post" form, or one post.
+    fn ui_forum(&mut self, ui: &mut Ui) {
+        let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
+            return;
+        };
+
+        if let Some(post) = self.open_post.clone() {
+            if ui.add(Button::text("Back to posts")).clicked() {
+                self.open_post = None;
+                return;
+            }
+            scroll_area(ui.ctx())
+                .id_salt(post.id)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&post.title).heading());
+                    ui.label(RichText::new(post_byline(&post)).small().weak());
+                    ui.add_space(8.0);
+                    ui.label(&post.content);
+                });
+            return;
+        }
+
+        if let Some((title, content)) = &mut self.post_draft {
+            ui.add(TextField::new(title, "Title"));
+            ui.add_space(4.0);
+            ui.add(TextField::new(content, "Text").multiline(4));
+            ui.add_space(4.0);
+            let ready = !self.posting && !title.trim().is_empty() && !content.trim().is_empty();
+            let (mut publish, mut cancel) = (false, false);
+            ui.horizontal(|ui| {
+                publish = ui.add_enabled(ready, Button::filled("Publish")).clicked();
+                cancel = ui.add(Button::text("Cancel")).clicked();
+            });
+            if publish {
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::CreatePost {
+                        server_id: server.id,
+                        channel_id,
+                        title: title.clone(),
+                        content: content.clone(),
+                    });
+                    self.posting = true;
+                }
+            }
+            if cancel {
+                self.post_draft = None;
+            }
+            ui.separator();
+        } else if ui.add(Button::filled("New post")).clicked() {
+            self.post_draft = Some(Default::default());
+        }
+        ui.add_space(6.0);
+
+        let mut open = None;
+        scroll_area(ui.ctx())
+            .id_salt(channel_id)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.posts.is_empty() {
+                    ui.label(RichText::new("No posts yet.").weak());
+                }
+                for post in &self.posts {
+                    let row = egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(&post.title).strong().size(16.0))
+                                .selectable(false)
+                                .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(post_byline(post)).small().weak())
+                                .selectable(false),
+                        );
+                    });
+                    if row
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open = Some(post.clone());
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        if open.is_some() {
+            self.open_post = open;
+        }
     }
 
     fn ui_message(&mut self, ui: &mut Ui, message: &Message, me: Option<Uuid>) {
@@ -1513,6 +2319,17 @@ impl App {
                                 .color(colors.on_surface_muted),
                         );
                     }
+                    // A copy of an announcement shows where it came from.
+                    if let Some(source) = &message.forwarded_from {
+                        ui.label(
+                            RichText::new(format!(
+                                "\u{21B3} forwarded from {} / #{}",
+                                source.server_name, source.channel_name
+                            ))
+                            .small()
+                            .color(colors.on_surface_muted),
+                        );
+                    }
                     ui.label(
                         RichText::new(format_time(message.created_at))
                             .small()
@@ -1522,6 +2339,10 @@ impl App {
                 // Plain text only: user content is never interpreted as markup
                 // or script.
                 ui.add(egui::Label::new(RichText::new(&message.content)).wrap());
+
+                // Files attached to this message: image previews inline and a
+                // download chip for every file.
+                self.ui_attachments(ui, message);
 
                 // Emoji reactions: each shows its emoji and count; the viewer's
                 // own are highlighted. Clicking one toggles the reaction.
@@ -1591,6 +2412,12 @@ impl App {
         // Remember where this message was drawn so a reply quote can jump to it.
         self.message_rects
             .insert(message.id, response.response.rect);
+        // Highlight the message a search jump landed on, so the user can find
+        // it among the others.
+        if self.scroll_to_message == Some(message.id) {
+            ui.painter()
+                .rect_filled(response.response.rect, 6.0, HIGHLIGHT);
+        }
         ui.add_space(8.0);
     }
 
@@ -1915,6 +2742,119 @@ impl App {
         });
     }
 
+    // -- server settings --------------------------------------------------
+
+    /// The server-settings screen: the verification level new members must
+    /// meet before they may post. Only the owner (or a member holding
+    /// MANAGE_SERVER) may change it, and the screen gates that so the 403 the
+    /// server returns stays out of the interface.
+    fn ui_server_settings(&mut self, ui: &mut Ui) {
+        let Some(server) = self.current_server.clone() else {
+            self.back_to_chat();
+            return;
+        };
+        // The caller may have lost MANAGE_SERVER through a live change.
+        if !self.can_manage_server() {
+            self.back_to_chat();
+            return;
+        }
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Server Settings").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(RichText::new(server.name.clone()).small().weak());
+        ui.separator();
+        ui.add_space(6.0);
+
+        ui.label(RichText::new("Verification").heading().size(16.0));
+        ui.label(
+            RichText::new(
+                "The level new members must meet before they may post in this server. \
+                 The owner and members who hold a role are always exempt.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(8.0);
+
+        let levels = [
+            (VerificationLevel::None, "None — anyone may post"),
+            (
+                VerificationLevel::AccountAge,
+                "Account age — accounts must be at least this old",
+            ),
+            (
+                VerificationLevel::Membership,
+                "Membership — members must have been here for at least this long",
+            ),
+        ];
+        for (level, label) in levels {
+            if ui
+                .radio(self.settings_level == level, RichText::new(label))
+                .clicked()
+            {
+                self.settings_level = level;
+            }
+        }
+
+        if self.settings_level != VerificationLevel::None {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Minimum duration:").strong());
+                ui.add(TextField::new(&mut self.settings_duration, "").hint("seconds"));
+            });
+            // Show the parsed duration in human form, so the owner sees what
+            // they typed.
+            if let Ok(secs) = self.settings_duration.trim().parse::<i64>() {
+                if secs > 0 {
+                    ui.label(
+                        RichText::new(format!("That is {}.", format_duration(secs)))
+                            .small()
+                            .weak(),
+                    );
+                }
+            }
+        }
+
+        ui.add_space(12.0);
+        // Nothing to save while the form matches the server's current state.
+        let unchanged = self.settings_level == server.verification_level
+            && (self.settings_level == VerificationLevel::None
+                || self.settings_duration.trim().parse::<i64>().ok()
+                    == Some(server.verification_duration_secs));
+        if ui
+            .add_enabled(!unchanged, Button::filled("Save"))
+            .on_hover_text(if unchanged {
+                "Nothing has changed"
+            } else {
+                "Apply the verification level to this server"
+            })
+            .clicked()
+        {
+            let duration_secs = if self.settings_level == VerificationLevel::None {
+                0
+            } else {
+                self.settings_duration.trim().parse::<i64>().unwrap_or(0)
+            };
+            if self.settings_level != VerificationLevel::None && duration_secs <= 0 {
+                self.toasts
+                    .add(Toast::new("Enter a duration in seconds greater than 0."));
+            } else {
+                self.net.send(Command::UpdateVerification {
+                    server_id: server.id,
+                    level: self.settings_level,
+                    duration_secs,
+                });
+                self.toasts.add(Toast::new("Verification level updated."));
+            }
+        }
+    }
+
     // -- scheduled events -------------------------------------------------
 
     /// The scheduled-events screen: the server's upcoming events, soonest
@@ -2138,6 +3078,137 @@ impl App {
         }
     }
 
+    // -- message search ---------------------------------------------------
+
+    /// The message-search screen: a search box and the matching messages the
+    /// caller may see, across channels and direct messages. Clicking a result
+    /// opens it in context. The server filters results by permission, so only
+    /// messages the caller may view ever appear (NFR-2).
+    fn ui_search(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Search").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new("Search the messages you can see, across channels and direct messages.")
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        // The search box. Enter or the button runs the search.
+        let mut run = false;
+        ui.horizontal(|ui| {
+            // The Search button is added first so it keeps its width; the
+            // field asks for every pixel that is left and fills the rest.
+            let search_clicked = ui.add(Button::filled("Search")).clicked();
+            let field = TextField::new(&mut self.search_query, "Search messages")
+                .hint("type a word or phrase");
+            let response = ui.add(field);
+            let enter = ctx_input_enter(ui);
+            if (response.has_focus() && enter) || search_clicked {
+                run = true;
+            }
+        });
+        if run {
+            let query = self.search_query.trim().to_string();
+            if !query.is_empty() {
+                self.search_busy = true;
+                self.net.send(Command::SearchMessages { query });
+            }
+        }
+        ui.add_space(8.0);
+
+        // The results.
+        if self.search_busy {
+            ui.label(RichText::new("Searching…").small().weak());
+            return;
+        }
+        if !self.search_ran {
+            ui.label(
+                RichText::new("Type a word or phrase above to search.")
+                    .small()
+                    .weak(),
+            );
+            return;
+        }
+        if self.search_results.is_empty() {
+            ui.label(RichText::new("No messages found.").small().weak());
+            return;
+        }
+
+        // Snapshot the results so the jump can borrow `self` mutably.
+        let results = self.search_results.clone();
+        let mut clicked: Option<SearchHit> = None;
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            for hit in &results {
+                let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+                let place = match &hit.place {
+                    SearchPlace::Channel {
+                        channel_name,
+                        server_name,
+                        ..
+                    } => format!("#{} · {}", channel_name, server_name),
+                    SearchPlace::Dm { with_username, .. } => {
+                        format!("DM with {}", with_username)
+                    }
+                };
+                let frame = egui::Frame::default()
+                    .fill(colors.surface)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8));
+                let frame_response = frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&hit.author_name).strong());
+                        ui.label(RichText::new(&place).small().weak());
+                        ui.label(
+                            RichText::new(format_local_time(hit.created_at))
+                                .small()
+                                .weak(),
+                        );
+                    });
+                    ui.add(egui::Label::new(RichText::new(quote_excerpt(&hit.content))).wrap());
+                });
+                // Make the whole card clickable: open the message in context.
+                // The id must be unique per hit: `hit.id` is a per-table
+                // message id, so a channel message and a DM message can share
+                // the same number. Including the place keeps the two apart,
+                // or egui would treat the second card as the first.
+                let place_key = match &hit.place {
+                    SearchPlace::Channel { channel_id, .. } => format!("c{channel_id}"),
+                    SearchPlace::Dm {
+                        conversation_id, ..
+                    } => format!("d{conversation_id}"),
+                };
+                let click = ui.interact(
+                    frame_response.response.rect,
+                    ui.scope_id().with((hit.id, place_key)),
+                    Sense::click(),
+                );
+                if click.hovered() {
+                    ui.painter().rect_stroke(
+                        frame_response.response.rect,
+                        6.0,
+                        egui::Stroke::new(1.0, BRAND),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if click.clicked() {
+                    clicked = Some(hit.clone());
+                }
+                ui.add_space(6.0);
+            }
+        });
+        if let Some(hit) = clicked {
+            self.jump_to_hit(hit);
+        }
+    }
+
     // -- dialogs ----------------------------------------------------------
 
     fn ui_dialogs(&mut self, ui: &mut Ui) {
@@ -2259,7 +3330,9 @@ impl App {
             }
         }
 
-        // Create a channel.
+        // Create a channel. The kind decides who may post into it: an
+        // announcement channel is read by everyone with access but posted in
+        // only by roles holding Post Announcements.
         let mut channel = self.show_create_channel;
         let chosen = Dialog::new(&mut channel, "Create a channel")
             .action("Create", ())
@@ -2269,6 +3342,45 @@ impl App {
                     TextField::new(&mut self.create_channel_name, "Channel name")
                         .hint("game-strategy"),
                 );
+                ui.add_space(4.0);
+                let kinds = [
+                    (ChannelKind::Text, "Text channel"),
+                    (ChannelKind::Announcement, "Announcement channel"),
+                    (ChannelKind::Forum, "Forum channel"),
+                ];
+                let mut kind = self.create_channel_kind;
+                egui::ComboBox::from_id_salt("create_channel_kind")
+                    .selected_text(
+                        kinds
+                            .iter()
+                            .find(|(k, _)| *k == kind)
+                            .map(|(_, label)| *label)
+                            .unwrap_or("Text channel"),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (k, label) in kinds {
+                            if ui.selectable_label(kind == k, label).clicked() {
+                                kind = k;
+                            }
+                        }
+                    });
+                self.create_channel_kind = kind;
+                if kind == ChannelKind::Forum {
+                    ui.label(
+                        RichText::new("Members create titled posts instead of chatting.")
+                            .small()
+                            .weak(),
+                    );
+                }
+                if kind == ChannelKind::Announcement {
+                    ui.label(
+                        RichText::new(
+                            "Only roles with Post Announcements post here; everyone else reads.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
             });
         self.show_create_channel = channel;
         if chosen.is_some() {
@@ -2278,8 +3390,168 @@ impl App {
                     self.net.send(Command::CreateChannel {
                         server_id: server.id,
                         name,
+                        kind: self.create_channel_kind,
                     });
                 }
+            }
+        }
+
+        // Follow an announcement channel: pick the server and channel the new
+        // announcements are copied into, and stop existing copies.
+        let mut follow_action: Option<(Command, Uuid)> = None;
+        if let Some(editor) = self.follow_editor.clone() {
+            let mut open = true;
+            let source_name = self
+                .channels
+                .iter()
+                .find(|c| c.id == editor.source_channel_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "this channel".to_string());
+            // The servers the caller can copy into: every server they are in
+            // except the source one. The server still checks that the caller
+            // manages the target server.
+            let servers = self.servers.clone();
+            let mut follow = false;
+            let mut unfollow: Option<(Uuid, Uuid)> = None;
+            let mut load_channels: Option<Uuid> = None;
+            let follows = self.follows.clone();
+            let chosen = Dialog::new(&mut open, "Follow announcements")
+                .message(format!(
+                    "New announcements from #{source_name} are copied into the channel you pick, \
+                     marked with where they came from."
+                ))
+                .action("Follow", ())
+                .cancel("Close")
+                .show_with(ui, |ui| {
+                    ui.set_width(320.0);
+                    ui.label(RichText::new("Copy into:").strong());
+                    for server in &servers {
+                        if server.id == editor.source_server_id {
+                            continue;
+                        }
+                        let picked = editor.target_server_id == server.id;
+                        if ui
+                            .selectable_label(picked, server.name.clone())
+                            .on_hover_text("Copy new announcements into this server")
+                            .clicked()
+                        {
+                            if let Some(e) = self.follow_editor.as_mut() {
+                                e.target_server_id = server.id;
+                                // A new server means a new channel pick.
+                                e.target_channel_id = Uuid::nil();
+                            }
+                            // Load the server's channels once, for the picker.
+                            if !self
+                                .follow_target_channels
+                                .iter()
+                                .any(|(id, _)| *id == server.id)
+                            {
+                                load_channels = Some(server.id);
+                            }
+                        }
+                    }
+                    // The channels of the picked server, once loaded.
+                    if editor.target_server_id != Uuid::nil()
+                        && editor.target_server_id != editor.source_server_id
+                    {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Channel:").strong());
+                        let cached = self
+                            .follow_target_channels
+                            .iter()
+                            .find(|(id, _)| *id == editor.target_server_id)
+                            .map(|(_, channels)| channels.clone());
+                        match cached {
+                            Some(channels) => {
+                                for channel in
+                                    channels.iter().filter(|c| c.kind != ChannelKind::Forum)
+                                {
+                                    let picked = editor.target_channel_id == channel.id;
+                                    let label =
+                                        format!("{}{}", channel_marker(channel.kind), channel.name);
+                                    if ui
+                                        .selectable_label(picked, label)
+                                        .on_hover_text("Copy new announcements here")
+                                        .clicked()
+                                    {
+                                        if let Some(e) = self.follow_editor.as_mut() {
+                                            e.target_channel_id = channel.id;
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                ui.label(RichText::new("Loading channels...").weak());
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if follows.is_empty() {
+                        ui.label(RichText::new("Not followed anywhere yet.").weak());
+                    } else {
+                        ui.label(RichText::new("Followed into:").strong());
+                        for f in &follows {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{} / {}",
+                                    f.target_server_name, f.target_channel_name
+                                ));
+                                if ui
+                                    .small_button(
+                                        RichText::new("Stop")
+                                            .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                                    )
+                                    .on_hover_text("Stop copying announcements here")
+                                    .clicked()
+                                {
+                                    unfollow = Some((f.target_server_id, f.target_channel_id));
+                                }
+                            });
+                        }
+                    }
+                });
+            if chosen.is_some() {
+                follow = true;
+            } else if !open {
+                self.follow_editor = None;
+            }
+            if let Some(server_id) = load_channels {
+                self.net.send(Command::LoadServerChannels { server_id });
+            }
+            if follow {
+                if editor.target_channel_id == Uuid::nil() {
+                    self.toasts
+                        .add(Toast::new("Pick a channel to copy announcements into."));
+                } else {
+                    follow_action = Some((
+                        Command::FollowChannel {
+                            source_server_id: editor.source_server_id,
+                            source_channel_id: editor.source_channel_id,
+                            target_server_id: editor.target_server_id,
+                            target_channel_id: editor.target_channel_id,
+                        },
+                        editor.target_channel_id,
+                    ));
+                }
+            }
+            if let Some((server_id, channel_id)) = unfollow {
+                follow_action = Some((
+                    Command::UnfollowChannel {
+                        source_server_id: editor.source_server_id,
+                        source_channel_id: editor.source_channel_id,
+                        target_server_id: server_id,
+                        target_channel_id: channel_id,
+                    },
+                    channel_id,
+                ));
+            }
+        }
+        if let Some((command, target)) = follow_action {
+            self.net.send(command);
+            // Keep the dialog open on the same target so the refreshed list
+            // shows the change.
+            if let Some(editor) = self.follow_editor.as_mut() {
+                editor.target_channel_id = target;
             }
         }
 
@@ -2550,11 +3822,31 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     ui.painter().text(
         egui::pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
-        format!("# {}", channel.name),
+        // Announcement channels are marked so members can tell them apart at
+        // a glance: only permitted roles post into them.
+        format!("{} {}", channel_marker(channel.kind), channel.name),
         FontId::new(15.0, egui::FontFamily::Proportional),
         text_color,
     );
     response.clicked()
+}
+
+/// The sign shown before a channel's name, telling the kinds apart.
+fn channel_marker(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Text => "#",
+        ChannelKind::Announcement => "\u{1f4e2}",
+        ChannelKind::Forum => "\u{1f4ac}",
+    }
+}
+
+/// Who wrote a forum post, and when.
+fn post_byline(post: &ForumPost) -> String {
+    format!(
+        "{} \u{00b7} {}",
+        post.author_name,
+        format_local_time(post.created_at)
+    )
 }
 
 /// What the user asked the role screen to do, collected during drawing and
@@ -2739,6 +4031,23 @@ fn format_time(ms: i64) -> String {
     match Local.timestamp_millis_opt(ms) {
         chrono::LocalResult::Single(dt) => dt.format("%H:%M").to_string(),
         _ => String::new(),
+    }
+}
+
+/// Format a byte count as a short, human-readable size, e.g. "1.4 MB".
+fn format_size(bytes: i64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let bytes = bytes.max(0) as f64;
+    let mut value = bytes;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 

@@ -161,6 +161,28 @@ CARBONIS_URL=http://localhost:8080 CARBONIS_BOT_TOKEN=<bot-token> \
 It connects over the WebSocket, and replies `echo: <content>` to every
 message it receives in channels where its roles allow posting.
 
+## Announcement channels
+
+A channel can be of kind `text` (the default) or `announcement`. An
+announcement channel is read by everyone with access to the server, but only
+roles holding the **Post Announcements** permission may post into it; a direct
+API post by anyone else is refused with 403.
+
+A manager of another server may **follow** an announcement channel, so new
+announcements are copied into a channel of their server, marked with the
+server and channel they came from. The copy is delivered live to the target
+server's members like any other message.
+
+| Method | Path | Who | What it does |
+| ------ | ---- | --- | ------------ |
+| POST | `/api/servers/{id}/channels` | a member | Create a channel; `{"name": "...", "kind": "announcement"}` |
+| POST | `/api/servers/{source_server}/channels/{source_channel}/follow` | a manager of the target server with access to the source | Follow: `{"server_id": "...", "channel_id": "..."}` |
+| GET | `/api/servers/{source_server}/channels/{source_channel}/follows` | anyone who can read the source | List the channels it is followed into |
+| DELETE | `/api/servers/{source_server}/channels/{source_channel}/follow/{target_server}/{target_channel}` | the manager who followed | Stop the copies |
+
+Copies keep their source even if the announcement channel is later deleted:
+the source is stored on the copy itself.
+
 ## Test
 
 ```sh
@@ -175,6 +197,10 @@ restart, and the security guarantees (non-members refused, WebSocket auth,
 argon2-hashed passwords, verbatim message content). `server/tests/bots.rs`
 covers the Developer API: bot creation, adding a bot to a server, the bot
 receiving and replying to messages, role limits, and token reset.
+`server/tests/announcements.rs` covers announcement channels: creating one,
+only Post Announcements roles posting while everyone reads, following from
+another server, the copy arriving with its source (live and in history), and
+unfollowing.
 
 ## Lint
 
@@ -204,3 +230,17 @@ platform-independent Rust and should build on Windows unchanged.
 - Bot tokens are 256-bit random secrets; a bot's password is stored as an
   argon2id hash like every other user's. Resetting a bot's token invalidates
   the old one everywhere at once, live connections included.
+## Forum channels
+
+A channel of kind `forum` holds titled posts instead of chat. Creating a post
+needs **Post Message** and passes the same timeout, verification and AutoMod
+checks as a message; listing and reading need **View Channel**. Messages,
+webhooks and announcement follows cannot target a forum.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/servers/{id}/channels/{channel_id}/posts` | Create a post; `{"title": "...", "content": "..."}` (title up to 100, text up to 2000 characters) |
+| GET | `/api/servers/{id}/channels/{channel_id}/posts` | List posts, newest first |
+| GET | `/api/servers/{id}/channels/{channel_id}/posts/{post_id}` | Read one post |
+
+`server/tests/forum.rs` covers them.

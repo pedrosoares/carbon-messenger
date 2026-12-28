@@ -6,16 +6,17 @@ use std::collections::HashMap;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, patch, post, put},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use carbonis_protocol::{
-    AuthResponse, Channel, ChannelKind, Conversation, ConversationMessage,
-    ConversationMessagesResponse, CreateChannelRequest, CreateEventRequest, CreateRoleRequest,
-    CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
-    Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
-    SendMessageRequest, Server, ServerDetail, SetInterestRequest, SetMemberRolesRequest,
-    StartDmRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    AddConversationMemberRequest, AuthResponse, Channel, ChannelKind, Conversation,
+    ConversationMember, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
+    CreateEventRequest, CreateGroupRequest, CreateRoleRequest, CreateServerRequest, Invite,
+    LoginRequest, Member, MemberTimeout, Message, MessagesResponse, Permissions, Reaction,
+    RegisterRequest, ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server,
+    ServerDetail, SetInterestRequest, SetMemberRolesRequest, StartDmRequest, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, User,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -25,6 +26,7 @@ use crate::{
     error::{AppError, Result},
     permissions::{self, Action},
     state::AppState,
+    uploads::{download_attachment, upload_attachment},
     ws,
 };
 
@@ -34,6 +36,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route("/api/search", get(search_messages))
         .route("/api/servers", post(create_server).get(list_servers))
         .route("/api/servers/{id}", get(server_detail))
         .route("/api/servers/{id}/channels", post(create_channel))
@@ -41,6 +44,16 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/channels/{channel_id}/messages",
             get(list_messages).post(send_message),
         )
+        // File attachments (ticket #21). Upload is multipart and carries a
+        // raised body limit so the configured per-file size limit — not axum's
+        // default 2 MiB — is what rejects an oversized file.
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/attachments",
+            post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::uploads::upload_body_limit(state.max_upload_bytes),
+            )),
+        )
+        .route("/api/attachments/{attachment_id}", get(download_attachment))
         .route(
             "/api/servers/{id}/channels/{channel_id}/messages/{message_id}/reactions/{emoji}",
             put(add_reaction).delete(remove_reaction),
@@ -71,18 +84,39 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/members/{user_id}/timeout",
             post(timeout_member).delete(remove_timeout),
         )
+        .route("/api/servers/{id}/bans", get(list_bans))
+        .route(
+            "/api/servers/{id}/bans/{user_id}",
+            post(ban_member).delete(unban_member),
+        )
         .route("/api/invites/{code}", get(invite_preview))
         .route("/api/invites/{code}/join", post(join_by_invite))
         .route("/api/conversations/dm", post(start_dm))
+        .route("/api/conversations/group", post(create_group))
         .route("/api/conversations", get(list_conversations))
         .route(
             "/api/conversations/{id}/messages",
             get(list_conversation_messages).post(send_conversation_message),
         )
+        .route(
+            "/api/conversations/{id}/members",
+            get(list_conversation_members).post(add_conversation_member),
+        )
+        .route(
+            "/api/conversations/{id}/members/me",
+            delete(leave_conversation),
+        )
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
+        .merge(crate::announcements::router(state.clone()))
+        .merge(crate::forum::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
+<<<<<<< HEAD
         .merge(crate::activities::router(state.clone()))
+=======
+        .merge(crate::automod::router(state.clone()))
+        .merge(crate::verification::router(state.clone()))
+>>>>>>> 6194e4c0acb42185d698a40d6b9eab823bb84384
         .merge(crate::webhooks::router(state))
 }
 
@@ -105,12 +139,17 @@ pub(crate) fn uuid_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Uui
         .map_err(|_| AppError::Internal(sqlx::Error::Protocol(format!("bad uuid in {column}"))))
 }
 
-fn row_to_server(row: &sqlx::sqlite::SqliteRow) -> Result<Server> {
+pub(crate) fn row_to_server(row: &sqlx::sqlite::SqliteRow) -> Result<Server> {
     Ok(Server {
         id: uuid_of(row, "id")?,
         name: row.try_get("name").map_err(AppError::Internal)?,
         owner_id: uuid_of(row, "owner_id")?,
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+        verification_level: crate::verification::parse_level(
+            &row.try_get::<String, _>("verification_level")
+                .unwrap_or_default(),
+        ),
+        verification_duration_secs: row.try_get("verification_duration_secs").unwrap_or(0),
     })
 }
 
@@ -122,6 +161,8 @@ fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> Result<Channel> {
         name: row.try_get("name").map_err(AppError::Internal)?,
         kind: match kind.as_str() {
             "text" => ChannelKind::Text,
+            "announcement" => ChannelKind::Announcement,
+            "forum" => ChannelKind::Forum,
             other => {
                 return Err(AppError::Internal(sqlx::Error::Protocol(format!(
                     "unknown channel kind {other}"
@@ -173,6 +214,31 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
         }),
         None => None,
     };
+    // The source of a copied announcement, when this message is a copy made by
+    // following an announcement channel. The four columns are NULL on ordinary
+    // messages, so `forwarded_from` is `None` there.
+    let forwarded_from = match (
+        row.try_get::<Option<String>, _>("forwarded_server_id")
+            .ok()
+            .flatten(),
+        row.try_get::<Option<String>, _>("forwarded_channel_id")
+            .ok()
+            .flatten(),
+    ) {
+        (Some(server_id), Some(channel_id)) => Some(carbonis_protocol::ForwardedSource {
+            server_id: Uuid::parse_str(&server_id)
+                .map_err(|_| AppError::Internal(sqlx::Error::Protocol("bad uuid".into())))?,
+            server_name: row
+                .try_get("forwarded_server_name")
+                .map_err(AppError::Internal)?,
+            channel_id: Uuid::parse_str(&channel_id)
+                .map_err(|_| AppError::Internal(sqlx::Error::Protocol("bad uuid".into())))?,
+            channel_name: row
+                .try_get("forwarded_channel_name")
+                .map_err(AppError::Internal)?,
+        }),
+        _ => None,
+    };
     Ok(Message {
         id: row.try_get("id").map_err(AppError::Internal)?,
         channel_id: uuid_of(row, "channel_id")?,
@@ -183,6 +249,10 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
         reply_to: reply,
         reactions: Vec::new(),
         via_webhook: row.try_get("via_webhook").map_err(AppError::Internal)?,
+        forwarded_from,
+        // Attachments are loaded separately and attached in place by
+        // `attach_attachments`; a bare row starts with none.
+        attachments: Vec::new(),
     })
 }
 
@@ -441,6 +511,8 @@ async fn create_server(
         name,
         owner_id: user.id,
         created_at: now,
+        verification_level: carbonis_protocol::VerificationLevel::None,
+        verification_duration_secs: 0,
     };
     state
         .hub
@@ -456,7 +528,8 @@ async fn create_server(
 
 async fn list_servers(State(state): State<AppState>, user: AuthUser) -> Result<Json<Vec<Server>>> {
     let rows = sqlx::query(
-        "SELECT s.id, s.name, s.owner_id, s.created_at FROM servers s
+        "SELECT s.id, s.name, s.owner_id, s.created_at, s.verification_level, s.verification_duration_secs
+         FROM servers s
          JOIN server_members m ON m.server_id = s.id
          WHERE m.user_id = ?
          ORDER BY s.created_at",
@@ -479,11 +552,14 @@ async fn server_detail(
     let server_id = parse_uuid(&id)?;
     permissions::check(&state, user.id, Action::ViewServer, server_id, None).await?;
 
-    let row = sqlx::query("SELECT id, name, owner_id, created_at FROM servers WHERE id = ?")
-        .bind(server_id.to_string())
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let row = sqlx::query(
+        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
+         FROM servers WHERE id = ?",
+    )
+    .bind(server_id.to_string())
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
     let server = row_to_server(&row)?;
 
     let channel_rows = sqlx::query(
@@ -549,6 +625,8 @@ async fn create_channel(
         .bind(&channel.name)
         .bind(match kind {
             ChannelKind::Text => "text",
+            ChannelKind::Announcement => "announcement",
+            ChannelKind::Forum => "forum",
         })
         .bind(channel.position)
         .bind(channel.created_at)
@@ -581,6 +659,9 @@ pub struct MessagesQuery {
     /// Return messages with id strictly greater than this, oldest first
     /// (for catching up after a drop). Mutually exclusive with `before`.
     pub since: Option<i64>,
+    /// Centre the window on this message id (for jumping to a search result).
+    /// Mutually exclusive with `before` and `since`.
+    pub around: Option<i64>,
     pub limit: Option<i64>,
 }
 
@@ -595,7 +676,9 @@ const MESSAGE_SELECT: &str = "SELECT m.id, m.channel_id, m.author_id, m.content,
                m.webhook_id IS NOT NULL AS via_webhook,
                m.reply_to AS reply_to,
                pu.username AS parent_author_name,
-               pc.content AS parent_content
+               pc.content AS parent_content,
+               m.forwarded_server_id, m.forwarded_server_name,
+               m.forwarded_channel_id, m.forwarded_channel_name
         FROM messages m
         JOIN users u ON u.id = m.author_id
         LEFT JOIN messages pc ON pc.id = m.reply_to
@@ -624,7 +707,7 @@ async fn list_messages(
     if let Some(since) = query.since {
         let rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.id > ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id > ?
              ORDER BY m.id ASC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -637,16 +720,63 @@ async fn list_messages(
             messages.push(row_to_message(row)?);
         }
         attach_reactions(&state, &mut messages).await?;
+        attach_attachments(&state, &mut messages).await?;
         return Ok(Json(MessagesResponse {
             messages,
             has_more: false,
         }));
     }
 
+    // Jump mode: a window of messages centred on `around`, oldest first, so a
+    // search result can be opened in context even when it is far older than
+    // the latest page. `has_more` reports whether older messages exist before
+    // the window, which drives the "Load older messages" button.
+    if let Some(around) = query.around {
+        let limit = query.limit.unwrap_or(50).clamp(1, 100);
+        let half = limit / 2;
+        // The target and everything before it, newest first, then reversed.
+        let before_rows = sqlx::query(&format!(
+            "{MESSAGE_SELECT}
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id <= ?
+             ORDER BY m.id DESC LIMIT ?",
+        ))
+        .bind(channel_id.to_string())
+        .bind(around)
+        .bind(half + 1)
+        .fetch_all(&state.db)
+        .await?;
+        let has_more = before_rows.len() as i64 > half;
+        let mut messages: Vec<Message> = before_rows
+            .iter()
+            .take(half as usize)
+            .map(row_to_message)
+            .collect::<Result<_>>()?;
+        messages.reverse(); // oldest first
+                            // Everything after the target, oldest first.
+        let after_rows = sqlx::query(&format!(
+            "{MESSAGE_SELECT}
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id > ?
+             ORDER BY m.id ASC LIMIT ?",
+        ))
+        .bind(channel_id.to_string())
+        .bind(around)
+        .bind(limit - half)
+        .fetch_all(&state.db)
+        .await?;
+        let after: Vec<Message> = after_rows
+            .iter()
+            .map(row_to_message)
+            .collect::<Result<_>>()?;
+        messages.extend(after);
+        attach_reactions(&state, &mut messages).await?;
+        attach_attachments(&state, &mut messages).await?;
+        return Ok(Json(MessagesResponse { messages, has_more }));
+    }
+
     let rows = if let Some(before) = query.before {
         sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.id < ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id < ?
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -657,7 +787,7 @@ async fn list_messages(
     } else {
         sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -674,6 +804,7 @@ async fn list_messages(
         .collect::<Result<_>>()?;
     messages.reverse(); // oldest first
     attach_reactions(&state, &mut messages).await?;
+    attach_attachments(&state, &mut messages).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 
@@ -687,16 +818,32 @@ async fn send_message(
 ) -> Result<(StatusCode, Json<Message>)> {
     let server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
-    permissions::check(
-        &state,
-        user.id,
-        Action::PostMessage,
-        server_id,
-        Some(channel_id),
-    )
-    .await?;
+    // An announcement channel only accepts posts from roles holding the Post
+    // Announcements permission; an ordinary channel accepts Post Message. The
+    // kind is read here so the right permission is checked; a channel that
+    // does not exist falls through to the ordinary check, which refuses it.
+    let channel_kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM channels WHERE id = ? AND server_id = ?")
+            .bind(channel_id.to_string())
+            .bind(server_id.to_string())
+            .fetch_optional(&state.db)
+            .await?;
+    let action = match channel_kind.as_deref() {
+        Some("announcement") => Action::PostAnnouncement,
+        _ => Action::PostMessage,
+    };
+    permissions::check(&state, user.id, action, server_id, Some(channel_id)).await?;
+    // A forum channel only takes titled posts (see `crate::forum`).
+    if channel_kind.as_deref() == Some("forum") {
+        return Err(AppError::BadRequest(
+            "this is a forum channel: create a post instead".into(),
+        ));
+    }
     // A timed-out member can read but cannot post (ticket #7).
     permissions::require_not_timed_out(&state, user.id, server_id).await?;
+    // A member who does not meet the server's verification level cannot post
+    // (ticket #31). Enforced here so a direct API call cannot bypass it.
+    crate::verification::check_can_post(&state, server_id, user.id).await?;
 
     let content = body.content.trim();
     if content.is_empty() || content.len() > MAX_MESSAGE_LEN {
@@ -705,6 +852,10 @@ async fn send_message(
             MAX_MESSAGE_LEN
         )));
     }
+
+    // AutoMod filters (ticket #13): a matching message is blocked before it is
+    // stored or delivered, and the author is told why.
+    crate::automod::check_message(&state, server_id, user.id, content).await?;
 
     // A reply must quote a message that exists in this same channel. Fetch the
     // parent's author and content in the same query so the quote can be built
@@ -735,6 +886,11 @@ async fn send_message(
     };
 
     let now = now_ms();
+    // The message insert and the attachment linking share one transaction: if
+    // any attachment id is invalid (missing, from another channel, already
+    // attached, or uploaded by someone else) the whole send is rolled back, so
+    // a rejected send never leaves a message in history or half-linked files.
+    let mut tx = state.db.begin().await?;
     let result = sqlx::query(
         "INSERT INTO messages (channel_id, author_id, content, reply_to, created_at) VALUES (?, ?, ?, ?, ?)",
     )
@@ -743,9 +899,23 @@ async fn send_message(
     .bind(content)
     .bind(body.reply_to)
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
     let message_id = result.last_insert_rowid();
+
+    // Link any files the client uploaded for this message. Each id must be an
+    // unattached upload in this channel made by the sender; the linked files
+    // ride along on the message so they appear live for everyone who can see
+    // it.
+    let attachments = crate::uploads::link_attachments(
+        &mut tx,
+        channel_id,
+        message_id,
+        user.id,
+        &body.attachment_ids,
+    )
+    .await?;
+    tx.commit().await?;
 
     let message = Message {
         id: message_id,
@@ -757,6 +927,8 @@ async fn send_message(
         reply_to: reply,
         reactions: Vec::new(),
         via_webhook: false,
+        forwarded_from: None,
+        attachments,
     };
 
     // Live fan-out to every member of the server. Membership was just checked
@@ -774,6 +946,29 @@ async fn send_message(
             },
         )
         .await;
+    // Also push the attachment list explicitly, so connected members see the
+    // files even if they join the message list mid-flight.
+    if !message.attachments.is_empty() {
+        state
+            .hub
+            .send_to_server(
+                server_id,
+                &members,
+                carbonis_protocol::ServerEvent::MessageAttachmentsUpdated {
+                    server_id,
+                    channel_id,
+                    message_id,
+                    attachments: message.attachments.clone(),
+                },
+            )
+            .await;
+    }
+
+    // An announcement posted into an announcement channel is copied into every
+    // channel that follows it, marked with the source it came from.
+    if channel_kind.as_deref() == Some("announcement") {
+        crate::announcements::copy_to_follows(&state, channel_id, &message).await?;
+    }
 
     Ok((StatusCode::CREATED, Json(message)))
 }
@@ -825,6 +1020,22 @@ async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<
     for m in messages.iter_mut() {
         if let Some(reacts) = map.remove(&m.id) {
             m.reactions = reacts;
+        }
+    }
+    Ok(())
+}
+
+/// Load the file attachments for the given messages and attach them in place,
+/// mirroring [`attach_reactions`]. Messages without files keep an empty list.
+async fn attach_attachments(state: &AppState, messages: &mut [Message]) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+    let map = crate::uploads::attachments_for_messages(state, &ids).await?;
+    for m in messages.iter_mut() {
+        if let Some(attachments) = map.get(&m.id) {
+            m.attachments = attachments.clone();
         }
     }
     Ok(())
@@ -1412,6 +1623,141 @@ async fn remove_timeout(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---------------------------------------------------------------------------
+// bans (ticket #23)
+// ---------------------------------------------------------------------------
+
+/// List the members banned from a server.
+async fn list_bans(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<carbonis_protocol::BannedMember>>> {
+    let server_id = parse_uuid(&id)?;
+    permissions::require_ban_permission(&state, user.id, server_id).await?;
+
+    let rows = sqlx::query(
+        "SELECT b.user_id, u.username, b.created_at
+         FROM server_bans b JOIN users u ON u.id = b.user_id
+         WHERE b.server_id = ? ORDER BY b.created_at DESC",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let mut bans = Vec::with_capacity(rows.len());
+    for row in &rows {
+        bans.push(carbonis_protocol::BannedMember {
+            user_id: uuid_of(row, "user_id")?,
+            username: row.try_get("username").map_err(AppError::Internal)?,
+            banned_at: row.try_get("created_at").map_err(AppError::Internal)?,
+        });
+    }
+    Ok(Json(bans))
+}
+
+/// Ban a member: record the ban, remove the membership at once and close the
+/// member's live connections so they stop receiving server events immediately.
+async fn ban_member(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let target_id = parse_uuid(&target_id)?;
+    permissions::require_can_ban(&state, user.id, server_id, target_id).await?;
+
+    // The target must be a member of the server.
+    sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO server_bans (server_id, user_id, actor_id, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (server_id, user_id) DO UPDATE SET
+           actor_id = excluded.actor_id,
+           created_at = excluded.created_at",
+    )
+    .bind(server_id.to_string())
+    .bind(target_id.to_string())
+    .bind(user.id.to_string())
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    // Remove the membership and role assignments: the member is gone at once.
+    sqlx::query("DELETE FROM member_roles WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .execute(&state.db)
+        .await?;
+    sqlx::query("DELETE FROM server_members WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .execute(&state.db)
+        .await?;
+
+    // Stop the banned user's live connections: their sockets stop receiving
+    // server events at once.
+    state.hub.close_user(target_id).await;
+
+    // Tell the remaining members the member was banned.
+    let member_ids = permissions::member_ids(&state, server_id).await;
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &member_ids,
+            carbonis_protocol::ServerEvent::MemberBanned {
+                server_id,
+                user_id: target_id,
+            },
+        )
+        .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Lift a member's ban: they may join again, by any invite.
+async fn unban_member(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let target_id = parse_uuid(&target_id)?;
+    permissions::require_ban_permission(&state, user.id, server_id).await?;
+
+    let result = sqlx::query("DELETE FROM server_bans WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .execute(&state.db)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+
+    // Tell the members the ban was lifted.
+    let member_ids = permissions::member_ids(&state, server_id).await;
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &member_ids,
+            carbonis_protocol::ServerEvent::MemberUnbanned {
+                server_id,
+                user_id: target_id,
+            },
+        )
+        .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Push a role event to every member of the server.
 async fn broadcast_role(state: &AppState, server_id: Uuid, event: carbonis_protocol::ServerEvent) {
     let member_ids = permissions::member_ids(state, server_id).await;
@@ -1500,6 +1846,18 @@ async fn join_by_invite(
     .ok_or(AppError::NotFound)?;
     let server_id = uuid_of(&invite, "server_id")?;
 
+    // A banned user cannot rejoin, not even with a valid invite.
+    let banned: Option<i64> =
+        sqlx::query("SELECT 1 FROM server_bans WHERE server_id = ? AND user_id = ?")
+            .bind(server_id.to_string())
+            .bind(user.id.to_string())
+            .fetch_optional(&state.db)
+            .await?
+            .map(|_| 1);
+    if banned.is_some() {
+        return Err(AppError::Denied("you are banned from this server".into()));
+    }
+
     // Joining is idempotent: re-joining an existing membership is a no-op.
     sqlx::query(
         "INSERT INTO server_members (server_id, user_id, joined_at) VALUES (?, ?, ?)
@@ -1511,10 +1869,13 @@ async fn join_by_invite(
     .execute(&state.db)
     .await?;
 
-    let row = sqlx::query("SELECT id, name, owner_id, created_at FROM servers WHERE id = ?")
-        .bind(server_id.to_string())
-        .fetch_one(&state.db)
-        .await?;
+    let row = sqlx::query(
+        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
+         FROM servers WHERE id = ?",
+    )
+    .bind(server_id.to_string())
+    .fetch_one(&state.db)
+    .await?;
     let server = row_to_server(&row)?;
 
     let channel_rows = sqlx::query(
@@ -1714,7 +2075,8 @@ async fn start_dm(
         Json(Conversation {
             id,
             kind: "dm".into(),
-            recipient: other,
+            name: None,
+            recipient: Some(other),
             created_at,
         }),
     ))
@@ -1724,15 +2086,22 @@ async fn list_conversations(
     State(state): State<AppState>,
     user: AuthUser,
 ) -> Result<Json<Vec<Conversation>>> {
-    // For a DM (exactly two members) the "other" member is the recipient.
+    // For a DM the "other" member is the recipient; groups have no recipient
+    // but carry their name. The subquery picks exactly one other member so a
+    // group yields a single row.
     let rows = sqlx::query(
-        "SELECT c.id AS conversation_id, c.kind, c.created_at,
+        "SELECT c.id AS conversation_id, c.kind, c.name, c.created_at,
                 u.id AS user_id, u.email, u.username, u.created_at AS user_created_at
          FROM conversations c
          JOIN conversation_members me ON me.conversation_id = c.id AND me.user_id = ?
-         JOIN conversation_members other ON other.conversation_id = c.id AND other.user_id <> ?
-         JOIN users u ON u.id = other.user_id
-         WHERE c.kind = 'dm'
+         LEFT JOIN conversation_members other
+           ON other.conversation_id = c.id
+          AND other.user_id = (
+              SELECT cm.user_id FROM conversation_members cm
+              WHERE cm.conversation_id = c.id AND cm.user_id <> ?
+              LIMIT 1
+          )
+         LEFT JOIN users u ON u.id = other.user_id
          ORDER BY c.created_at",
     )
     .bind(user.id.to_string())
@@ -1741,15 +2110,22 @@ async fn list_conversations(
     .await?;
     let mut conversations = Vec::with_capacity(rows.len());
     for row in &rows {
-        conversations.push(Conversation {
-            id: uuid_of(row, "conversation_id")?,
-            kind: row.try_get("kind").map_err(AppError::Internal)?,
-            recipient: User {
+        let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
+        let recipient = if kind == "dm" {
+            Some(User {
                 id: uuid_of(row, "user_id")?,
                 email: row.try_get("email").map_err(AppError::Internal)?,
                 username: row.try_get("username").map_err(AppError::Internal)?,
                 created_at: row.try_get("user_created_at").map_err(AppError::Internal)?,
-            },
+            })
+        } else {
+            None
+        };
+        conversations.push(Conversation {
+            id: uuid_of(row, "conversation_id")?,
+            kind,
+            name: row.try_get("name").map_err(AppError::Internal)?,
+            recipient,
             created_at: row.try_get("created_at").map_err(AppError::Internal)?,
         });
     }
@@ -1892,6 +2268,203 @@ async fn send_conversation_message(
     }
 
     Ok((StatusCode::CREATED, Json(message)))
+}
+
+// ---------------------------------------------------------------------------
+// group chats (ticket #22)
+// ---------------------------------------------------------------------------
+
+/// Create a group chat with two or more other users. Every invited user must
+/// share a server with the creator, the same rule DMs use.
+async fn create_group(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<CreateGroupRequest>,
+) -> Result<(StatusCode, Json<Conversation>)> {
+    let name = match &body.name {
+        Some(raw) => {
+            clean_name(raw).ok_or_else(|| AppError::BadRequest("invalid group name".into()))?
+        }
+        None => "Group".to_string(),
+    };
+
+    // At least two distinct users, none of them the creator.
+    let mut invited: Vec<Uuid> = Vec::new();
+    for id in &body.user_ids {
+        if *id == user.id {
+            return Err(AppError::BadRequest(
+                "cannot add yourself to the group".into(),
+            ));
+        }
+        if !invited.contains(id) {
+            invited.push(*id);
+        }
+    }
+    if invited.len() < 2 {
+        return Err(AppError::BadRequest(
+            "a group needs at least two other users".into(),
+        ));
+    }
+
+    for id in &invited {
+        let exists: Option<i64> = sqlx::query("SELECT 1 FROM users WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&state.db)
+            .await?
+            .map(|_| 1);
+        if exists.is_none() {
+            return Err(AppError::NotFound);
+        }
+        if !share_a_server(&state, user.id, *id).await? {
+            return Err(AppError::Forbidden);
+        }
+    }
+
+    let id = Uuid::new_v4();
+    let now = now_ms();
+    sqlx::query("INSERT INTO conversations (id, kind, name, created_at) VALUES (?, 'group', ?, ?)")
+        .bind(id.to_string())
+        .bind(&name)
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+    for member in std::iter::once(user.id).chain(invited.iter().copied()) {
+        sqlx::query(
+            "INSERT INTO conversation_members (conversation_id, user_id, joined_at) VALUES (?, ?, ?)",
+        )
+        .bind(id.to_string())
+        .bind(member.to_string())
+        .bind(now)
+        .execute(&state.db)
+        .await?;
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(Conversation {
+            id,
+            kind: "group".into(),
+            name: Some(name),
+            recipient: None,
+            created_at: now,
+        }),
+    ))
+}
+
+/// The members of a conversation, oldest join first. Members only.
+async fn list_conversation_members(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ConversationMember>>> {
+    let conversation_id = parse_uuid(&id)?;
+    require_conversation_member(&state, conversation_id, user.id).await?;
+    let rows = sqlx::query(
+        "SELECT cm.user_id, cm.joined_at, u.username
+         FROM conversation_members cm
+         JOIN users u ON u.id = cm.user_id
+         WHERE cm.conversation_id = ?
+         ORDER BY cm.joined_at",
+    )
+    .bind(conversation_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let members = rows
+        .iter()
+        .map(|row| {
+            Ok(ConversationMember {
+                user_id: uuid_of(row, "user_id")?,
+                username: row.try_get("username").map_err(AppError::Internal)?,
+                joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Json(members))
+}
+
+/// Add a user to a group chat. Any member may add; the added user must share
+/// a server with the caller. Adding an existing member is a no-op.
+async fn add_conversation_member(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<AddConversationMemberRequest>,
+) -> Result<(StatusCode, Json<ConversationMember>)> {
+    let conversation_id = parse_uuid(&id)?;
+    require_conversation_member(&state, conversation_id, user.id).await?;
+
+    let kind: String = sqlx::query("SELECT kind FROM conversations WHERE id = ?")
+        .bind(conversation_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .map(|row| row.try_get("kind").unwrap_or_default())
+        .unwrap_or_default();
+    if kind != "group" {
+        return Err(AppError::BadRequest(
+            "cannot add members to a direct message".into(),
+        ));
+    }
+    if body.user_id == user.id {
+        return Err(AppError::BadRequest(
+            "you are already a member of the group".into(),
+        ));
+    }
+
+    let exists: Option<i64> = sqlx::query("SELECT 1 FROM users WHERE id = ?")
+        .bind(body.user_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .map(|_| 1);
+    if exists.is_none() {
+        return Err(AppError::NotFound);
+    }
+    if !share_a_server(&state, user.id, body.user_id).await? {
+        return Err(AppError::Forbidden);
+    }
+
+    let now = now_ms();
+    sqlx::query(
+        "INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, joined_at) VALUES (?, ?, ?)",
+    )
+    .bind(conversation_id.to_string())
+    .bind(body.user_id.to_string())
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    let row = sqlx::query(
+        "SELECT cm.user_id, cm.joined_at, u.username
+         FROM conversation_members cm
+         JOIN users u ON u.id = cm.user_id
+         WHERE cm.conversation_id = ? AND cm.user_id = ?",
+    )
+    .bind(conversation_id.to_string())
+    .bind(body.user_id.to_string())
+    .fetch_one(&state.db)
+    .await?;
+    let member = ConversationMember {
+        user_id: uuid_of(&row, "user_id")?,
+        username: row.try_get("username").map_err(AppError::Internal)?,
+        joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
+    };
+    Ok((StatusCode::CREATED, Json(member)))
+}
+
+/// Leave a conversation. The member stops receiving its messages and can no
+/// longer read or post in it.
+async fn leave_conversation(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let conversation_id = parse_uuid(&id)?;
+    require_conversation_member(&state, conversation_id, user.id).await?;
+    sqlx::query("DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?")
+        .bind(conversation_id.to_string())
+        .bind(user.id.to_string())
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------
@@ -2179,4 +2752,29 @@ fn clean_optional(value: &Option<String>) -> Option<String> {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// search (ticket #6)
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+pub struct SearchQuery {
+    /// The words to look for. Quoted and escaped by the search module, so
+    /// quotes and operators in the input are searched for literally.
+    pub q: String,
+    pub limit: Option<i64>,
+}
+
+/// Full-text search over the messages the caller may see: channels, threads
+/// and DMs. Every hit is permission-filtered on the server (NFR-2).
+async fn search_messages(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Vec<carbonis_protocol::SearchHit>>> {
+    let limit = query.limit.unwrap_or(50);
+    Ok(Json(
+        crate::search::search(&state, user.id, &query.q, limit).await?,
+    ))
 }

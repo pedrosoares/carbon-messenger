@@ -276,7 +276,7 @@ async fn webhook_post(
 ) -> Result<(StatusCode, Json<Message>)> {
     let row = sqlx::query(
         "SELECT w.id, w.channel_id, w.name, w.created_by, w.created_at, w.revoked_at,
-                c.server_id
+                c.server_id, c.kind
          FROM webhooks w JOIN channels c ON c.id = w.channel_id
          WHERE w.token = ?",
     )
@@ -296,6 +296,13 @@ async fn webhook_post(
     let author_id = routes::uuid_of(&row, "created_by")?;
     let webhook_name: String = row.try_get("name").map_err(AppError::Internal)?;
 
+    let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
+    if kind == "forum" {
+        return Err(AppError::BadRequest(
+            "webhooks cannot post into a forum channel".into(),
+        ));
+    }
+
     // The message is attributed to the webhook's creator, so a timed-out
     // creator may not post through their webhook either (NFR-2): every way
     // to speak in a server goes through this check.
@@ -309,6 +316,11 @@ async fn webhook_post(
             routes::MAX_MESSAGE_LEN
         )));
     }
+
+    // AutoMod filters (ticket #13): a webhook post is a way to speak in the
+    // server, so it goes through the same filters as a normal message.
+    crate::automod::check_message(&state, server_id, author_id, content).await?;
+
     let display_name = match body.username.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => {
             if name.len() > MAX_WEBHOOK_NAME_LEN {
@@ -351,6 +363,10 @@ async fn webhook_post(
         reply_to: None,
         reactions: Vec::new(),
         via_webhook: true,
+        // Webhook posts carry text only; files are attached through the
+        // authenticated message-send flow, not webhooks.
+        attachments: Vec::new(),
+        forwarded_from: None,
     };
 
     // Live fan-out to every member of the server, exactly like a normal

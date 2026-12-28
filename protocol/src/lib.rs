@@ -16,6 +16,24 @@ pub struct User {
     pub created_at: i64,
 }
 
+/// The verification level a server requires before new members may post.
+///
+/// The server owner picks one of these in server settings. A member who does
+/// not meet the level is refused when they try to post and is told why; the
+/// server owner and members who hold a role are always exempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationLevel {
+    /// No verification: anyone may post. The default.
+    #[default]
+    None,
+    /// The account must be at least `verification_duration_secs` old.
+    AccountAge,
+    /// The member must have been in the server for at least
+    /// `verification_duration_secs`.
+    Membership,
+}
+
 /// A server, for example one per game.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Server {
@@ -23,13 +41,58 @@ pub struct Server {
     pub name: String,
     pub owner_id: Uuid,
     pub created_at: i64,
+    /// The verification level new members must meet before posting.
+    pub verification_level: VerificationLevel,
+    /// How old the account / membership must be, in seconds, for the chosen
+    /// level. Ignored when [`verification_level`](Self::verification_level)
+    /// is [`VerificationLevel::None`].
+    pub verification_duration_secs: i64,
 }
 
-/// The kind of a channel. Only text channels exist so far.
+/// The kind of a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelKind {
+    /// An ordinary chat channel.
     Text,
+    /// An announcement channel: only roles holding the Post Announcements
+    /// permission post into it, and everyone with access reads it. Other
+    /// servers may follow it, and new announcements are copied into a channel
+    /// of their choosing with the source shown.
+    Announcement,
+    /// A forum channel: members create titled posts instead of chatting.
+    Forum,
+}
+
+/// A titled post in a forum channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumPost {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub author_id: Uuid,
+    pub author_name: String,
+    pub title: String,
+    /// The post's text: the first message of its discussion.
+    pub content: String,
+    /// The id of that message, which is what a search hit points at.
+    pub message_id: i64,
+    pub created_at: i64,
+}
+
+/// Creating a forum post.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateForumPostRequest {
+    /// 1-100 characters.
+    pub title: String,
+    /// 1-2000 characters.
+    pub content: String,
+}
+
+/// The posts of a forum channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForumPostsResponse {
+    /// Newest first.
+    pub posts: Vec<ForumPost>,
 }
 
 /// A channel inside a server.
@@ -67,6 +130,30 @@ pub struct Reaction {
     pub user_ids: Vec<Uuid>,
 }
 
+/// A file attached to a message.
+///
+/// The file itself is stored on the server (self-hosted, no third-party
+/// storage) and is only served to members who can view the message it is
+/// attached to. `content_type` is the MIME type recorded at upload time; the
+/// client uses it to decide whether to show an inline image preview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// The attachment id, which is also the download address's key.
+    pub id: Uuid,
+    /// The message this file is attached to, or `None` while the file has been
+    /// uploaded but not yet sent as part of a message.
+    #[serde(default)]
+    pub message_id: Option<i64>,
+    /// The original file name, as chosen by the uploader.
+    pub filename: String,
+    /// The MIME type recorded at upload time (e.g. `image/png`).
+    pub content_type: String,
+    /// The file size in bytes.
+    pub size: i64,
+    /// Unix milliseconds when the attachment was uploaded.
+    pub created_at: i64,
+}
+
 /// A chat message. `id` is assigned by the server and grows monotonically,
 /// which is what history pagination and catch-up order by.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +173,25 @@ pub struct Message {
     /// member's username.
     #[serde(default)]
     pub via_webhook: bool,
+    /// The announcement this message was copied from, when it is a copy made
+    /// by following an announcement channel. Shows the source of the copy.
+    #[serde(default)]
+    pub forwarded_from: Option<ForwardedSource>,
+    /// Files attached to this message, ordered by upload time. Empty for
+    /// messages posted without attachments.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+/// The source of a copied announcement: the server and channel the original
+/// was posted in. Stored denormalized on the copy, so the copy still shows
+/// where it came from even if the source channel or server is later deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardedSource {
+    pub server_id: Uuid,
+    pub server_name: String,
+    pub channel_id: Uuid,
+    pub channel_name: String,
 }
 
 /// A set of permissions, stored as a bitset. Every permission is one bit;
@@ -132,6 +238,11 @@ impl Permissions {
     pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
     /// Create, view and revoke a channel's incoming webhooks.
     pub const MANAGE_WEBHOOKS: Self = Self(1u64 << 16);
+    /// Post in an announcement channel. Announcement channels are read by
+    /// everyone with access, but only roles holding this permission post.
+    pub const POST_ANNOUNCEMENTS: Self = Self(1u64 << 17);
+    /// Create, edit and delete the server's AutoMod message filters.
+    pub const MANAGE_AUTOMOD: Self = Self(1u64 << 18);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -201,6 +312,8 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::STREAM, "Stream"),
     (Permissions::MANAGE_EVENTS, "Manage Events"),
     (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
+    (Permissions::POST_ANNOUNCEMENTS, "Post Announcements"),
+    (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -215,6 +328,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
 pub const CHANNEL_PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::VIEW_CHANNEL, "View Channel"),
     (Permissions::POST_MESSAGE, "Post Message"),
+    (Permissions::POST_ANNOUNCEMENTS, "Post Announcements"),
     (Permissions::CONNECT, "Connect"),
     (Permissions::SPEAK, "Speak"),
     (Permissions::PRIORITY_SPEAKER, "Priority Speaker"),
@@ -226,6 +340,7 @@ pub const CHANNEL_PERMISSION_BITS: &[(Permissions, &str)] = &[
 pub const CHANNEL_PERMISSIONS: Permissions = Permissions(
     Permissions::VIEW_CHANNEL.bits()
         | Permissions::POST_MESSAGE.bits()
+        | Permissions::POST_ANNOUNCEMENTS.bits()
         | Permissions::CONNECT.bits()
         | Permissions::SPEAK.bits()
         | Permissions::PRIORITY_SPEAKER.bits()
@@ -336,6 +451,39 @@ pub struct Invite {
 pub const INVITE_LINK_PREFIX: &str = "carbonis://join/";
 
 // ---------------------------------------------------------------------------
+// search (ticket #6)
+// ---------------------------------------------------------------------------
+
+/// Where a search hit lives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchPlace {
+    /// A message in a server channel.
+    Channel {
+        server_id: Uuid,
+        server_name: String,
+        channel_id: Uuid,
+        channel_name: String,
+    },
+    /// A message in a DM/group conversation.
+    Dm {
+        conversation_id: Uuid,
+        with_username: String,
+    },
+}
+
+/// One message matching a search query: the author, the content, the time
+/// and the place it was posted in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: i64,
+    pub author_id: Uuid,
+    pub author_name: String,
+    pub content: String,
+    pub created_at: i64,
+    pub place: SearchPlace,
+}
+
+// ---------------------------------------------------------------------------
 // REST payloads
 // ---------------------------------------------------------------------------
 
@@ -364,6 +512,20 @@ pub struct CreateServerRequest {
     pub name: String,
 }
 
+/// The body for changing a server's verification level. The owner (or a
+/// member holding `MANAGE_SERVER`) picks the level new members must meet
+/// before posting. `duration_secs` is required for
+/// [`VerificationLevel::AccountAge`] and [`VerificationLevel::Membership`]
+/// and ignored for [`VerificationLevel::None`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateVerificationRequest {
+    pub level: VerificationLevel,
+    /// How old the account / membership must be, in seconds. Only used when
+    /// `level` is not [`VerificationLevel::None`].
+    #[serde(default)]
+    pub duration_secs: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateChannelRequest {
     pub name: String,
@@ -376,6 +538,12 @@ pub struct SendMessageRequest {
     pub content: String,
     /// The message this one replies to. Must exist in the same channel.
     pub reply_to: Option<i64>,
+    /// Ids of attachments already uploaded to this channel that should be
+    /// attached to the new message. Each must exist, belong to this channel
+    /// and not already be attached to a message. Empty when the message has
+    /// no files.
+    #[serde(default)]
+    pub attachment_ids: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -420,6 +588,92 @@ pub struct MemberTimeout {
     pub expires_at: i64,
 }
 
+/// A member banned from a server: removed, and unable to rejoin by any
+/// invite until the ban is lifted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BannedMember {
+    pub user_id: Uuid,
+    pub username: String,
+    /// Unix milliseconds when the ban was applied.
+    pub banned_at: i64,
+}
+
+/// What an AutoMod rule filters on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoModRuleKind {
+    /// Block messages containing a word or phrase (case-insensitive).
+    BlockedWord,
+    /// Block messages containing links.
+    BlockLinks,
+    /// Limit how many messages a member may post per time window.
+    RateLimit,
+}
+
+/// One automatic message filter of a server.
+///
+/// The server checks every message about to be posted against the server's
+/// rules and blocks a match before it is stored or delivered, telling the
+/// author why. Members holding any role listed in `exempt_role_ids` are not
+/// filtered by this rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoModRule {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub kind: AutoModRuleKind,
+    /// The word or phrase a [`AutoModRuleKind::BlockedWord`] rule matches,
+    /// case-insensitively. `None` for the other kinds.
+    pub pattern: Option<String>,
+    /// Whether the rule is active. A disabled rule is kept but not enforced.
+    pub enabled: bool,
+    /// [`AutoModRuleKind::RateLimit`] only: the maximum number of messages a
+    /// member may post per window. `None` for the other kinds.
+    pub max_messages: Option<i64>,
+    /// [`AutoModRuleKind::RateLimit`] only: the window length in seconds.
+    /// `None` for the other kinds.
+    pub window_secs: Option<i64>,
+    /// Roles whose members are exempt from this rule.
+    pub exempt_role_ids: Vec<Uuid>,
+    pub created_at: i64,
+}
+
+/// The body for creating an AutoMod rule.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateAutoModRuleRequest {
+    pub kind: AutoModRuleKind,
+    /// Required for [`AutoModRuleKind::BlockedWord`]; ignored otherwise.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Required for [`AutoModRuleKind::RateLimit`]; ignored otherwise.
+    #[serde(default)]
+    pub max_messages: Option<i64>,
+    /// Required for [`AutoModRuleKind::RateLimit`]; ignored otherwise.
+    #[serde(default)]
+    pub window_secs: Option<i64>,
+    /// Roles whose members are exempt from this rule. Each must be a role of
+    /// the server.
+    #[serde(default)]
+    pub exempt_role_ids: Vec<Uuid>,
+}
+
+/// The body for editing an AutoMod rule. Only the fields present are changed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateAutoModRuleRequest {
+    /// New word or phrase for a [`AutoModRuleKind::BlockedWord`] rule.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Turn the rule on or off.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_messages: Option<i64>,
+    #[serde(default)]
+    pub window_secs: Option<i64>,
+    /// Replaces the rule's exempt roles. An empty list exempts nobody.
+    #[serde(default)]
+    pub exempt_role_ids: Option<Vec<Uuid>>,
+}
+
 /// The body for creating a bot.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateBotRequest {
@@ -427,15 +681,49 @@ pub struct CreateBotRequest {
     pub name: String,
 }
 
-/// A conversation (DM or, later, group chat).
+/// A conversation: a one-to-one direct message or a group chat.
+///
+/// DMs have exactly two members and no name; `recipient` is the other
+/// participant. Groups have a `name` and any number of members;
+/// `recipient` is `None`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: Uuid,
-    /// "dm" for one-to-one; "group" reserved for group chats.
+    /// "dm" for one-to-one; "group" for group chats.
     pub kind: String,
-    /// The other participant (for DMs).
-    pub recipient: User,
+    /// The group's display name; `None` for DMs.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The other participant of a DM; `None` for groups.
+    #[serde(default)]
+    pub recipient: Option<User>,
     pub created_at: i64,
+}
+
+/// Creating a group chat. `user_ids` must hold at least two distinct users
+/// other than the creator, each sharing a server with the creator. `name` is
+/// optional and defaults to "Group".
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateGroupRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub user_ids: Vec<Uuid>,
+}
+
+/// A member of a conversation. Returned by the member-list and add-member
+/// endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMember {
+    pub user_id: Uuid,
+    pub username: String,
+    /// Unix milliseconds.
+    pub joined_at: i64,
+}
+
+/// Adding a user to a group chat.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddConversationMemberRequest {
+    pub user_id: Uuid,
 }
 
 /// Request body for starting a DM.
@@ -525,6 +813,31 @@ pub struct WebhookMessageRequest {
     pub username: Option<String>,
 }
 
+/// The body for following an announcement channel: the channel of another
+/// server that new announcements are copied into.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FollowChannelRequest {
+    /// The server the announcements are copied into. Must be a different
+    /// server from the announcement channel's, and the caller must manage it.
+    pub server_id: Uuid,
+    /// The text channel of that server the announcements are copied into.
+    pub channel_id: Uuid,
+}
+
+/// One follow of an announcement channel: new messages posted into
+/// `source_channel_id` are copied into `target_channel_id` of `target_server_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelFollow {
+    pub source_channel_id: Uuid,
+    pub target_server_id: Uuid,
+    pub target_server_name: String,
+    pub target_channel_id: Uuid,
+    pub target_channel_name: String,
+    /// The user that set the follow up.
+    pub followed_by: Uuid,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MessagesResponse {
     /// Oldest first.
@@ -562,6 +875,14 @@ pub enum ServerEvent {
         message_id: i64,
         reactions: Vec<Reaction>,
     },
+    /// The files attached to one message changed. Sent to every member who can
+    /// view the channel, so attachments appear live without a reload.
+    MessageAttachmentsUpdated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        attachments: Vec<Attachment>,
+    },
     MessageDeleted {
         server_id: Uuid,
         channel_id: Uuid,
@@ -571,6 +892,12 @@ pub enum ServerEvent {
         server_id: Uuid,
         channel: Channel,
     },
+    /// A post was created in a forum channel. Sent only to members who may
+    /// view that channel.
+    ForumPostCreated {
+        server_id: Uuid,
+        post: ForumPost,
+    },
     ServerCreated {
         server: Server,
     },
@@ -578,6 +905,12 @@ pub enum ServerEvent {
     ServerJoined {
         server: Server,
         channels: Vec<Channel>,
+    },
+    /// A server's settings changed (for example its verification level). Sent
+    /// to every member of the server so their view stays in sync.
+    ServerUpdated {
+        server_id: Uuid,
+        server: Server,
     },
     MemberJoined {
         server_id: Uuid,
@@ -606,8 +939,8 @@ pub enum ServerEvent {
         user_id: Uuid,
         role_ids: Vec<Uuid>,
     },
-    /// A new direct message. Sent to every connected socket of both
-    /// conversation participants.
+    /// A new conversation message (DM or group chat). Sent to every connected
+    /// socket of the conversation's members.
     DmMessageCreated {
         conversation_id: Uuid,
         message: ConversationMessage,
@@ -623,6 +956,18 @@ pub enum ServerEvent {
     /// A member's timeout was removed early. Sent to every member of the
     /// server.
     MemberTimeoutRemoved {
+        server_id: Uuid,
+        user_id: Uuid,
+    },
+    /// A member was banned: removed from the server and unable to rejoin by
+    /// any invite. Sent to every member of the server.
+    MemberBanned {
+        server_id: Uuid,
+        user_id: Uuid,
+    },
+    /// A member's ban was lifted; they may join again. Sent to every member
+    /// of the server.
+    MemberUnbanned {
         server_id: Uuid,
         user_id: Uuid,
     },

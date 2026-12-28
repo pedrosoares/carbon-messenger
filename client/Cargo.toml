@@ -12,7 +12,7 @@ carbonis-ui = { path = "/home/pedrosoares/Development/carbonis/rust_ui_crate/cra
 eframe = "0.38"
 egui = "0.38"
 tokio = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 serde = { workspace = true }
@@ -22,6 +22,10 @@ dirs = "6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# File attachments (ticket #21): a native file picker for the attach button and
+# an image decoder so image attachments can be previewed inline.
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
