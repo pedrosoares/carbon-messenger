@@ -528,6 +528,50 @@ pub struct UpdateVerificationRequest {
     pub duration_secs: i64,
 }
 
+/// The most channels a welcome screen suggests.
+pub const MAX_WELCOME_CHANNELS: usize = 5;
+/// The longest welcome description, in characters.
+pub const MAX_WELCOME_DESCRIPTION: usize = 500;
+/// The longest line under a suggested channel, in characters.
+pub const MAX_WELCOME_LINE: usize = 100;
+
+/// A server's welcome screen, as one caller sees it: channels they cannot view
+/// are left out, and a disabled screen is empty unless they can edit it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelcomeScreen {
+    pub server_id: Uuid,
+    pub enabled: bool,
+    pub description: String,
+    pub channels: Vec<WelcomeChannel>,
+    /// Whether to show it to the caller now: they are a new member who has
+    /// not dismissed it.
+    pub show: bool,
+}
+
+/// A suggested channel on a welcome screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelcomeChannel {
+    pub channel_id: Uuid,
+    pub name: String,
+    pub kind: ChannelKind,
+    pub line: String,
+}
+
+/// Replacing a server's welcome screen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateWelcomeRequest {
+    pub enabled: bool,
+    pub description: String,
+    /// In the order they are shown.
+    pub channels: Vec<WelcomeSuggestion>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WelcomeSuggestion {
+    pub channel_id: Uuid,
+    pub line: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateChannelRequest {
     pub name: String,

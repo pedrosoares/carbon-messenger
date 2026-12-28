@@ -12,7 +12,8 @@ use carbonis_protocol::{
     InvokeCommandRequest, LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest,
     Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
     SetInterestRequest, SetMemberRolesRequest, SlashCommand, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, User, VerificationLevel,
+    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, WelcomeScreen,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -184,6 +185,19 @@ pub enum Command {
         server_id: Uuid,
         user_id: Uuid,
     },
+    /// Fetch the server's welcome screen as the caller sees it.
+    LoadWelcome {
+        server_id: Uuid,
+    },
+    /// Replace the server's welcome screen.
+    SaveWelcome {
+        server_id: Uuid,
+        request: UpdateWelcomeRequest,
+    },
+    /// Do not show the welcome screen to the caller again.
+    DismissWelcome {
+        server_id: Uuid,
+    },
     /// Change the server's verification level: the level new members must
     /// meet before they may post.
     UpdateVerification {
@@ -244,6 +258,8 @@ pub enum Command {
 /// Background -> UI.
 #[derive(Debug)]
 pub enum Event {
+    Welcome(WelcomeScreen),
+    WelcomeSaved(WelcomeScreen),
     Authenticated {
         user: User,
         token: String,
@@ -1183,6 +1199,56 @@ async fn handle_command(
             if let Err(e) =
                 put_json::<_, Server>(&state.http, &state.base_url, &path, &body, Some(&token))
                     .await
+            {
+                send(Event::Error(e));
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // welcome screen
+        // -------------------------------------------------------------------
+        Command::LoadWelcome { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/welcome");
+            match get_json::<WelcomeScreen>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(screen) => send(Event::Welcome(screen)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SaveWelcome { server_id, request } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/welcome");
+            match put_json::<_, WelcomeScreen>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(screen) => send(Event::WelcomeSaved(screen)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::DismissWelcome { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/welcome/dismiss");
+            if let Err(e) = post_json::<_, ()>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
             {
                 send(Event::Error(e));
             }
