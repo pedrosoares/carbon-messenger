@@ -168,6 +168,7 @@ async fn post_message(
         .json(&carbonis_protocol::SendMessageRequest {
             content: content.into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await

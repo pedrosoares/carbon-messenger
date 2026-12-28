@@ -363,6 +363,9 @@ async fn webhook_post(
         reply_to: None,
         reactions: Vec::new(),
         via_webhook: true,
+        // Webhook posts carry text only; files are attached through the
+        // authenticated message-send flow, not webhooks.
+        attachments: Vec::new(),
         forwarded_from: None,
     };
 

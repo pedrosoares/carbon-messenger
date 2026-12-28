@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Channel, ChannelFollow, ChannelKind, CreateEventRequest, ForumPost,
-    Invite, Member, Message, Permissions, ReplyReference, Role, ScheduledEvent, SearchHit,
-    SearchPlace, Server, ServerDetail, ServerEvent, UpdateEventRequest, UpdateWelcomeRequest, User,
-    VerificationLevel, WelcomeScreen, WelcomeSuggestion, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS,
-    MAX_WELCOME_LINE, PERMISSION_BITS,
+    invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, CreateEventRequest,
+    ForumPost, Invite, Member, Message, Permissions, ReplyReference, Role, ScheduledEvent,
+    SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, UpdateEventRequest,
+    UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen, WelcomeSuggestion,
+    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -266,6 +266,15 @@ pub struct App {
     /// The message whose emoji picker is currently open, if any.
     emoji_picker_for: Option<i64>,
 
+    // file attachments (ticket #21)
+    /// Files uploaded to the current channel that are waiting to be sent with
+    /// the next message. Cleared once the message is sent or the channel
+    /// changes.
+    pending_attachments: Vec<Attachment>,
+    /// Decoded image previews, keyed by attachment id, so an image attachment
+    /// can be shown inline without re-downloading on every frame.
+    attachment_images: std::collections::HashMap<Uuid, egui::ColorImage>,
+
     // message search (ticket #6)
     /// The text in the search box.
     search_query: String,
@@ -406,6 +415,8 @@ impl App {
             replying_to: None,
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
+            pending_attachments: Vec::new(),
+            attachment_images: std::collections::HashMap::new(),
             search_query: String::new(),
             search_results: Vec::new(),
             search_ran: false,
@@ -581,6 +592,32 @@ impl App {
                     Some((_, cached)) => *cached = channels,
                     None => self.follow_target_channels.push((server_id, channels)),
                 }
+            }
+            // A file upload finished: show it as a pending attachment in the
+            // composer, and fetch a preview if it is an image.
+            Event::AttachmentUploaded(attachment) => {
+                self.pending_attachments.push(attachment.clone());
+                if self.is_image(&attachment) {
+                    self.net
+                        .send(Command::FetchAttachmentImage { id: attachment.id });
+                }
+            }
+            // An attachment's image was decoded: cache it for the preview.
+            Event::AttachmentImage {
+                id,
+                rgba,
+                width,
+                height,
+            } => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [width as usize, height as usize],
+                    &rgba,
+                );
+                self.attachment_images.insert(id, image);
+            }
+            // An attachment was saved to disk: confirm it.
+            Event::AttachmentDownloaded(filename) => {
+                self.toasts.add(Toast::new(format!("Saved {filename}")));
             }
             Event::Messages {
                 channel_id,
@@ -787,6 +824,22 @@ impl App {
                     if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
                         m.reactions = reactions;
                     }
+                }
+            }
+            // The files attached to a message changed: update them in place so
+            // attachments appear live, then fetch any new image previews.
+            ServerEvent::MessageAttachmentsUpdated {
+                channel_id,
+                message_id,
+                attachments,
+                ..
+            } => {
+                let in_current = self.current_channel.as_ref().map(|c| c.id) == Some(channel_id);
+                if in_current {
+                    if let Some(m) = self.messages.iter_mut().find(|m| m.id == message_id) {
+                        m.attachments = attachments;
+                    }
+                    self.request_missing_previews();
                 }
             }
             // Scheduled events arrive live so every member's list stays in
@@ -1018,6 +1071,27 @@ impl App {
                 self.messages.push(m);
             }
         }
+        self.request_missing_previews();
+    }
+
+    /// Whether an attachment's content type is an image we can preview.
+    fn is_image(&self, attachment: &Attachment) -> bool {
+        attachment.content_type.starts_with("image/")
+    }
+
+    /// Ask the background task to download and decode any image attachment
+    /// that is not yet cached, so the message list can show a preview.
+    fn request_missing_previews(&mut self) {
+        let missing: Vec<Uuid> = self
+            .messages
+            .iter()
+            .flat_map(|m| m.attachments.iter())
+            .filter(|a| self.is_image(a) && !self.attachment_images.contains_key(&a.id))
+            .map(|a| a.id)
+            .collect();
+        for id in missing {
+            self.net.send(Command::FetchAttachmentImage { id });
+        }
     }
 
     fn select_channel(&mut self, channel: Channel) {
@@ -1026,6 +1100,8 @@ impl App {
         self.has_more = false;
         // A pending reply belongs to the channel it was started in.
         self.replying_to = None;
+        // So do any files uploaded but not yet sent.
+        self.pending_attachments.clear();
         self.message_rects.clear();
         // A search jump highlight belongs to the channel it was started in.
         self.scroll_to_message = None;
@@ -1353,19 +1429,54 @@ impl App {
 
     fn send_message(&mut self) {
         let content = self.input.trim().to_string();
-        if content.is_empty() {
+        // A message may be text, files, or both; it is only empty when there
+        // is neither.
+        if content.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
         if let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) {
+            let attachment_ids: Vec<Uuid> = self.pending_attachments.iter().map(|a| a.id).collect();
             self.net.send(Command::SendMessage {
                 server_id: server.id,
                 channel_id: channel.id,
                 content,
                 reply_to: self.replying_to.as_ref().map(|r| r.id),
+                attachment_ids,
             });
             self.input.clear();
             self.replying_to = None;
+            self.pending_attachments.clear();
         }
+    }
+
+    /// Open the native file picker and upload the chosen file(s) to the
+    /// current channel. Each upload becomes a pending attachment that rides
+    /// along with the next sent message.
+    fn attach_files(&mut self) {
+        let Some((server_id, channel_id)) = self
+            .current_server
+            .as_ref()
+            .map(|s| s.id)
+            .zip(self.current_channel.as_ref().map(|c| c.id))
+        else {
+            return;
+        };
+        let paths = rfd::FileDialog::new()
+            .set_title("Attach files")
+            .pick_files();
+        let Some(paths) = paths else { return };
+        for path in paths {
+            self.net.send(Command::UploadAttachment {
+                server_id,
+                channel_id,
+                path,
+            });
+        }
+    }
+
+    /// Remove a pending attachment from the composer without sending it.
+    fn remove_pending_attachment(&mut self, id: Uuid) {
+        self.pending_attachments.retain(|a| a.id != id);
     }
 
     fn submit_auth(&mut self) {
@@ -1955,10 +2066,14 @@ impl App {
         // below fills whatever is left. (A plain `allocate_ui` would shrink to
         // the content, which collapses while the channel is empty.)
         // While composing a reply, a bar above the field shows what is being
-        // replied to and offers a way to cancel.
+        // replied to and offers a way to cancel. Files waiting to be sent get
+        // their own row above the field.
         let replying = self.replying_to.is_some();
+        let has_pending = !self.pending_attachments.is_empty();
+        let panel_height =
+            (if replying { 92.0 } else { 64.0 }) + if has_pending { 48.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
-            .exact_size(if replying { 92.0 } else { 64.0 })
+            .exact_size(panel_height)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 if let Some(reply) = self.replying_to.clone() {
@@ -1978,7 +2093,25 @@ impl App {
                         }
                     });
                 }
+                // Files uploaded but not yet sent, shown as chips with a remove
+                // button; images get a small thumbnail.
+                if has_pending {
+                    let pending = self.pending_attachments.clone();
+                    ui.horizontal(|ui| {
+                        for attachment in &pending {
+                            self.ui_pending_attachment(ui, attachment);
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
+                    // The attach button opens the native file picker.
+                    if ui
+                        .add(IconButton::new(icon::UPLOAD, "Attach a file"))
+                        .on_hover_text("Attach a file")
+                        .clicked()
+                    {
+                        self.attach_files();
+                    }
                     // The Send button is added first so it keeps its width; the
                     // field asks for every pixel that is left and fills the rest.
                     let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
@@ -2032,6 +2165,85 @@ impl App {
                 }
                 self.scroll_pending = false;
             }
+        });
+    }
+
+    /// Render one pending attachment as a chip in the composer: a small image
+    /// thumbnail when it is an image, the file name, and a remove button.
+    fn ui_pending_attachment(&mut self, ui: &mut Ui, attachment: &Attachment) {
+        ui.horizontal(|ui| {
+            // Image thumbnail, if we have one decoded.
+            if self.is_image(attachment) {
+                if let Some(image) = self.attachment_images.get(&attachment.id) {
+                    let texture = ui.ctx().load_texture_cached(
+                        format!("attachment-{}", attachment.id),
+                        egui::Id::unique(attachment.id),
+                        image.clone(),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    ui.add(egui::Image::from_texture(&texture).max_size(egui::vec2(32.0, 32.0)));
+                }
+            }
+            ui.label(RichText::new(&attachment.filename).small());
+            if ui
+                .add(IconButton::new(icon::CLOSE, "Remove attachment"))
+                .on_hover_text("Remove")
+                .clicked()
+            {
+                self.remove_pending_attachment(attachment.id);
+            }
+        });
+    }
+
+    /// Render the files attached to a message: an inline preview for images and
+    /// a download chip (name, size, button) for every file.
+    fn ui_attachments(&mut self, ui: &mut Ui, message: &Message) {
+        if message.attachments.is_empty() {
+            return;
+        }
+        for attachment in &message.attachments {
+            ui.add_space(4.0);
+            // Image preview, when it is an image and we have it decoded.
+            if self.is_image(attachment) {
+                if let Some(image) = self.attachment_images.get(&attachment.id) {
+                    let texture = ui.ctx().load_texture_cached(
+                        format!("attachment-{}", attachment.id),
+                        egui::Id::unique(attachment.id),
+                        image.clone(),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    ui.add(egui::Image::from_texture(&texture).max_size(egui::vec2(240.0, 180.0)));
+                }
+            }
+            // File name, size and a download button.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&attachment.filename).small());
+                ui.label(
+                    RichText::new(format!("({})", format_size(attachment.size)))
+                        .small()
+                        .weak(),
+                );
+                if ui.small_button("Download").clicked() {
+                    self.download_attachment(attachment);
+                }
+            });
+        }
+    }
+
+    /// Open a native save dialog and download the attachment to the chosen
+    /// path. The bytes are fetched by the background task with the caller's
+    /// token, so only a member who can view the message can save it.
+    fn download_attachment(&mut self, attachment: &Attachment) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&attachment.filename)
+            .save_file()
+        else {
+            return;
+        };
+        self.net.send(Command::DownloadAttachment {
+            id: attachment.id,
+            filename: attachment.filename.clone(),
+            path,
         });
     }
 
@@ -2199,6 +2411,10 @@ impl App {
                 // Plain text only: user content is never interpreted as markup
                 // or script.
                 ui.add(egui::Label::new(RichText::new(&message.content)).wrap());
+
+                // Files attached to this message: image previews inline and a
+                // download chip for every file.
+                self.ui_attachments(ui, message);
 
                 // Emoji reactions: each shows its emoji and count; the viewer's
                 // own are highlighted. Clicking one toggles the reaction.
@@ -4009,6 +4225,23 @@ fn format_time(ms: i64) -> String {
     match Local.timestamp_millis_opt(ms) {
         chrono::LocalResult::Single(dt) => dt.format("%H:%M").to_string(),
         _ => String::new(),
+    }
+}
+
+/// Format a byte count as a short, human-readable size, e.g. "1.4 MB".
+fn format_size(bytes: i64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let bytes = bytes.max(0) as f64;
+    let mut value = bytes;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
