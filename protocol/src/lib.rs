@@ -366,6 +366,39 @@ pub struct Invite {
 pub const INVITE_LINK_PREFIX: &str = "carbonis://join/";
 
 // ---------------------------------------------------------------------------
+// search (ticket #6)
+// ---------------------------------------------------------------------------
+
+/// Where a search hit lives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchPlace {
+    /// A message in a server channel.
+    Channel {
+        server_id: Uuid,
+        server_name: String,
+        channel_id: Uuid,
+        channel_name: String,
+    },
+    /// A message in a DM/group conversation.
+    Dm {
+        conversation_id: Uuid,
+        with_username: String,
+    },
+}
+
+/// One message matching a search query: the author, the content, the time
+/// and the place it was posted in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: i64,
+    pub author_id: Uuid,
+    pub author_name: String,
+    pub content: String,
+    pub created_at: i64,
+    pub place: SearchPlace,
+}
+
+// ---------------------------------------------------------------------------
 // REST payloads
 // ---------------------------------------------------------------------------
 

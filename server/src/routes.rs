@@ -35,6 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/login", post(login))
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
+        .route("/api/search", get(search_messages))
         .route("/api/servers", post(create_server).get(list_servers))
         .route("/api/servers/{id}", get(server_detail))
         .route("/api/servers/{id}/channels", post(create_channel))
@@ -620,6 +621,9 @@ pub struct MessagesQuery {
     /// Return messages with id strictly greater than this, oldest first
     /// (for catching up after a drop). Mutually exclusive with `before`.
     pub since: Option<i64>,
+    /// Centre the window on this message id (for jumping to a search result).
+    /// Mutually exclusive with `before` and `since`.
+    pub around: Option<i64>,
     pub limit: Option<i64>,
 }
 
@@ -682,6 +686,51 @@ async fn list_messages(
             messages,
             has_more: false,
         }));
+    }
+
+    // Jump mode: a window of messages centred on `around`, oldest first, so a
+    // search result can be opened in context even when it is far older than
+    // the latest page. `has_more` reports whether older messages exist before
+    // the window, which drives the "Load older messages" button.
+    if let Some(around) = query.around {
+        let limit = query.limit.unwrap_or(50).clamp(1, 100);
+        let half = limit / 2;
+        // The target and everything before it, newest first, then reversed.
+        let before_rows = sqlx::query(&format!(
+            "{MESSAGE_SELECT}
+             WHERE m.channel_id = ? AND m.id <= ?
+             ORDER BY m.id DESC LIMIT ?",
+        ))
+        .bind(channel_id.to_string())
+        .bind(around)
+        .bind(half + 1)
+        .fetch_all(&state.db)
+        .await?;
+        let has_more = before_rows.len() as i64 > half;
+        let mut messages: Vec<Message> = before_rows
+            .iter()
+            .take(half as usize)
+            .map(row_to_message)
+            .collect::<Result<_>>()?;
+        messages.reverse(); // oldest first
+                            // Everything after the target, oldest first.
+        let after_rows = sqlx::query(&format!(
+            "{MESSAGE_SELECT}
+             WHERE m.channel_id = ? AND m.id > ?
+             ORDER BY m.id ASC LIMIT ?",
+        ))
+        .bind(channel_id.to_string())
+        .bind(around)
+        .bind(limit - half)
+        .fetch_all(&state.db)
+        .await?;
+        let after: Vec<Message> = after_rows
+            .iter()
+            .map(row_to_message)
+            .collect::<Result<_>>()?;
+        messages.extend(after);
+        attach_reactions(&state, &mut messages).await?;
+        return Ok(Json(MessagesResponse { messages, has_more }));
     }
 
     let rows = if let Some(before) = query.before {
@@ -2450,4 +2499,29 @@ fn clean_optional(value: &Option<String>) -> Option<String> {
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// search (ticket #6)
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+pub struct SearchQuery {
+    /// The words to look for. Quoted and escaped by the search module, so
+    /// quotes and operators in the input are searched for literally.
+    pub q: String,
+    pub limit: Option<i64>,
+}
+
+/// Full-text search over the messages the caller may see: channels, threads
+/// and DMs. Every hit is permission-filtered on the server (NFR-2).
+async fn search_messages(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Vec<carbonis_protocol::SearchHit>>> {
+    let limit = query.limit.unwrap_or(50);
+    Ok(Json(
+        crate::search::search(&state, user.id, &query.q, limit).await?,
+    ))
 }
