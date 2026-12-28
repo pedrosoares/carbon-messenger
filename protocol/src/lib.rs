@@ -427,15 +427,49 @@ pub struct CreateBotRequest {
     pub name: String,
 }
 
-/// A conversation (DM or, later, group chat).
+/// A conversation: a one-to-one direct message or a group chat.
+///
+/// DMs have exactly two members and no name; `recipient` is the other
+/// participant. Groups have a `name` and any number of members;
+/// `recipient` is `None`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: Uuid,
-    /// "dm" for one-to-one; "group" reserved for group chats.
+    /// "dm" for one-to-one; "group" for group chats.
     pub kind: String,
-    /// The other participant (for DMs).
-    pub recipient: User,
+    /// The group's display name; `None` for DMs.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The other participant of a DM; `None` for groups.
+    #[serde(default)]
+    pub recipient: Option<User>,
     pub created_at: i64,
+}
+
+/// Creating a group chat. `user_ids` must hold at least two distinct users
+/// other than the creator, each sharing a server with the creator. `name` is
+/// optional and defaults to "Group".
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateGroupRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub user_ids: Vec<Uuid>,
+}
+
+/// A member of a conversation. Returned by the member-list and add-member
+/// endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMember {
+    pub user_id: Uuid,
+    pub username: String,
+    /// Unix milliseconds.
+    pub joined_at: i64,
+}
+
+/// Adding a user to a group chat.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddConversationMemberRequest {
+    pub user_id: Uuid,
 }
 
 /// Request body for starting a DM.
@@ -606,8 +640,8 @@ pub enum ServerEvent {
         user_id: Uuid,
         role_ids: Vec<Uuid>,
     },
-    /// A new direct message. Sent to every connected socket of both
-    /// conversation participants.
+    /// A new conversation message (DM or group chat). Sent to every connected
+    /// socket of the conversation's members.
     DmMessageCreated {
         conversation_id: Uuid,
         message: ConversationMessage,
