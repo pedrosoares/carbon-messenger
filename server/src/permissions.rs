@@ -577,6 +577,47 @@ pub async fn timeout_until(
     Ok(row.and_then(|r| r.try_get::<i64, _>("expires_at").ok()))
 }
 
+/// The caller holds the Ban Members permission (the owner implicitly does).
+pub async fn require_ban_permission(
+    state: &AppState,
+    actor_id: Uuid,
+    server_id: Uuid,
+) -> Result<RoleContext> {
+    let actor = role_context(state, actor_id, server_id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if !actor.is_owner && !actor.permissions.implies(Permissions::BAN_MEMBERS) {
+        return Err(AppError::Denied(
+            "you need the Ban Members permission to ban members".into(),
+        ));
+    }
+    Ok(actor)
+}
+
+/// Ban a member: the Ban Members permission plus the role-ranking rules of
+/// timeouts (the owner cannot be banned, and the target must rank below the
+/// actor's highest role).
+pub async fn require_can_ban(
+    state: &AppState,
+    actor_id: Uuid,
+    server_id: Uuid,
+    target_id: Uuid,
+) -> Result<RoleContext> {
+    let actor = require_ban_permission(state, actor_id, server_id).await?;
+    let target = role_context(state, target_id, server_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if target.is_owner {
+        return Err(AppError::Denied("the server owner cannot be banned".into()));
+    }
+    if !actor.is_owner && target.highest_position >= actor.highest_position {
+        return Err(AppError::Denied(
+            "that member is ranked at or above your own highest role".into(),
+        ));
+    }
+    Ok(actor)
+}
+
 /// Refuse a write from a member who is currently timed out on this server.
 ///
 /// A timed-out member can still read, but cannot post, react or speak. This is

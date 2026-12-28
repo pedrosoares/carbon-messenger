@@ -71,6 +71,11 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/members/{user_id}/timeout",
             post(timeout_member).delete(remove_timeout),
         )
+        .route("/api/servers/{id}/bans", get(list_bans))
+        .route(
+            "/api/servers/{id}/bans/{user_id}",
+            post(ban_member).delete(unban_member),
+        )
         .route("/api/invites/{code}", get(invite_preview))
         .route("/api/invites/{code}/join", post(join_by_invite))
         .route("/api/conversations/dm", post(start_dm))
@@ -1411,6 +1416,141 @@ async fn remove_timeout(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ---------------------------------------------------------------------------
+// bans (ticket #23)
+// ---------------------------------------------------------------------------
+
+/// List the members banned from a server.
+async fn list_bans(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<carbonis_protocol::BannedMember>>> {
+    let server_id = parse_uuid(&id)?;
+    permissions::require_ban_permission(&state, user.id, server_id).await?;
+
+    let rows = sqlx::query(
+        "SELECT b.user_id, u.username, b.created_at
+         FROM server_bans b JOIN users u ON u.id = b.user_id
+         WHERE b.server_id = ? ORDER BY b.created_at DESC",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let mut bans = Vec::with_capacity(rows.len());
+    for row in &rows {
+        bans.push(carbonis_protocol::BannedMember {
+            user_id: uuid_of(row, "user_id")?,
+            username: row.try_get("username").map_err(AppError::Internal)?,
+            banned_at: row.try_get("created_at").map_err(AppError::Internal)?,
+        });
+    }
+    Ok(Json(bans))
+}
+
+/// Ban a member: record the ban, remove the membership at once and close the
+/// member's live connections so they stop receiving server events immediately.
+async fn ban_member(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let target_id = parse_uuid(&target_id)?;
+    permissions::require_can_ban(&state, user.id, server_id, target_id).await?;
+
+    // The target must be a member of the server.
+    sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    let now = now_ms();
+    sqlx::query(
+        "INSERT INTO server_bans (server_id, user_id, actor_id, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (server_id, user_id) DO UPDATE SET
+           actor_id = excluded.actor_id,
+           created_at = excluded.created_at",
+    )
+    .bind(server_id.to_string())
+    .bind(target_id.to_string())
+    .bind(user.id.to_string())
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    // Remove the membership and role assignments: the member is gone at once.
+    sqlx::query("DELETE FROM member_roles WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .execute(&state.db)
+        .await?;
+    sqlx::query("DELETE FROM server_members WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .execute(&state.db)
+        .await?;
+
+    // Stop the banned user's live connections: their sockets stop receiving
+    // server events at once.
+    state.hub.close_user(target_id).await;
+
+    // Tell the remaining members the member was banned.
+    let member_ids = permissions::member_ids(&state, server_id).await;
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &member_ids,
+            carbonis_protocol::ServerEvent::MemberBanned {
+                server_id,
+                user_id: target_id,
+            },
+        )
+        .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Lift a member's ban: they may join again, by any invite.
+async fn unban_member(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, target_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let target_id = parse_uuid(&target_id)?;
+    permissions::require_ban_permission(&state, user.id, server_id).await?;
+
+    let result = sqlx::query("DELETE FROM server_bans WHERE server_id = ? AND user_id = ?")
+        .bind(server_id.to_string())
+        .bind(target_id.to_string())
+        .execute(&state.db)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+
+    // Tell the members the ban was lifted.
+    let member_ids = permissions::member_ids(&state, server_id).await;
+    state
+        .hub
+        .send_to_server(
+            server_id,
+            &member_ids,
+            carbonis_protocol::ServerEvent::MemberUnbanned {
+                server_id,
+                user_id: target_id,
+            },
+        )
+        .await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Push a role event to every member of the server.
 async fn broadcast_role(state: &AppState, server_id: Uuid, event: carbonis_protocol::ServerEvent) {
     let member_ids = permissions::member_ids(state, server_id).await;
@@ -1498,6 +1638,18 @@ async fn join_by_invite(
     .await?
     .ok_or(AppError::NotFound)?;
     let server_id = uuid_of(&invite, "server_id")?;
+
+    // A banned user cannot rejoin, not even with a valid invite.
+    let banned: Option<i64> =
+        sqlx::query("SELECT 1 FROM server_bans WHERE server_id = ? AND user_id = ?")
+            .bind(server_id.to_string())
+            .bind(user.id.to_string())
+            .fetch_optional(&state.db)
+            .await?
+            .map(|_| 1);
+    if banned.is_some() {
+        return Err(AppError::Denied("you are banned from this server".into()));
+    }
 
     // Joining is idempotent: re-joining an existing membership is a no-op.
     sqlx::query(

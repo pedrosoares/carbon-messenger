@@ -516,6 +516,15 @@ impl App {
                     }
                 }
             }
+            // A banned member is removed from the member list at once; the
+            // server also closes their own sockets, so they stop receiving
+            // events immediately.
+            ServerEvent::MemberBanned { server_id, user_id } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.members.retain(|m| m.user_id != user_id);
+                }
+            }
+            ServerEvent::MemberUnbanned { .. } => {}
             // Role changes arrive live so a member's abilities change without
             // reconnecting, and the role list stays in step with the server.
             ServerEvent::RoleCreated { server_id, role } => {
