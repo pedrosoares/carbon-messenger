@@ -13,7 +13,7 @@ use carbonis_protocol::{
     Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
     SetInterestRequest, SetMemberRolesRequest, SlashCommand, TimeoutMemberRequest,
     UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
-    VerificationLevel, WelcomeScreen,
+    VerificationLevel, VoiceTokenResponse, WelcomeScreen,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -102,7 +102,7 @@ pub enum Command {
     CreateChannel {
         server_id: Uuid,
         name: String,
-        /// Text, announcement or forum.
+        /// Text, voice, announcement or forum.
         kind: ChannelKind,
     },
     /// Copy new announcements of `source_channel_id` into a channel of
@@ -253,6 +253,12 @@ pub enum Command {
         channel_id: Uuid,
         message_id: i64,
     },
+    /// Request a voice access token for a voice channel. The server checks
+    /// join permission before issuing it (NFR-2).
+    VoiceToken {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
 }
 
 /// Background -> UI.
@@ -321,6 +327,12 @@ pub enum Event {
     ServerChannels {
         server_id: Uuid,
         channels: Vec<Channel>,
+    },
+    /// A voice access token for the requested channel, ready to connect.
+    VoiceTokenReady {
+        channel_id: Uuid,
+        url: String,
+        token: String,
     },
     /// A file upload finished; the attachment is ready to be attached to a
     /// message (ticket #21).
@@ -1434,6 +1446,31 @@ async fn handle_command(
                         target: message_id,
                     });
                 }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::VoiceToken {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/voice-token");
+            match post_json::<_, VoiceTokenResponse>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(resp) => send(Event::VoiceTokenReady {
+                    channel_id,
+                    url: resp.url,
+                    token: resp.token,
+                }),
                 Err(e) => send(Event::Error(e)),
             }
         }

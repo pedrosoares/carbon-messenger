@@ -51,12 +51,15 @@ pub struct Server {
     pub verification_duration_secs: i64,
 }
 
-/// The kind of a channel.
+/// The kind of a channel. Text channels carry messages; voice channels are
+/// drop-in audio rooms a member joins and leaves with one click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelKind {
     /// An ordinary chat channel.
     Text,
+    /// A drop-in voice channel.
+    Voice,
     /// An announcement channel: only roles holding the Post Announcements
     /// permission post into it, and everyone with access reads it. Other
     /// servers may follow it, and new announcements are copied into a channel
@@ -249,13 +252,16 @@ impl Permissions {
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
     /// The permissions every member gets through the server's `@everyone`
-    /// role: enough to use a text server, nothing that manages it.
+    /// role: enough to use a text server and drop into voice, nothing that
+    /// manages it.
     pub const DEFAULT: Self = Self(
         Self::VIEW_SERVER.bits()
             | Self::VIEW_CHANNEL.bits()
             | Self::POST_MESSAGE.bits()
             | Self::CREATE_CHANNEL.bits()
-            | Self::CREATE_INVITE.bits(),
+            | Self::CREATE_INVITE.bits()
+            | Self::CONNECT.bits()
+            | Self::SPEAK.bits(),
     );
 
     /// The raw bitset.
@@ -886,6 +892,20 @@ pub struct SetChannelOverridesRequest {
     /// ones. Only entries that differ from "inherit" need to be listed; a
     /// role with no entry follows its server-wide permissions.
     pub overrides: Vec<ChannelOverride>,
+}
+
+/// What a client needs to connect to a voice channel's media server.
+///
+/// The server checks join permission before handing out the token, so a client
+/// that was refused never receives one and cannot connect. The media-server
+/// URL and the signing key come from the server's configuration, never from
+/// the client, so switching backends is a server-side change only.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceTokenResponse {
+    /// The media server to connect to, e.g. `ws://localhost:7880`.
+    pub url: String,
+    /// A signed access token scoped to this channel's room.
+    pub token: String,
 }
 
 /// The body for creating an incoming webhook.

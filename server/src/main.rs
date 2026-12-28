@@ -6,6 +6,10 @@
 //!   CARBONIS_STORAGE_DIR      directory for uploaded files, default "uploads"
 //!   CARBONIS_MAX_UPLOAD_BYTES maximum size of one uploaded file in bytes,
 //!                             default 10485760 (10 MiB)
+//!   CARBONIS_VOICE_URL        voice media server URL, default ws://localhost:7880
+//!                             (what `livekit-server --dev` listens on)
+//!   LIVEKIT_API_KEY           voice media server API key, default devkey
+//!   LIVEKIT_API_SECRET        voice media server API secret, default secret
 
 use std::sync::Arc;
 
@@ -38,12 +42,13 @@ async fn main() {
     // Announce events to their members as they start.
     tokio::spawn(events::run(state.clone()));
 
-    let app = routes::router(state);
+    let app = routes::router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .unwrap_or_else(|e| panic!("bind {listen}: {e}"));
     tracing::info!("Carbonis server listening on {listen}, database {db_path}");
+    tracing::info!("voice media server: {}", state.voice.url());
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

@@ -108,6 +108,8 @@ pub async fn open_db(path: &str) -> Result<Db, sqlx::Error> {
 pub struct AppState {
     pub db: Db,
     pub hub: SharedHub,
+    /// The voice media backend, chosen by configuration (NFR-4).
+    pub voice: Arc<dyn crate::voice::MediaProvider>,
     /// Directory where uploaded files are stored on disk (self-hosted, no
     /// third-party storage). Created on demand by the uploads module.
     pub storage_dir: std::path::PathBuf,
@@ -131,6 +133,7 @@ impl AppState {
         Self {
             db,
             hub,
+            voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
             storage_dir: std::path::PathBuf::from("uploads"),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             interactions: Arc::default(),
@@ -150,6 +153,7 @@ impl AppState {
         Self {
             db,
             hub,
+            voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
             storage_dir: storage_dir.into(),
             max_upload_bytes,
             interactions: Arc::default(),

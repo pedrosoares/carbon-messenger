@@ -15,6 +15,7 @@ pub mod search;
 pub mod state;
 pub mod uploads;
 pub mod verification;
+pub mod voice;
 pub mod webhooks;
 pub mod welcome;
 pub mod ws;

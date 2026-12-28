@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::slash;
+use crate::voice::{VoiceManager, VoiceStatus};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -237,6 +238,9 @@ pub struct App {
     // networking
     net: NetHandle,
     evt_rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    /// The voice channel connection: join/leave, mute/deafen and the
+    /// participant list.
+    voice: VoiceManager,
 
     // session
     session: Session,
@@ -397,6 +401,7 @@ impl App {
 
         let session = Session::load();
         let server_url = session.server_url.clone();
+        let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone());
         let (net, evt_rx) = net::spawn(cc.egui_ctx.clone(), session.clone(), handle);
 
         // If we have a stored token, start on the main screen and validate it
@@ -410,6 +415,7 @@ impl App {
         Self {
             net,
             evt_rx,
+            voice,
             session,
             screen,
             user: None,
@@ -613,6 +619,20 @@ impl App {
                     Some((_, cached)) => *cached = channels,
                     None => self.follow_target_channels.push((server_id, channels)),
                 }
+            }
+            Event::VoiceTokenReady {
+                channel_id,
+                url,
+                token,
+            } => {
+                // The server checked join permission before issuing the token;
+                // connect to the media server with it.
+                let name = self
+                    .user
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .unwrap_or_default();
+                self.voice.join(url, token, name, channel_id);
             }
             // A file upload finished: show it as a pending attachment in the
             // composer, and fetch a preview if it is an image.
@@ -1000,7 +1020,9 @@ impl App {
             // The channel is not visible (access removed since the search) or
             // the result is a DM; fall through to the default below.
         }
-        if let Some(first) = self.channels.first().cloned() {
+        // A voice channel is joined, not opened, so it is never the default.
+        let first = self.channels.iter().find(|c| c.kind != ChannelKind::Voice);
+        if let Some(first) = first.cloned() {
             self.select_channel(first);
         } else {
             self.current_channel = None;
@@ -1157,6 +1179,105 @@ impl App {
         self.load_posts();
     }
 
+    /// Ask the server for a voice access token and connect to the media
+    /// server with it. The server checks join permission before issuing the
+    /// token (NFR-2), so a member without Connect is refused here.
+    fn join_voice(&mut self, channel: &Channel) {
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::VoiceToken {
+                server_id: server.id,
+                channel_id: channel.id,
+            });
+        }
+    }
+
+    /// The panel shown under the voice channel list while connected: who is
+    /// in the channel, who is speaking, and the mute/deafen/disconnect
+    /// controls.
+    fn ui_voice_panel(&mut self, ui: &mut Ui) {
+        let state = self.voice.state();
+        let Some(channel_id) = state.channel_id else {
+            // Not connected: surface the last join error, if any.
+            if let Some(err) = state.error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(err)
+                        .small()
+                        .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                );
+            }
+            return;
+        };
+        let channel_name = self
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Voice".to_string());
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Voice: {channel_name}"))
+                    .small()
+                    .strong(),
+            );
+            let status = match state.status {
+                VoiceStatus::Connecting => "connecting…",
+                VoiceStatus::Connected => "connected",
+                VoiceStatus::Disconnected => "",
+            };
+            ui.label(RichText::new(status).small().weak());
+        });
+
+        // Participants: the local user first, then everyone else. Speaking
+        // participants are highlighted in the brand colour.
+        for p in &state.participants {
+            let name = if p.is_self {
+                format!("{} (you)", p.name)
+            } else {
+                p.name.clone()
+            };
+            let mut text = RichText::new(name).small();
+            if p.speaking {
+                text = text.color(BRAND).strong();
+            }
+            ui.horizontal(|ui| {
+                ui.label(text);
+                if p.muted {
+                    ui.label(RichText::new("(muted)").small().weak());
+                }
+            });
+        }
+
+        // The controls wrap so they never overflow the narrow sidebar: Mute
+        // and Deafen share a row when they fit, Disconnect gets its own row.
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let mute_label = if state.muted { "Unmute" } else { "Mute" };
+            if ui
+                .small_button(mute_label)
+                .on_hover_text("Stop others hearing you")
+                .clicked()
+            {
+                self.voice.set_muted(!state.muted);
+            }
+            let deafen_label = if state.deafened { "Undeafen" } else { "Deafen" };
+            if ui
+                .small_button(deafen_label)
+                .on_hover_text("Stop hearing others")
+                .clicked()
+            {
+                self.voice.set_deafened(!state.deafened);
+            }
+        });
+        if ui.small_button("Disconnect").clicked() {
+            self.voice.leave();
+        }
+    }
+
     /// Open the follow dialog for the announcement channel currently open,
     /// loading the channels it is already followed into.
     fn open_follows(&mut self) {
@@ -1186,6 +1307,8 @@ impl App {
     fn reset_to_auth(&mut self) {
         self.user = None;
         self.screen = Screen::Auth;
+        // Leave any voice channel before the session goes away.
+        self.voice.leave();
         // Drop the stored session so a restart after sign-out shows a clean
         // sign-in screen instead of restoring the now-deleted token.
         self.session.clear_token();
@@ -1942,121 +2065,156 @@ impl App {
                 self.ui_user_panel(ui);
             });
 
-        ui.vertical(|ui| {
-            let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-            // Server header
-            if let Some(server) = &self.current_server {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&server.name).heading().size(18.0));
-                });
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(if self.ws_connected {
-                        "connected"
-                    } else {
-                        "connecting…"
-                    })
-                    .small()
-                    .color(if self.ws_connected {
-                        colors.on_surface_muted
-                    } else {
-                        Color32::from_rgb(0xF2, 0xB8, 0xB5)
-                    }),
-                );
-                ui.add_space(8.0);
-            }
-            ui.separator();
+        // The rest scrolls: with a voice panel open, the channels and buttons
+        // can be taller than the window.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+                // Server header
+                if let Some(server) = &self.current_server {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&server.name).heading().size(18.0));
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(if self.ws_connected {
+                            "connected"
+                        } else {
+                            "connecting…"
+                        })
+                        .small()
+                        .color(if self.ws_connected {
+                            colors.on_surface_muted
+                        } else {
+                            Color32::from_rgb(0xF2, 0xB8, 0xB5)
+                        }),
+                    );
+                    ui.add_space(8.0);
+                }
+                ui.separator();
 
-            // Channels header with a create button
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("TEXT CHANNELS").small().weak());
-                let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
-                if add.clicked() {
-                    self.show_create_channel = true;
+                // Channels header with a create button
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("TEXT CHANNELS").small().weak());
+                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                    if add.clicked() {
+                        self.show_create_channel = true;
+                    }
+                });
+
+                let channels = self.channels.clone();
+                let current = self.current_channel.as_ref().map(|c| c.id);
+                for channel in channels.iter().filter(|c| c.kind != ChannelKind::Voice) {
+                    let selected = Some(channel.id) == current;
+                    if channel_row(ui, channel, selected) {
+                        self.select_channel(channel.clone());
+                    }
+                }
+
+                if self.channels.is_empty() && self.current_server.is_some() {
+                    ui.label(RichText::new("No channels yet.").small().weak());
+                }
+
+                // Voice channels: one click joins, and the panel below shows who
+                // is connected and speaking.
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("VOICE CHANNELS").small().weak());
+                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                    if add.clicked() {
+                        self.show_create_channel = true;
+                    }
+                });
+                let voice_channels: Vec<Channel> = channels
+                    .iter()
+                    .filter(|c| c.kind == ChannelKind::Voice)
+                    .cloned()
+                    .collect();
+                let voice_channel_id = self.voice.state().channel_id;
+                for channel in &voice_channels {
+                    if channel_row(ui, channel, Some(channel.id) == voice_channel_id) {
+                        // Already in this channel: clicking again does nothing.
+                        if Some(channel.id) != voice_channel_id {
+                            self.join_voice(channel);
+                        }
+                    }
+                }
+                if voice_channels.is_empty() && self.current_server.is_some() {
+                    ui.label(RichText::new("No voice channels yet.").small().weak());
+                }
+
+                // The connected voice channel: participants, mute and deafen.
+                self.ui_voice_panel(ui);
+
+                // Message search. Every member may search the messages they can
+                // see; the server filters results by permission.
+                if self.current_server.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Search;
+                    if ui.add(Button::tonal("Search").full_width()).clicked() {
+                        self.open_search();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Scheduled events. Every member may see them; creating one needs
+                // MANAGE_EVENTS, which the screen itself gates.
+                if self.current_server.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Events;
+                    if ui.add(Button::tonal("Events").full_width()).clicked() {
+                        self.open_events();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Server settings. Only shown when the caller holds MANAGE_ROLES,
+                // so the screen never offers an action the server would refuse.
+                if self.current_server.is_some() && self.can_manage_roles() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Roles;
+                    if ui
+                        .add(Button::tonal("Roles & Permissions").full_width())
+                        .clicked()
+                    {
+                        self.open_roles();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Server settings (verification level). Only shown when the caller
+                // holds MANAGE_SERVER, so the screen never offers an action the
+                // server would refuse.
+                if self.current_server.is_some() && self.can_manage_server() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Settings;
+                    if ui
+                        .add(Button::tonal("Server Settings").full_width())
+                        .clicked()
+                    {
+                        self.open_settings();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
                 }
             });
-
-            let channels = self.channels.clone();
-            let current = self.current_channel.as_ref().map(|c| c.id);
-            for channel in &channels {
-                let selected = Some(channel.id) == current;
-                if channel_row(ui, channel, selected) {
-                    self.select_channel(channel.clone());
-                }
-            }
-
-            if self.channels.is_empty() && self.current_server.is_some() {
-                ui.label(RichText::new("No channels yet.").small().weak());
-            }
-
-            // Message search. Every member may search the messages they can
-            // see; the server filters results by permission.
-            if self.current_server.is_some() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Search;
-                if ui.add(Button::tonal("Search").full_width()).clicked() {
-                    self.open_search();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Scheduled events. Every member may see them; creating one needs
-            // MANAGE_EVENTS, which the screen itself gates.
-            if self.current_server.is_some() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Events;
-                if ui.add(Button::tonal("Events").full_width()).clicked() {
-                    self.open_events();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Server settings. Only shown when the caller holds MANAGE_ROLES,
-            // so the screen never offers an action the server would refuse.
-            if self.current_server.is_some() && self.can_manage_roles() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Roles;
-                if ui
-                    .add(Button::tonal("Roles & Permissions").full_width())
-                    .clicked()
-                {
-                    self.open_roles();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Server settings (verification level). Only shown when the caller
-            // holds MANAGE_SERVER, so the screen never offers an action the
-            // server would refuse.
-            if self.current_server.is_some() && self.can_manage_server() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Settings;
-                if ui
-                    .add(Button::tonal("Server Settings").full_width())
-                    .clicked()
-                {
-                    self.open_settings();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-        });
     }
 
     fn ui_user_panel(&mut self, ui: &mut Ui) {
@@ -3788,6 +3946,7 @@ impl App {
                 ui.add_space(4.0);
                 let kinds = [
                     (ChannelKind::Text, "Text channel"),
+                    (ChannelKind::Voice, "Voice channel"),
                     (ChannelKind::Announcement, "Announcement channel"),
                     (ChannelKind::Forum, "Forum channel"),
                 ];
@@ -3828,15 +3987,21 @@ impl App {
         self.show_create_channel = channel;
         if chosen.is_some() {
             let name = std::mem::take(&mut self.create_channel_name);
+            let kind = self.create_channel_kind;
+            // The next dialog starts on text again.
+            self.create_channel_kind = ChannelKind::Text;
             if !name.trim().is_empty() {
                 if let Some(server) = &self.current_server {
                     self.net.send(Command::CreateChannel {
                         server_id: server.id,
                         name,
-                        kind: self.create_channel_kind,
+                        kind,
                     });
                 }
             }
+        } else if !channel {
+            // Closed without creating: the next dialog starts on text again.
+            self.create_channel_kind = ChannelKind::Text;
         }
 
         // Follow an announcement channel: pick the server and channel the new
@@ -3906,9 +4071,9 @@ impl App {
                             .map(|(_, channels)| channels.clone());
                         match cached {
                             Some(channels) => {
-                                for channel in
-                                    channels.iter().filter(|c| c.kind != ChannelKind::Forum)
-                                {
+                                for channel in channels.iter().filter(|c| {
+                                    !matches!(c.kind, ChannelKind::Forum | ChannelKind::Voice)
+                                }) {
                                     let picked = editor.target_channel_id == channel.id;
                                     let label =
                                         format!("{}{}", channel_marker(channel.kind), channel.name);
@@ -4265,8 +4430,7 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     ui.painter().text(
         egui::pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
-        // Announcement channels are marked so members can tell them apart at
-        // a glance: only permitted roles post into them.
+        // The marker tells the kinds apart at a glance.
         format!("{} {}", channel_marker(channel.kind), channel.name),
         FontId::new(15.0, egui::FontFamily::Proportional),
         text_color,
@@ -4278,6 +4442,7 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
 fn channel_marker(kind: ChannelKind) -> &'static str {
     match kind {
         ChannelKind::Text => "#",
+        ChannelKind::Voice => "\u{266a}",
         ChannelKind::Announcement => "\u{1f4e2}",
         ChannelKind::Forum => "\u{1f4ac}",
     }
