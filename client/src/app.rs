@@ -7,8 +7,9 @@ use std::sync::Arc;
 use carbonis_protocol::{
     invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, CreateEventRequest,
     ForumPost, Invite, Member, Message, Permissions, ReplyReference, Role, ScheduledEvent,
-    SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, UpdateEventRequest, User,
-    VerificationLevel, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, UpdateEventRequest,
+    UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen, WelcomeSuggestion,
+    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -190,6 +191,28 @@ struct FollowEditor {
     target_channel_id: Uuid,
 }
 
+/// The welcome-screen form in server settings.
+struct WelcomeEditor {
+    enabled: bool,
+    description: String,
+    /// The suggested channels and the line typed for each.
+    channels: Vec<(Uuid, String)>,
+}
+
+impl WelcomeEditor {
+    fn from_screen(screen: &WelcomeScreen) -> Self {
+        Self {
+            enabled: screen.enabled,
+            description: screen.description.clone(),
+            channels: screen
+                .channels
+                .iter()
+                .map(|c| (c.channel_id, c.line.clone()))
+                .collect(),
+        }
+    }
+}
+
 /// Render Unix milliseconds as the local `YYYY-MM-DD` and `HH:MM` pair used by
 /// the event editor. Empty strings when the timestamp cannot be rendered.
 fn split_local_time(ms: i64) -> (String, String) {
@@ -294,6 +317,12 @@ pub struct App {
     /// The verification duration picked in the settings screen, in seconds,
     /// held as the user typed it.
     settings_duration: String,
+
+    // welcome screen
+    /// The current server's welcome screen; its `show` flag opens the dialog.
+    welcome: Option<WelcomeScreen>,
+    /// The form in server settings, once the screen has been loaded.
+    welcome_editor: Option<WelcomeEditor>,
 
     // scheduled events
     /// The current server's upcoming events, soonest first.
@@ -404,6 +433,8 @@ impl App {
             role_editor: None,
             settings_level: VerificationLevel::None,
             settings_duration: String::new(),
+            welcome: None,
+            welcome_editor: None,
             events: Vec::new(),
             event_editor: None,
             confirm_delete_event: None,
@@ -495,6 +526,23 @@ impl App {
                             self.role_editor = None;
                         }
                     }
+                }
+            }
+            Event::Welcome(screen) => {
+                if self.current_server.as_ref().map(|s| s.id) != Some(screen.server_id) {
+                    return; // stale
+                }
+                // Fill the settings form once; never overwrite what is typed.
+                if self.view == MainView::Settings && self.welcome_editor.is_none() {
+                    self.welcome_editor = Some(WelcomeEditor::from_screen(&screen));
+                }
+                self.welcome = Some(screen);
+            }
+            Event::WelcomeSaved(screen) => {
+                self.toasts.add(Toast::new("Welcome screen saved."));
+                if self.current_server.as_ref().map(|s| s.id) == Some(screen.server_id) {
+                    self.welcome_editor = Some(WelcomeEditor::from_screen(&screen));
+                    self.welcome = Some(screen);
                 }
             }
             Event::Events(events) => {
@@ -873,6 +921,11 @@ impl App {
     }
 
     fn apply_server_detail(&mut self, detail: ServerDetail) {
+        // Another server's welcome screen and form do not carry over.
+        if self.current_server.as_ref().map(|s| s.id) != Some(detail.server.id) {
+            self.welcome = None;
+            self.welcome_editor = None;
+        }
         self.current_server = Some(detail.server.clone());
         self.channels = detail.channels;
         self.members = detail.members;
@@ -888,6 +941,9 @@ impl App {
         self.confirm_delete_event = None;
         if let Some(server) = &self.current_server {
             self.net.send(Command::LoadEvents {
+                server_id: server.id,
+            });
+            self.net.send(Command::LoadWelcome {
                 server_id: server.id,
             });
         }
@@ -1115,6 +1171,8 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.welcome = None;
+        self.welcome_editor = None;
         self.follow_target_channels.clear();
         self.clear_forum();
         self.ws_connected = false;
@@ -1323,13 +1381,27 @@ impl App {
     /// verification level.
     fn open_settings(&mut self) {
         self.view = MainView::Settings;
+        self.welcome_editor = None;
         if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadWelcome {
+                server_id: server.id,
+            });
             self.settings_level = server.verification_level;
             self.settings_duration = if server.verification_duration_secs > 0 {
                 server.verification_duration_secs.to_string()
             } else {
                 String::new()
             };
+        }
+    }
+
+    /// Close the welcome screen for good.
+    fn dismiss_welcome(&mut self) {
+        if let Some(screen) = self.welcome.as_mut() {
+            screen.show = false;
+            self.net.send(Command::DismissWelcome {
+                server_id: screen.server_id,
+            });
         }
     }
 
@@ -2774,6 +2846,16 @@ impl App {
         ui.separator();
         ui.add_space(6.0);
 
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            self.ui_verification_settings(ui, &server);
+            ui.add_space(16.0);
+            ui.separator();
+            ui.add_space(6.0);
+            self.ui_welcome_settings(ui, &server);
+        });
+    }
+
+    fn ui_verification_settings(&mut self, ui: &mut Ui, server: &Server) {
         ui.label(RichText::new("Verification").heading().size(16.0));
         ui.label(
             RichText::new(
@@ -2855,6 +2937,80 @@ impl App {
                 });
                 self.toasts.add(Toast::new("Verification level updated."));
             }
+        }
+    }
+
+    /// The welcome-screen form: description, suggested channels and whether
+    /// new members see it.
+    fn ui_welcome_settings(&mut self, ui: &mut Ui, server: &Server) {
+        ui.label(RichText::new("Welcome screen").heading().size(16.0));
+        ui.label(
+            RichText::new("New members see it when they first enter the server.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(8.0);
+        let Some(editor) = self.welcome_editor.as_mut() else {
+            ui.label(RichText::new("Loading\u{2026}").weak());
+            return;
+        };
+        ui.checkbox(
+            &mut editor.enabled,
+            "Show the welcome screen to new members",
+        );
+        ui.add_space(4.0);
+        ui.add(TextField::new(&mut editor.description, "Short description").multiline(3));
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Suggested channels (up to {MAX_WELCOME_CHANNELS})")).strong(),
+        );
+        for channel in &self.channels {
+            let picked = editor.channels.iter().position(|(id, _)| *id == channel.id);
+            let mut checked = picked.is_some();
+            let full = editor.channels.len() >= MAX_WELCOME_CHANNELS;
+            let label = format!("{} {}", channel_marker(channel.kind), channel.name);
+            if ui
+                .add_enabled(checked || !full, egui::Checkbox::new(&mut checked, label))
+                .changed()
+            {
+                match picked {
+                    Some(at) => {
+                        editor.channels.remove(at);
+                    }
+                    None => editor.channels.push((channel.id, String::new())),
+                }
+            }
+            if let Some((_, line)) = editor.channels.iter_mut().find(|(id, _)| *id == channel.id) {
+                ui.indent(channel.id, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(line)
+                            .hint_text("What this channel is for")
+                            .char_limit(MAX_WELCOME_LINE)
+                            .desired_width(320.0),
+                    );
+                });
+            }
+        }
+        ui.add_space(12.0);
+        if ui.add(Button::filled("Save welcome screen")).clicked() {
+            // Shown in the order of the channel list.
+            let channels = self
+                .channels
+                .iter()
+                .filter_map(|c| editor.channels.iter().find(|(id, _)| *id == c.id))
+                .map(|(channel_id, line)| WelcomeSuggestion {
+                    channel_id: *channel_id,
+                    line: line.clone(),
+                })
+                .collect();
+            self.net.send(Command::SaveWelcome {
+                server_id: server.id,
+                request: UpdateWelcomeRequest {
+                    enabled: editor.enabled,
+                    description: editor.description.clone(),
+                    channels,
+                },
+            });
         }
     }
 
@@ -3216,6 +3372,44 @@ impl App {
 
     fn ui_dialogs(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+
+        // The welcome screen of a server just joined.
+        if let Some(screen) = self.welcome.clone().filter(|w| w.show) {
+            let name = self
+                .current_server
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let mut open = true;
+            let mut picked: Option<Uuid> = None;
+            let chosen = Dialog::new(&mut open, format!("Welcome to {name}"))
+                .action("Got it", ())
+                .show_with(ui, |ui| {
+                    ui.set_width(360.0);
+                    ui.add(egui::Label::new(&screen.description).wrap());
+                    for channel in &screen.channels {
+                        ui.add_space(8.0);
+                        let label = format!("{} {}", channel_marker(channel.kind), channel.name);
+                        if ui.add(Button::tonal(label).full_width()).clicked() {
+                            picked = Some(channel.channel_id);
+                        }
+                        if !channel.line.is_empty() {
+                            ui.add(
+                                egui::Label::new(RichText::new(&channel.line).small().weak())
+                                    .wrap(),
+                            );
+                        }
+                    }
+                });
+            if let Some(channel) = picked.and_then(|id| self.channels.iter().find(|c| c.id == id)) {
+                let channel = channel.clone();
+                self.back_to_chat();
+                self.select_channel(channel);
+                self.dismiss_welcome();
+            } else if chosen.is_some() || !open {
+                self.dismiss_welcome();
+            }
+        }
 
         // The "add a server" menu.
         let mut add = self.show_add;
