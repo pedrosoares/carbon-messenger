@@ -58,6 +58,10 @@ pub enum Action {
     ManageAutoMod,
     /// View the server's audit log of moderation actions.
     ViewAuditLog,
+    /// Connect to a voice channel.
+    Connect,
+    /// Speak in a voice channel (publish audio).
+    Speak,
 }
 
 impl Action {
@@ -77,6 +81,8 @@ impl Action {
             Action::PostAnnouncement => Permissions::POST_ANNOUNCEMENTS,
             Action::ManageAutoMod => Permissions::MANAGE_AUTOMOD,
             Action::ViewAuditLog => Permissions::VIEW_AUDIT_LOG,
+            Action::Connect => Permissions::CONNECT,
+            Action::Speak => Permissions::SPEAK,
         }
     }
 }

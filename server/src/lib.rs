@@ -6,6 +6,7 @@ pub mod audit;
 pub mod auth;
 pub mod automod;
 pub mod bots;
+pub mod commands;
 pub mod error;
 pub mod events;
 pub mod forum;
@@ -15,7 +16,9 @@ pub mod search;
 pub mod state;
 pub mod uploads;
 pub mod verification;
+pub mod voice;
 pub mod webhooks;
+pub mod welcome;
 pub mod ws;
 
 pub use state::{open_db, AppState, Hub, SharedHub};

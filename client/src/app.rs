@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use carbonis_protocol::{
     invite_code_from_input, Attachment, AuditLogEntry, Channel, ChannelFollow, ChannelKind,
-    CreateEventRequest, ForumPost, Invite, Member, Message, ModerationAction, Permissions,
-    ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
-    ServerEvent, UpdateEventRequest, User, VerificationLevel, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    CreateEventRequest, ForumPost, Invite, InvokeCommandRequest, Member, Message, ModerationAction,
+    Permissions, ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server,
+    ServerDetail, ServerEvent, SlashCommand, UpdateEventRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, WelcomeScreen, WelcomeSuggestion, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS,
+    MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -19,6 +21,8 @@ use uuid::Uuid;
 
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
+use crate::slash;
+use crate::voice::{VoiceManager, VoiceStatus};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -40,6 +44,9 @@ const TIMEOUT_PRESETS: &[(&str, i64)] = &[
 ];
 
 /// The emoji offered by the reaction picker.
+/// The most the slash command list grows before scrolling.
+const SLASH_LIST_HEIGHT: f32 = 132.0;
+
 const EMOJI_PICKER: &[&str] = &[
     "\u{1f44d}",
     "\u{1f44e}",
@@ -190,6 +197,28 @@ struct FollowEditor {
     target_channel_id: Uuid,
 }
 
+/// The welcome-screen form in server settings.
+struct WelcomeEditor {
+    enabled: bool,
+    description: String,
+    /// The suggested channels and the line typed for each.
+    channels: Vec<(Uuid, String)>,
+}
+
+impl WelcomeEditor {
+    fn from_screen(screen: &WelcomeScreen) -> Self {
+        Self {
+            enabled: screen.enabled,
+            description: screen.description.clone(),
+            channels: screen
+                .channels
+                .iter()
+                .map(|c| (c.channel_id, c.line.clone()))
+                .collect(),
+        }
+    }
+}
+
 /// Render Unix milliseconds as the local `YYYY-MM-DD` and `HH:MM` pair used by
 /// the event editor. Empty strings when the timestamp cannot be rendered.
 fn split_local_time(ms: i64) -> (String, String) {
@@ -203,10 +232,16 @@ fn split_local_time(ms: i64) -> (String, String) {
     }
 }
 
+/// The answer to "which slash commands can I run here?".
+type CommandList = Result<Vec<SlashCommand>, String>;
+
 pub struct App {
     // networking
     net: NetHandle,
     evt_rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    /// The voice channel connection: join/leave, mute/deafen and the
+    /// participant list.
+    voice: VoiceManager,
 
     // session
     session: Session,
@@ -233,6 +268,16 @@ pub struct App {
     messages: Vec<Message>,
     has_more: bool,
     input: String,
+    /// The slash commands of one channel, loaded when "/" is typed there:
+    /// `None` inside while loading, an error when they cannot be run.
+    slash_commands: Option<(Uuid, Option<CommandList>)>,
+    /// The bot whose command was picked from the list, for when two bots
+    /// share a command name.
+    picked_bot: Option<Uuid>,
+    /// Put the cursor back at the end of the composer on the next frame.
+    refocus_input: bool,
+    /// Names of the slash commands still waiting for their bot.
+    running_commands: Vec<String>,
     /// The message the next sent message replies to, with its quote. Set by
     /// the reply affordance on a message and cleared once the reply is sent
     /// or cancelled.
@@ -294,6 +339,12 @@ pub struct App {
     /// The verification duration picked in the settings screen, in seconds,
     /// held as the user typed it.
     settings_duration: String,
+
+    // welcome screen
+    /// The current server's welcome screen; its `show` flag opens the dialog.
+    welcome: Option<WelcomeScreen>,
+    /// The form in server settings, once the screen has been loaded.
+    welcome_editor: Option<WelcomeEditor>,
 
     // scheduled events
     /// The current server's upcoming events, soonest first.
@@ -361,6 +412,7 @@ impl App {
 
         let session = Session::load();
         let server_url = session.server_url.clone();
+        let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone());
         let (net, evt_rx) = net::spawn(cc.egui_ctx.clone(), session.clone(), handle);
 
         // If we have a stored token, start on the main screen and validate it
@@ -374,6 +426,7 @@ impl App {
         Self {
             net,
             evt_rx,
+            voice,
             session,
             screen,
             user: None,
@@ -393,6 +446,10 @@ impl App {
             messages: Vec::new(),
             has_more: false,
             input: String::new(),
+            slash_commands: None,
+            picked_bot: None,
+            refocus_input: false,
+            running_commands: Vec::new(),
             replying_to: None,
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
@@ -414,6 +471,8 @@ impl App {
             role_editor: None,
             settings_level: VerificationLevel::None,
             settings_duration: String::new(),
+            welcome: None,
+            welcome_editor: None,
             events: Vec::new(),
             event_editor: None,
             confirm_delete_event: None,
@@ -529,6 +588,23 @@ impl App {
                 }
                 self.audit_has_more = page.has_more;
             }
+            Event::Welcome(screen) => {
+                if self.current_server.as_ref().map(|s| s.id) != Some(screen.server_id) {
+                    return; // stale
+                }
+                // Fill the settings form once; never overwrite what is typed.
+                if self.view == MainView::Settings && self.welcome_editor.is_none() {
+                    self.welcome_editor = Some(WelcomeEditor::from_screen(&screen));
+                }
+                self.welcome = Some(screen);
+            }
+            Event::WelcomeSaved(screen) => {
+                self.toasts.add(Toast::new("Welcome screen saved."));
+                if self.current_server.as_ref().map(|s| s.id) == Some(screen.server_id) {
+                    self.welcome_editor = Some(WelcomeEditor::from_screen(&screen));
+                    self.welcome = Some(screen);
+                }
+            }
             Event::Events(events) => {
                 self.events = events;
                 // Drop the editor if the event it was editing went away.
@@ -576,6 +652,20 @@ impl App {
                     Some((_, cached)) => *cached = channels,
                     None => self.follow_target_channels.push((server_id, channels)),
                 }
+            }
+            Event::VoiceTokenReady {
+                channel_id,
+                url,
+                token,
+            } => {
+                // The server checked join permission before issuing the token;
+                // connect to the media server with it.
+                let name = self
+                    .user
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .unwrap_or_default();
+                self.voice.join(url, token, name, channel_id);
             }
             // A file upload finished: show it as a pending attachment in the
             // composer, and fetch a preview if it is an image.
@@ -649,6 +739,21 @@ impl App {
                 self.scroll_pending = true;
             }
             Event::Live(event) => self.handle_live(event),
+            Event::Commands { channel_id, result } => {
+                if let Some((id, commands)) = &mut self.slash_commands {
+                    if *id == channel_id {
+                        *commands = Some(result);
+                    }
+                }
+            }
+            Event::CommandFinished { name, error } => {
+                if let Some(at) = self.running_commands.iter().position(|n| *n == name) {
+                    self.running_commands.remove(at);
+                }
+                if let Some(error) = error {
+                    self.toasts.add(Toast::new(format!("/{name}: {error}")));
+                }
+            }
             Event::WsReady => {
                 self.ws_connected = true;
                 // Catch up on posts created while disconnected.
@@ -895,19 +1000,24 @@ impl App {
                 }
             }
             // The start notice is shown as a toast so the member is told an
-            // event has begun, wherever they are in the app.
+            // event has begun, wherever they are in the app. The server only
+            // sends it to members of the event's server, so it is not tied to
+            // the server that happens to be open.
             ServerEvent::EventStarting { server_id, event } => {
-                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
-                    self.toasts
-                        .add(Toast::new(format!("“{}” is starting now", event.name)));
-                }
+                self.toasts.add(Toast::new(event_start_notice(
+                    &self.servers,
+                    server_id,
+                    &event.name,
+                )));
             }
             // Direct messages arrive over the socket, but the DM screens are
             // a separate ticket; nothing to do with them yet.
             // Channel permission overrides are enforced server-side; the
             // client ignores the event for now (hiding channels and filtering
             // live events are follow-up tickets).
+            // Command invocations are only sent to bots.
             ServerEvent::DmMessageCreated { .. }
+            | ServerEvent::CommandInvoked { .. }
             | ServerEvent::MessageDeleted { .. }
             | ServerEvent::ChannelOverridesUpdated { .. }
             | ServerEvent::Ready => {}
@@ -915,6 +1025,11 @@ impl App {
     }
 
     fn apply_server_detail(&mut self, detail: ServerDetail) {
+        // Another server's welcome screen and form do not carry over.
+        if self.current_server.as_ref().map(|s| s.id) != Some(detail.server.id) {
+            self.welcome = None;
+            self.welcome_editor = None;
+        }
         self.current_server = Some(detail.server.clone());
         self.channels = detail.channels;
         self.members = detail.members;
@@ -930,6 +1045,9 @@ impl App {
         self.confirm_delete_event = None;
         if let Some(server) = &self.current_server {
             self.net.send(Command::LoadEvents {
+                server_id: server.id,
+            });
+            self.net.send(Command::LoadWelcome {
                 server_id: server.id,
             });
         }
@@ -951,7 +1069,9 @@ impl App {
             // The channel is not visible (access removed since the search) or
             // the result is a DM; fall through to the default below.
         }
-        if let Some(first) = self.channels.first().cloned() {
+        // A voice channel is joined, not opened, so it is never the default.
+        let first = self.channels.iter().find(|c| c.kind != ChannelKind::Voice);
+        if let Some(first) = first.cloned() {
             self.select_channel(first);
         } else {
             self.current_channel = None;
@@ -1108,6 +1228,105 @@ impl App {
         self.load_posts();
     }
 
+    /// Ask the server for a voice access token and connect to the media
+    /// server with it. The server checks join permission before issuing the
+    /// token (NFR-2), so a member without Connect is refused here.
+    fn join_voice(&mut self, channel: &Channel) {
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::VoiceToken {
+                server_id: server.id,
+                channel_id: channel.id,
+            });
+        }
+    }
+
+    /// The panel shown under the voice channel list while connected: who is
+    /// in the channel, who is speaking, and the mute/deafen/disconnect
+    /// controls.
+    fn ui_voice_panel(&mut self, ui: &mut Ui) {
+        let state = self.voice.state();
+        let Some(channel_id) = state.channel_id else {
+            // Not connected: surface the last join error, if any.
+            if let Some(err) = state.error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(err)
+                        .small()
+                        .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                );
+            }
+            return;
+        };
+        let channel_name = self
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Voice".to_string());
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Voice: {channel_name}"))
+                    .small()
+                    .strong(),
+            );
+            let status = match state.status {
+                VoiceStatus::Connecting => "connecting…",
+                VoiceStatus::Connected => "connected",
+                VoiceStatus::Disconnected => "",
+            };
+            ui.label(RichText::new(status).small().weak());
+        });
+
+        // Participants: the local user first, then everyone else. Speaking
+        // participants are highlighted in the brand colour.
+        for p in &state.participants {
+            let name = if p.is_self {
+                format!("{} (you)", p.name)
+            } else {
+                p.name.clone()
+            };
+            let mut text = RichText::new(name).small();
+            if p.speaking {
+                text = text.color(BRAND).strong();
+            }
+            ui.horizontal(|ui| {
+                ui.label(text);
+                if p.muted {
+                    ui.label(RichText::new("(muted)").small().weak());
+                }
+            });
+        }
+
+        // The controls wrap so they never overflow the narrow sidebar: Mute
+        // and Deafen share a row when they fit, Disconnect gets its own row.
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let mute_label = if state.muted { "Unmute" } else { "Mute" };
+            if ui
+                .small_button(mute_label)
+                .on_hover_text("Stop others hearing you")
+                .clicked()
+            {
+                self.voice.set_muted(!state.muted);
+            }
+            let deafen_label = if state.deafened { "Undeafen" } else { "Deafen" };
+            if ui
+                .small_button(deafen_label)
+                .on_hover_text("Stop hearing others")
+                .clicked()
+            {
+                self.voice.set_deafened(!state.deafened);
+            }
+        });
+        if ui.small_button("Disconnect").clicked() {
+            self.voice.leave();
+        }
+    }
+
     /// Open the follow dialog for the announcement channel currently open,
     /// loading the channels it is already followed into.
     fn open_follows(&mut self) {
@@ -1137,6 +1356,8 @@ impl App {
     fn reset_to_auth(&mut self) {
         self.user = None;
         self.screen = Screen::Auth;
+        // Leave any voice channel before the session goes away.
+        self.voice.leave();
         // Drop the stored session so a restart after sign-out shows a clean
         // sign-in screen instead of restoring the now-deleted token.
         self.session.clear_token();
@@ -1149,6 +1370,8 @@ impl App {
         self.current_channel = None;
         self.messages.clear();
         self.input.clear();
+        self.slash_commands = None;
+        self.running_commands.clear();
         self.replying_to = None;
         self.message_rects.clear();
         self.view = MainView::Chat;
@@ -1157,6 +1380,8 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.welcome = None;
+        self.welcome_editor = None;
         self.follow_target_channels.clear();
         self.clear_forum();
         self.ws_connected = false;
@@ -1378,7 +1603,11 @@ impl App {
     /// verification level.
     fn open_settings(&mut self) {
         self.view = MainView::Settings;
+        self.welcome_editor = None;
         if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadWelcome {
+                server_id: server.id,
+            });
             self.settings_level = server.verification_level;
             self.settings_duration = if server.verification_duration_secs > 0 {
                 server.verification_duration_secs.to_string()
@@ -1390,6 +1619,16 @@ impl App {
         self.audit_has_more = false;
         if self.can_view_audit_log() {
             self.load_audit_log(None);
+        }
+    }
+
+    /// Close the welcome screen for good.
+    fn dismiss_welcome(&mut self) {
+        if let Some(screen) = self.welcome.as_mut() {
+            screen.show = false;
+            self.net.send(Command::DismissWelcome {
+                server_id: screen.server_id,
+            });
         }
     }
 
@@ -1418,7 +1657,198 @@ impl App {
         self.confirm_delete_event = None;
     }
 
+    /// Load the channel's commands once "/" is typed; forget them otherwise,
+    /// so the next "/" sees an up to date list.
+    fn sync_slash_commands(&mut self) {
+        let ids = self
+            .current_server
+            .as_ref()
+            .zip(self.current_channel.as_ref())
+            .map(|(s, c)| (s.id, c.id));
+        match ids {
+            Some((server_id, channel_id)) if self.input.starts_with('/') => {
+                if self.slash_commands.as_ref().map(|c| c.0) != Some(channel_id) {
+                    self.slash_commands = Some((channel_id, None));
+                    self.net.send(Command::LoadCommands {
+                        server_id,
+                        channel_id,
+                    });
+                }
+            }
+            _ => self.slash_commands = None,
+        }
+    }
+
+    /// What to show above the composer while "/…" is being typed: the matching
+    /// commands while the name is being written, then the one being filled in.
+    fn slash_suggestions(&self) -> Vec<SlashCommand> {
+        let Some(text) = self.input.strip_prefix('/') else {
+            return Vec::new();
+        };
+        let Some((_, Some(Ok(commands)))) = &self.slash_commands else {
+            return Vec::new();
+        };
+        let named = text.contains(char::is_whitespace);
+        let typed = text.split_whitespace().next().unwrap_or("");
+        let mut matching: Vec<SlashCommand> = commands
+            .iter()
+            .filter(|c| {
+                if named {
+                    c.command.name == typed
+                } else {
+                    c.command.name.starts_with(typed)
+                }
+            })
+            .cloned()
+            .collect();
+        if named {
+            matching.sort_by_key(|c| Some(c.bot_id) != self.picked_bot);
+            matching.truncate(1);
+        }
+        matching
+    }
+
+    fn pick_command(&mut self, command: &SlashCommand) {
+        self.input = format!("/{} ", command.command.name);
+        self.picked_bot = Some(command.bot_id);
+        self.refocus_input = true;
+    }
+
+    /// Handle the composer's text as a slash command. Returns `false` when it
+    /// is an ordinary message.
+    fn run_slash_command(&mut self) -> bool {
+        let input = self.input.trim().to_string();
+        let Some((name, rest)) = slash::split(&input) else {
+            return false;
+        };
+        let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) else {
+            return false;
+        };
+        let (server_id, channel_id) = (server.id, channel.id);
+        let commands = match &self.slash_commands {
+            Some((_, Some(Ok(commands)))) => commands,
+            Some((_, Some(Err(error)))) => {
+                let error = format!("/{name}: {error}");
+                self.toasts.add(Toast::new(error));
+                return true;
+            }
+            // Still loading: keep the text for another try.
+            _ => return true,
+        };
+        // A channel without commands treats "/…" as any other text.
+        if commands.is_empty() {
+            return false;
+        }
+        let found = commands
+            .iter()
+            .filter(|c| c.command.name == name)
+            .min_by_key(|c| Some(c.bot_id) != self.picked_bot)
+            .cloned();
+        let Some(found) = found else {
+            // Half a name: complete it to the first match.
+            match self.slash_suggestions().first().cloned() {
+                Some(first) if rest.is_empty() => self.pick_command(&first),
+                _ => self
+                    .toasts
+                    .add(Toast::new(format!("There is no command /{name} here."))),
+            }
+            return true;
+        };
+        match slash::parse_options(&found.command, rest) {
+            Ok(options) => {
+                self.running_commands.push(found.command.name.clone());
+                self.net.send(Command::Invoke {
+                    server_id,
+                    channel_id,
+                    request: InvokeCommandRequest {
+                        bot_id: found.bot_id,
+                        name: found.command.name,
+                        options,
+                    },
+                });
+                self.input.clear();
+            }
+            Err(error) => {
+                self.toasts.add(Toast::new(error));
+                if rest.is_empty() {
+                    self.pick_command(&found);
+                }
+            }
+        }
+        true
+    }
+
+    /// The command list and the commands still running, floating above the
+    /// composer. Floating keeps the field's widget id, and so its focus, the
+    /// same whether or not there is anything to show.
+    fn ui_slash_popup(&mut self, ctx: &egui::Context, field: egui::Rect) {
+        let typing = self.input.starts_with('/');
+        if !typing && self.running_commands.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("slash_popup"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(field.left_top() - egui::vec2(0.0, 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(field.width());
+                    for name in &self.running_commands {
+                        ui.label(
+                            RichText::new(format!("Waiting for the bot to answer /{name}…"))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    if typing {
+                        self.ui_slash_suggestions(ui);
+                    }
+                });
+            });
+    }
+
+    /// The command list, or a line saying why there is none.
+    fn ui_slash_suggestions(&mut self, ui: &mut Ui) {
+        match &self.slash_commands {
+            Some((_, Some(Err(error)))) => {
+                ui.label(
+                    RichText::new(format!("You cannot run commands here: {error}"))
+                        .small()
+                        .weak(),
+                );
+            }
+            Some((_, Some(Ok(commands)))) if commands.is_empty() => {
+                ui.label(RichText::new("No commands in this channel.").small().weak());
+            }
+            _ => {
+                let mut picked = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("slash_commands")
+                    .max_height(SLASH_LIST_HEIGHT)
+                    .show(ui, |ui| {
+                        for command in self.slash_suggestions() {
+                            let text = format!(
+                                "{}  —  {}  ({})",
+                                slash::usage(&command.command),
+                                command.command.description,
+                                command.bot_name
+                            );
+                            if ui.selectable_label(false, text).clicked() {
+                                picked = Some(command);
+                            }
+                        }
+                    });
+                if let Some(command) = picked {
+                    self.pick_command(&command);
+                }
+            }
+        }
+    }
+
     fn send_message(&mut self) {
+        if self.run_slash_command() {
+            return;
+        }
         let content = self.input.trim().to_string();
         // A message may be text, files, or both; it is only empty when there
         // is neither.
@@ -1702,123 +2132,158 @@ impl App {
                 self.ui_user_panel(ui);
             });
 
-        ui.vertical(|ui| {
-            let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-            // Server header
-            if let Some(server) = &self.current_server {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&server.name).heading().size(18.0));
-                });
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(if self.ws_connected {
-                        "connected"
-                    } else {
-                        "connecting…"
-                    })
-                    .small()
-                    .color(if self.ws_connected {
-                        colors.on_surface_muted
-                    } else {
-                        Color32::from_rgb(0xF2, 0xB8, 0xB5)
-                    }),
-                );
-                ui.add_space(8.0);
-            }
-            ui.separator();
+        // The rest scrolls: with a voice panel open, the channels and buttons
+        // can be taller than the window.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+                // Server header
+                if let Some(server) = &self.current_server {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&server.name).heading().size(18.0));
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(if self.ws_connected {
+                            "connected"
+                        } else {
+                            "connecting…"
+                        })
+                        .small()
+                        .color(if self.ws_connected {
+                            colors.on_surface_muted
+                        } else {
+                            Color32::from_rgb(0xF2, 0xB8, 0xB5)
+                        }),
+                    );
+                    ui.add_space(8.0);
+                }
+                ui.separator();
 
-            // Channels header with a create button
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("TEXT CHANNELS").small().weak());
-                let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
-                if add.clicked() {
-                    self.show_create_channel = true;
+                // Channels header with a create button
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("TEXT CHANNELS").small().weak());
+                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                    if add.clicked() {
+                        self.show_create_channel = true;
+                    }
+                });
+
+                let channels = self.channels.clone();
+                let current = self.current_channel.as_ref().map(|c| c.id);
+                for channel in channels.iter().filter(|c| c.kind != ChannelKind::Voice) {
+                    let selected = Some(channel.id) == current;
+                    if channel_row(ui, channel, selected) {
+                        self.select_channel(channel.clone());
+                    }
+                }
+
+                if self.channels.is_empty() && self.current_server.is_some() {
+                    ui.label(RichText::new("No channels yet.").small().weak());
+                }
+
+                // Voice channels: one click joins, and the panel below shows who
+                // is connected and speaking.
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("VOICE CHANNELS").small().weak());
+                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                    if add.clicked() {
+                        self.show_create_channel = true;
+                    }
+                });
+                let voice_channels: Vec<Channel> = channels
+                    .iter()
+                    .filter(|c| c.kind == ChannelKind::Voice)
+                    .cloned()
+                    .collect();
+                let voice_channel_id = self.voice.state().channel_id;
+                for channel in &voice_channels {
+                    if channel_row(ui, channel, Some(channel.id) == voice_channel_id) {
+                        // Already in this channel: clicking again does nothing.
+                        if Some(channel.id) != voice_channel_id {
+                            self.join_voice(channel);
+                        }
+                    }
+                }
+                if voice_channels.is_empty() && self.current_server.is_some() {
+                    ui.label(RichText::new("No voice channels yet.").small().weak());
+                }
+
+                // The connected voice channel: participants, mute and deafen.
+                self.ui_voice_panel(ui);
+
+                // Message search. Every member may search the messages they can
+                // see; the server filters results by permission.
+                if self.current_server.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Search;
+                    if ui.add(Button::tonal("Search").full_width()).clicked() {
+                        self.open_search();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Scheduled events. Every member may see them; creating one needs
+                // MANAGE_EVENTS, which the screen itself gates.
+                if self.current_server.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Events;
+                    if ui.add(Button::tonal("Events").full_width()).clicked() {
+                        self.open_events();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Server settings. Only shown when the caller holds MANAGE_ROLES,
+                // so the screen never offers an action the server would refuse.
+                if self.current_server.is_some() && self.can_manage_roles() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Roles;
+                    if ui
+                        .add(Button::tonal("Roles & Permissions").full_width())
+                        .clicked()
+                    {
+                        self.open_roles();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Server settings (verification level and audit log). Only shown
+                // when the caller may use one of them, so the screen never offers
+                // something the server would refuse.
+                if self.current_server.is_some()
+                    && (self.can_manage_server() || self.can_view_audit_log())
+                {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Settings;
+                    if ui
+                        .add(Button::tonal("Server Settings").full_width())
+                        .clicked()
+                    {
+                        self.open_settings();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
                 }
             });
-
-            let channels = self.channels.clone();
-            let current = self.current_channel.as_ref().map(|c| c.id);
-            for channel in &channels {
-                let selected = Some(channel.id) == current;
-                if channel_row(ui, channel, selected) {
-                    self.select_channel(channel.clone());
-                }
-            }
-
-            if self.channels.is_empty() && self.current_server.is_some() {
-                ui.label(RichText::new("No channels yet.").small().weak());
-            }
-
-            // Message search. Every member may search the messages they can
-            // see; the server filters results by permission.
-            if self.current_server.is_some() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Search;
-                if ui.add(Button::tonal("Search").full_width()).clicked() {
-                    self.open_search();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Scheduled events. Every member may see them; creating one needs
-            // MANAGE_EVENTS, which the screen itself gates.
-            if self.current_server.is_some() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Events;
-                if ui.add(Button::tonal("Events").full_width()).clicked() {
-                    self.open_events();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Server settings. Only shown when the caller holds MANAGE_ROLES,
-            // so the screen never offers an action the server would refuse.
-            if self.current_server.is_some() && self.can_manage_roles() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Roles;
-                if ui
-                    .add(Button::tonal("Roles & Permissions").full_width())
-                    .clicked()
-                {
-                    self.open_roles();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Server settings (verification level and audit log). Only shown
-            // when the caller may use one of them, so the screen never offers
-            // something the server would refuse.
-            if self.current_server.is_some()
-                && (self.can_manage_server() || self.can_view_audit_log())
-            {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Settings;
-                if ui
-                    .add(Button::tonal("Server Settings").full_width())
-                    .clicked()
-                {
-                    self.open_settings();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-        });
     }
 
     fn ui_user_panel(&mut self, ui: &mut Ui) {
@@ -2057,6 +2522,7 @@ impl App {
         // their own row above the field.
         let replying = self.replying_to.is_some();
         let has_pending = !self.pending_attachments.is_empty();
+        self.sync_slash_commands();
         let panel_height =
             (if replying { 92.0 } else { 64.0 }) + if has_pending { 48.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
@@ -2110,10 +2576,27 @@ impl App {
                             .unwrap_or("")
                     ));
                     let response = ui.add(field);
-                    let enter = ctx_input_enter(ui);
-                    if (response.has_focus() && enter) || send_clicked {
+                    if std::mem::take(&mut self.refocus_input) {
+                        response.request_focus();
+                        let end = egui::text::CCursor::new(self.input.chars().count());
+                        if let Some(mut edit) =
+                            egui::text_edit::TextEditState::load(ui.ctx(), response.id)
+                        {
+                            edit.cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            edit.store(ui.ctx(), response.id);
+                        }
+                    }
+                    // A single-line field gives up focus on Enter, so that is
+                    // the frame to look for; take the focus back afterwards.
+                    let entered = response.lost_focus() && ctx_input_enter(ui);
+                    if entered {
+                        response.request_focus();
+                    }
+                    if entered || send_clicked {
                         self.send_message();
                     }
+                    self.ui_slash_popup(ui.ctx(), response.rect);
                 });
             });
 
@@ -2834,9 +3317,17 @@ impl App {
         scroll_area(ui.ctx()).show(ui, |ui| {
             if can_manage {
                 self.ui_verification_settings(ui, &server);
-                ui.add_space(20.0);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(6.0);
+                self.ui_welcome_settings(ui, &server);
             }
             if can_audit {
+                if can_manage {
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
                 self.ui_audit_log(ui);
             }
         });
@@ -2964,6 +3455,80 @@ impl App {
             if ui.add(Button::text("Load older entries")).clicked() {
                 self.load_audit_log(self.audit_entries.last().map(|e| e.id));
             }
+        }
+    }
+
+    /// The welcome-screen form: description, suggested channels and whether
+    /// new members see it.
+    fn ui_welcome_settings(&mut self, ui: &mut Ui, server: &Server) {
+        ui.label(RichText::new("Welcome screen").heading().size(16.0));
+        ui.label(
+            RichText::new("New members see it when they first enter the server.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(8.0);
+        let Some(editor) = self.welcome_editor.as_mut() else {
+            ui.label(RichText::new("Loading\u{2026}").weak());
+            return;
+        };
+        ui.checkbox(
+            &mut editor.enabled,
+            "Show the welcome screen to new members",
+        );
+        ui.add_space(4.0);
+        ui.add(TextField::new(&mut editor.description, "Short description").multiline(3));
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Suggested channels (up to {MAX_WELCOME_CHANNELS})")).strong(),
+        );
+        for channel in &self.channels {
+            let picked = editor.channels.iter().position(|(id, _)| *id == channel.id);
+            let mut checked = picked.is_some();
+            let full = editor.channels.len() >= MAX_WELCOME_CHANNELS;
+            let label = format!("{} {}", channel_marker(channel.kind), channel.name);
+            if ui
+                .add_enabled(checked || !full, egui::Checkbox::new(&mut checked, label))
+                .changed()
+            {
+                match picked {
+                    Some(at) => {
+                        editor.channels.remove(at);
+                    }
+                    None => editor.channels.push((channel.id, String::new())),
+                }
+            }
+            if let Some((_, line)) = editor.channels.iter_mut().find(|(id, _)| *id == channel.id) {
+                ui.indent(channel.id, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(line)
+                            .hint_text("What this channel is for")
+                            .char_limit(MAX_WELCOME_LINE)
+                            .desired_width(320.0),
+                    );
+                });
+            }
+        }
+        ui.add_space(12.0);
+        if ui.add(Button::filled("Save welcome screen")).clicked() {
+            // Shown in the order of the channel list.
+            let channels = self
+                .channels
+                .iter()
+                .filter_map(|c| editor.channels.iter().find(|(id, _)| *id == c.id))
+                .map(|(channel_id, line)| WelcomeSuggestion {
+                    channel_id: *channel_id,
+                    line: line.clone(),
+                })
+                .collect();
+            self.net.send(Command::SaveWelcome {
+                server_id: server.id,
+                request: UpdateWelcomeRequest {
+                    enabled: editor.enabled,
+                    description: editor.description.clone(),
+                    channels,
+                },
+            });
         }
     }
 
@@ -3326,6 +3891,44 @@ impl App {
     fn ui_dialogs(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
 
+        // The welcome screen of a server just joined.
+        if let Some(screen) = self.welcome.clone().filter(|w| w.show) {
+            let name = self
+                .current_server
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let mut open = true;
+            let mut picked: Option<Uuid> = None;
+            let chosen = Dialog::new(&mut open, format!("Welcome to {name}"))
+                .action("Got it", ())
+                .show_with(ui, |ui| {
+                    ui.set_width(360.0);
+                    ui.add(egui::Label::new(&screen.description).wrap());
+                    for channel in &screen.channels {
+                        ui.add_space(8.0);
+                        let label = format!("{} {}", channel_marker(channel.kind), channel.name);
+                        if ui.add(Button::tonal(label).full_width()).clicked() {
+                            picked = Some(channel.channel_id);
+                        }
+                        if !channel.line.is_empty() {
+                            ui.add(
+                                egui::Label::new(RichText::new(&channel.line).small().weak())
+                                    .wrap(),
+                            );
+                        }
+                    }
+                });
+            if let Some(channel) = picked.and_then(|id| self.channels.iter().find(|c| c.id == id)) {
+                let channel = channel.clone();
+                self.back_to_chat();
+                self.select_channel(channel);
+                self.dismiss_welcome();
+            } else if chosen.is_some() || !open {
+                self.dismiss_welcome();
+            }
+        }
+
         // The "add a server" menu.
         let mut add = self.show_add;
         let chosen = Dialog::new(&mut add, "Add a server")
@@ -3488,6 +4091,7 @@ impl App {
                 ui.add_space(4.0);
                 let kinds = [
                     (ChannelKind::Text, "Text channel"),
+                    (ChannelKind::Voice, "Voice channel"),
                     (ChannelKind::Announcement, "Announcement channel"),
                     (ChannelKind::Forum, "Forum channel"),
                 ];
@@ -3528,15 +4132,21 @@ impl App {
         self.show_create_channel = channel;
         if chosen.is_some() {
             let name = std::mem::take(&mut self.create_channel_name);
+            let kind = self.create_channel_kind;
+            // The next dialog starts on text again.
+            self.create_channel_kind = ChannelKind::Text;
             if !name.trim().is_empty() {
                 if let Some(server) = &self.current_server {
                     self.net.send(Command::CreateChannel {
                         server_id: server.id,
                         name,
-                        kind: self.create_channel_kind,
+                        kind,
                     });
                 }
             }
+        } else if !channel {
+            // Closed without creating: the next dialog starts on text again.
+            self.create_channel_kind = ChannelKind::Text;
         }
 
         // Follow an announcement channel: pick the server and channel the new
@@ -3606,9 +4216,9 @@ impl App {
                             .map(|(_, channels)| channels.clone());
                         match cached {
                             Some(channels) => {
-                                for channel in
-                                    channels.iter().filter(|c| c.kind != ChannelKind::Forum)
-                                {
+                                for channel in channels.iter().filter(|c| {
+                                    !matches!(c.kind, ChannelKind::Forum | ChannelKind::Voice)
+                                }) {
                                     let picked = editor.target_channel_id == channel.id;
                                     let label =
                                         format!("{}{}", channel_marker(channel.kind), channel.name);
@@ -3965,8 +4575,7 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     ui.painter().text(
         egui::pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
-        // Announcement channels are marked so members can tell them apart at
-        // a glance: only permitted roles post into them.
+        // The marker tells the kinds apart at a glance.
         format!("{} {}", channel_marker(channel.kind), channel.name),
         FontId::new(15.0, egui::FontFamily::Proportional),
         text_color,
@@ -3978,8 +4587,19 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
 fn channel_marker(kind: ChannelKind) -> &'static str {
     match kind {
         ChannelKind::Text => "#",
+        ChannelKind::Voice => "\u{266a}",
         ChannelKind::Announcement => "\u{1f4e2}",
         ChannelKind::Forum => "\u{1f4ac}",
+    }
+}
+
+/// The text of an event's start notice, naming the server it is in. The name
+/// is left out in the rare case the server list has not loaded yet, so the
+/// notice is never lost.
+fn event_start_notice(servers: &[Server], server_id: Uuid, event_name: &str) -> String {
+    match servers.iter().find(|s| s.id == server_id) {
+        Some(server) => format!("“{event_name}” is starting now in {}", server.name),
+        None => format!("“{event_name}” is starting now"),
     }
 }
 
