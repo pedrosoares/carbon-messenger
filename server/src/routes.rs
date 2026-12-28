@@ -111,6 +111,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::announcements::router(state.clone()))
         .merge(crate::forum::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
+        .merge(crate::commands::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))
         .merge(crate::webhooks::router(state))
@@ -806,7 +807,7 @@ async fn list_messages(
 
 pub(crate) const MAX_MESSAGE_LEN: usize = 2000;
 
-async fn send_message(
+pub(crate) async fn send_message(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, channel_id)): Path<(String, String)>,
