@@ -183,6 +183,35 @@ server's members like any other message.
 Copies keep their source even if the announcement channel is later deleted:
 the source is stored on the copy itself.
 
+## Incoming webhooks and GitHub
+
+A member with **Manage Webhooks** creates a webhook for a text or announcement
+channel. The response holds its `token`, shown only once; the webhook address
+is `/api/webhooks/{token}`. `secret` is optional (up to 256 characters):
+
+```sh
+curl -X POST http://localhost:8080/api/servers/<server-id>/channels/<channel-id>/webhooks \
+  -H "Authorization: Bearer <session-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "GitHub", "secret": "<a long random string>"}'
+```
+
+Any service can post `{"content": "...", "username": "optional"}` to the
+address. When the webhook has a secret, every post must carry
+`X-Hub-Signature-256: sha256=<hex HMAC-SHA256 of the body>`, or it is refused
+with 403.
+
+To connect GitHub, add a webhook in the repository's settings with:
+
+- **Payload URL**: `http://<your-server>/api/webhooks/<token>`
+- **Content type**: `application/json` (not GitHub's default form encoding)
+- **Secret**: the same `secret` as above, or empty if the webhook has none
+- **Events**: pushes, pull requests and issues
+
+Those three events post a message with the repository, who did it, the title
+or commits, and a link. Other events (including GitHub's `ping`) are answered
+with 204 and post nothing.
+
 ## Test
 
 ```sh
