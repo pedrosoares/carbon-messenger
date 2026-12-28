@@ -132,6 +132,8 @@ impl Permissions {
     pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
     /// Create, view and revoke a channel's incoming webhooks.
     pub const MANAGE_WEBHOOKS: Self = Self(1u64 << 16);
+    /// Create, edit and delete the server's AutoMod message filters.
+    pub const MANAGE_AUTOMOD: Self = Self(1u64 << 17);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -201,6 +203,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::STREAM, "Stream"),
     (Permissions::MANAGE_EVENTS, "Manage Events"),
     (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
+    (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -453,6 +456,82 @@ pub struct MemberTimeout {
     pub expires_at: i64,
 }
 
+/// What an AutoMod rule filters on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoModRuleKind {
+    /// Block messages containing a word or phrase (case-insensitive).
+    BlockedWord,
+    /// Block messages containing links.
+    BlockLinks,
+    /// Limit how many messages a member may post per time window.
+    RateLimit,
+}
+
+/// One automatic message filter of a server.
+///
+/// The server checks every message about to be posted against the server's
+/// rules and blocks a match before it is stored or delivered, telling the
+/// author why. Members holding any role listed in `exempt_role_ids` are not
+/// filtered by this rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoModRule {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub kind: AutoModRuleKind,
+    /// The word or phrase a [`AutoModRuleKind::BlockedWord`] rule matches,
+    /// case-insensitively. `None` for the other kinds.
+    pub pattern: Option<String>,
+    /// Whether the rule is active. A disabled rule is kept but not enforced.
+    pub enabled: bool,
+    /// [`AutoModRuleKind::RateLimit`] only: the maximum number of messages a
+    /// member may post per window. `None` for the other kinds.
+    pub max_messages: Option<i64>,
+    /// [`AutoModRuleKind::RateLimit`] only: the window length in seconds.
+    /// `None` for the other kinds.
+    pub window_secs: Option<i64>,
+    /// Roles whose members are exempt from this rule.
+    pub exempt_role_ids: Vec<Uuid>,
+    pub created_at: i64,
+}
+
+/// The body for creating an AutoMod rule.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateAutoModRuleRequest {
+    pub kind: AutoModRuleKind,
+    /// Required for [`AutoModRuleKind::BlockedWord`]; ignored otherwise.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Required for [`AutoModRuleKind::RateLimit`]; ignored otherwise.
+    #[serde(default)]
+    pub max_messages: Option<i64>,
+    /// Required for [`AutoModRuleKind::RateLimit`]; ignored otherwise.
+    #[serde(default)]
+    pub window_secs: Option<i64>,
+    /// Roles whose members are exempt from this rule. Each must be a role of
+    /// the server.
+    #[serde(default)]
+    pub exempt_role_ids: Vec<Uuid>,
+}
+
+/// The body for editing an AutoMod rule. Only the fields present are changed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateAutoModRuleRequest {
+    /// New word or phrase for a [`AutoModRuleKind::BlockedWord`] rule.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Turn the rule on or off.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_messages: Option<i64>,
+    #[serde(default)]
+    pub window_secs: Option<i64>,
+    /// Replaces the rule's exempt roles. An empty list exempts nobody.
+    #[serde(default)]
+    pub exempt_role_ids: Option<Vec<Uuid>>,
+}
+
 /// The body for creating a bot.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateBotRequest {
@@ -460,15 +539,49 @@ pub struct CreateBotRequest {
     pub name: String,
 }
 
-/// A conversation (DM or, later, group chat).
+/// A conversation: a one-to-one direct message or a group chat.
+///
+/// DMs have exactly two members and no name; `recipient` is the other
+/// participant. Groups have a `name` and any number of members;
+/// `recipient` is `None`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: Uuid,
-    /// "dm" for one-to-one; "group" reserved for group chats.
+    /// "dm" for one-to-one; "group" for group chats.
     pub kind: String,
-    /// The other participant (for DMs).
-    pub recipient: User,
+    /// The group's display name; `None` for DMs.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The other participant of a DM; `None` for groups.
+    #[serde(default)]
+    pub recipient: Option<User>,
     pub created_at: i64,
+}
+
+/// Creating a group chat. `user_ids` must hold at least two distinct users
+/// other than the creator, each sharing a server with the creator. `name` is
+/// optional and defaults to "Group".
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateGroupRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub user_ids: Vec<Uuid>,
+}
+
+/// A member of a conversation. Returned by the member-list and add-member
+/// endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMember {
+    pub user_id: Uuid,
+    pub username: String,
+    /// Unix milliseconds.
+    pub joined_at: i64,
+}
+
+/// Adding a user to a group chat.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AddConversationMemberRequest {
+    pub user_id: Uuid,
 }
 
 /// Request body for starting a DM.
@@ -639,8 +752,8 @@ pub enum ServerEvent {
         user_id: Uuid,
         role_ids: Vec<Uuid>,
     },
-    /// A new direct message. Sent to every connected socket of both
-    /// conversation participants.
+    /// A new conversation message (DM or group chat). Sent to every connected
+    /// socket of the conversation's members.
     DmMessageCreated {
         conversation_id: Uuid,
         message: ConversationMessage,
