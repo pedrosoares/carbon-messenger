@@ -4,6 +4,8 @@
 //! Timestamps are Unix milliseconds so both sides can format them without
 //! agreeing on a date library.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -49,12 +51,15 @@ pub struct Server {
     pub verification_duration_secs: i64,
 }
 
-/// The kind of a channel.
+/// The kind of a channel. Text channels carry messages; voice channels are
+/// drop-in audio rooms a member joins and leaves with one click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelKind {
     /// An ordinary chat channel.
     Text,
+    /// A drop-in voice channel.
+    Voice,
     /// An announcement channel: only roles holding the Post Announcements
     /// permission post into it, and everyone with access reads it. Other
     /// servers may follow it, and new announcements are copied into a channel
@@ -247,13 +252,16 @@ impl Permissions {
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
     /// The permissions every member gets through the server's `@everyone`
-    /// role: enough to use a text server, nothing that manages it.
+    /// role: enough to use a text server and drop into voice, nothing that
+    /// manages it.
     pub const DEFAULT: Self = Self(
         Self::VIEW_SERVER.bits()
             | Self::VIEW_CHANNEL.bits()
             | Self::POST_MESSAGE.bits()
             | Self::CREATE_CHANNEL.bits()
-            | Self::CREATE_INVITE.bits(),
+            | Self::CREATE_INVITE.bits()
+            | Self::CONNECT.bits()
+            | Self::SPEAK.bits(),
     );
 
     /// The raw bitset.
@@ -526,6 +534,50 @@ pub struct UpdateVerificationRequest {
     pub duration_secs: i64,
 }
 
+/// The most channels a welcome screen suggests.
+pub const MAX_WELCOME_CHANNELS: usize = 5;
+/// The longest welcome description, in characters.
+pub const MAX_WELCOME_DESCRIPTION: usize = 500;
+/// The longest line under a suggested channel, in characters.
+pub const MAX_WELCOME_LINE: usize = 100;
+
+/// A server's welcome screen, as one caller sees it: channels they cannot view
+/// are left out, and a disabled screen is empty unless they can edit it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelcomeScreen {
+    pub server_id: Uuid,
+    pub enabled: bool,
+    pub description: String,
+    pub channels: Vec<WelcomeChannel>,
+    /// Whether to show it to the caller now: they are a new member who has
+    /// not dismissed it.
+    pub show: bool,
+}
+
+/// A suggested channel on a welcome screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelcomeChannel {
+    pub channel_id: Uuid,
+    pub name: String,
+    pub kind: ChannelKind,
+    pub line: String,
+}
+
+/// Replacing a server's welcome screen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateWelcomeRequest {
+    pub enabled: bool,
+    pub description: String,
+    /// In the order they are shown.
+    pub channels: Vec<WelcomeSuggestion>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WelcomeSuggestion {
+    pub channel_id: Uuid,
+    pub line: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateChannelRequest {
     pub name: String,
@@ -681,6 +733,74 @@ pub struct CreateBotRequest {
     pub name: String,
 }
 
+/// The type of a slash command option's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOptionKind {
+    String,
+    Integer,
+    Boolean,
+}
+
+/// One option a slash command accepts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOption {
+    pub name: String,
+    pub description: String,
+    pub kind: CommandOptionKind,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// A slash command as a bot registers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandDefinition {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub options: Vec<CommandOption>,
+}
+
+/// The body a bot sends to register its commands. The list replaces whatever
+/// the bot had registered before.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterCommandsRequest {
+    pub commands: Vec<CommandDefinition>,
+}
+
+/// A command that can be run in a channel, with the bot that handles it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    pub bot_id: Uuid,
+    pub bot_name: String,
+    #[serde(flatten)]
+    pub command: CommandDefinition,
+}
+
+/// The value given for a command option.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OptionValue {
+    Boolean(bool),
+    Integer(i64),
+    String(String),
+}
+
+/// The body for running a command in a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InvokeCommandRequest {
+    pub bot_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub options: BTreeMap<String, OptionValue>,
+}
+
+/// The body a bot sends to answer a command.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InteractionReplyRequest {
+    pub content: String,
+}
+
 /// A conversation: a one-to-one direct message or a group chat.
 ///
 /// DMs have exactly two members and no name; `recipient` is the other
@@ -772,6 +892,20 @@ pub struct SetChannelOverridesRequest {
     /// ones. Only entries that differ from "inherit" need to be listed; a
     /// role with no entry follows its server-wide permissions.
     pub overrides: Vec<ChannelOverride>,
+}
+
+/// What a client needs to connect to a voice channel's media server.
+///
+/// The server checks join permission before handing out the token, so a client
+/// that was refused never receives one and cannot connect. The media-server
+/// URL and the signing key come from the server's configuration, never from
+/// the client, so switching backends is a server-side change only.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceTokenResponse {
+    /// The media server to connect to, e.g. `ws://localhost:7880`.
+    pub url: String,
+    /// A signed access token scoped to this channel's room.
+    pub token: String,
 }
 
 /// The body for creating an incoming webhook.
@@ -872,6 +1006,17 @@ pub enum ServerEvent {
         server_id: Uuid,
         channel_id: Uuid,
         message: Message,
+    },
+    /// Someone ran one of a bot's slash commands. Sent only to that bot, which
+    /// answers with `POST /api/interactions/{interaction_id}/reply`.
+    CommandInvoked {
+        server_id: Uuid,
+        channel_id: Uuid,
+        interaction_id: Uuid,
+        command: String,
+        options: BTreeMap<String, OptionValue>,
+        user_id: Uuid,
+        username: String,
     },
     /// The reactions on one message changed.
     MessageReactionsUpdated {

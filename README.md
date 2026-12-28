@@ -105,6 +105,10 @@ except the ones a bot itself calls, which use the bot token the same way.
 | GET    | `/api/bots`                         | any signed-in user | List your bots (never includes tokens)              |
 | POST   | `/api/bots/{bot_id}/reset-token`    | the bot's owner    | Replace the bot's token; the old one stops working everywhere |
 | POST   | `/api/servers/{server_id}/bots/{bot_id}` | a manager of the server | Add one of your bots to the server |
+| PUT    | `/api/bots/@me/commands`            | the bot             | Register the bot's slash commands                    |
+| GET    | `/api/servers/{server_id}/channels/{channel_id}/commands` | whoever may post there | List the commands that can be run there |
+| POST   | `/api/servers/{server_id}/channels/{channel_id}/commands` | whoever may post there | Run a command and wait for the bot's reply |
+| POST   | `/api/interactions/{interaction_id}/reply` | the invoked bot | Answer a command |
 
 Create a bot:
 
@@ -139,6 +143,54 @@ The bot token authenticates exactly like a user session:
   connection is authenticated before the upgrade, and the bot only receives
   events from servers it is a member of.
 
+### Slash commands
+
+**Register** (with the bot token). The list replaces the bot's earlier one, so
+send it on every start; an empty list removes all commands.
+
+```sh
+curl -X PUT http://localhost:8080/api/bots/@me/commands \
+  -H "Authorization: Bearer <bot-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"commands": [{"name": "roll", "description": "Roll a die",
+        "options": [{"name": "sides", "description": "Number of sides",
+                     "kind": "integer", "required": false}]}]}'
+```
+
+Command and option names are 1-32 of `a-z`, `0-9`, `-`, `_`; descriptions are
+1-100 characters; at most 50 commands with 10 options each. `kind` is
+`string`, `integer` or `boolean`.
+
+**Using them.** Typing `/` in a channel lists the commands. Options are written
+as `name:value` (`/roll sides:20`); a command with a single option also takes
+the bare value (`/echo hello`). Over HTTP:
+
+```json
+{"bot_id": "<bot-id>", "name": "roll", "options": {"sides": 20}}
+```
+
+**Receiving and answering.** The bot gets this event on its live connection,
+and only that bot gets it:
+
+```json
+{"type": "command_invoked", "server_id": "...", "channel_id": "...",
+ "interaction_id": "...", "command": "roll", "options": {"sides": 20},
+ "user_id": "...", "username": "ada"}
+```
+
+It answers once with `POST /api/interactions/{interaction_id}/reply` and
+`{"content": "..."}`. The reply is posted in that channel as an ordinary
+message from the bot, subject to the same checks as any other.
+
+The bot has **10 seconds**. If it is not connected or does not answer in time,
+the user's request fails with 504 and the client shows the error; a later
+answer is refused with 404.
+
+**Permissions.** Running a command needs what posting there needs: View
+Channel, Post Message (Post Announcements in an announcement channel), no
+timeout and the server's verification level. The bot needs the same to be
+listed and to reply. Forum channels have no commands.
+
 ### Resetting the token
 
 ```sh
@@ -159,7 +211,8 @@ CARBONIS_URL=http://localhost:8080 CARBONIS_BOT_TOKEN=<bot-token> \
 ```
 
 It connects over the WebSocket, and replies `echo: <content>` to every
-message it receives in channels where its roles allow posting.
+message it receives in channels where its roles allow posting. It also
+registers the `/echo` and `/roll` slash commands and answers them.
 
 ## Announcement channels
 
@@ -226,6 +279,8 @@ restart, and the security guarantees (non-members refused, WebSocket auth,
 argon2-hashed passwords, verbatim message content). `server/tests/bots.rs`
 covers the Developer API: bot creation, adding a bot to a server, the bot
 receiving and replying to messages, role limits, and token reset.
+`server/tests/commands.rs` covers slash commands: registering, listing,
+running, the reply, the time limit and channel permissions.
 `server/tests/announcements.rs` covers announcement channels: creating one,
 only Post Announcements roles posting while everyone reads, following from
 another server, the copy arriving with its source (live and in history), and
@@ -273,3 +328,19 @@ webhooks and announcement follows cannot target a forum.
 | GET | `/api/servers/{id}/channels/{channel_id}/posts/{post_id}` | Read one post |
 
 `server/tests/forum.rs` covers them.
+
+## Welcome screen
+
+A manager of a server (the owner, or a role with **Manage Server**) writes a
+welcome screen in **Server Settings**: a description (up to 500 characters) and
+up to 5 suggested channels with a line each. A member who joins while it is
+enabled sees it until they dismiss it or open one of its channels. Channels
+they cannot view are left out.
+
+| Method | Path | Who | What it does |
+| ------ | ---- | --- | ------------ |
+| GET | `/api/servers/{id}/welcome` | a member | The screen as the caller may see it; `show` says whether to display it |
+| PUT | `/api/servers/{id}/welcome` | Manage Server | Replace it: `{"enabled": true, "description": "...", "channels": [{"channel_id": "...", "line": "..."}]}` |
+| POST | `/api/servers/{id}/welcome/dismiss` | a member | Do not show it to the caller again |
+
+`server/tests/welcome.rs` covers it.
