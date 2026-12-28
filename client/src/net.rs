@@ -6,11 +6,12 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, ChannelKind, CreateChannelRequest,
-    CreateEventRequest, CreateRoleRequest, CreateServerRequest, ErrorBody, Invite, LoginRequest,
-    Message, MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent,
-    SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
-    SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    invite_code_from_input, AuthResponse, Channel, ChannelFollow, ChannelKind,
+    CreateChannelRequest, CreateEventRequest, CreateRoleRequest, CreateServerRequest, ErrorBody,
+    FollowChannelRequest, Invite, LoginRequest, Message, MessagesResponse, Permissions,
+    RegisterRequest, Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail,
+    ServerEvent, SetInterestRequest, SetMemberRolesRequest, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, User, VerificationLevel,
     VoiceTokenResponse,
 };
 use futures_util::StreamExt;
@@ -66,8 +67,33 @@ pub enum Command {
     CreateChannel {
         server_id: Uuid,
         name: String,
-        /// Text or voice; `None` means text.
-        kind: Option<ChannelKind>,
+        /// Text, voice or announcement.
+        kind: ChannelKind,
+    },
+    /// Copy new announcements of `source_channel_id` into a channel of
+    /// `target_server_id`.
+    FollowChannel {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
+        target_server_id: Uuid,
+        target_channel_id: Uuid,
+    },
+    /// Stop copying an announcement channel.
+    UnfollowChannel {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
+        target_server_id: Uuid,
+        target_channel_id: Uuid,
+    },
+    /// The channels an announcement channel is followed into.
+    LoadFollows {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
+    },
+    /// Load the channels of a server other than the current one, for the
+    /// follow dialog's target picker.
+    LoadServerChannels {
+        server_id: Uuid,
     },
     CreateInvite {
         server_id: Uuid,
@@ -113,6 +139,15 @@ pub enum Command {
         server_id: Uuid,
         user_id: Uuid,
     },
+    /// Change the server's verification level: the level new members must
+    /// meet before they may post.
+    UpdateVerification {
+        server_id: Uuid,
+        level: VerificationLevel,
+        /// How old the account / membership must be, in seconds. Only used
+        /// when `level` is not [`VerificationLevel::None`].
+        duration_secs: i64,
+    },
     /// Add or remove the caller's reaction to a message.
     ToggleReaction {
         server_id: Uuid,
@@ -147,6 +182,17 @@ pub enum Command {
         server_id: Uuid,
         event_id: Uuid,
         interested: bool,
+    },
+    /// Full-text search over the messages the caller may see (ticket #6).
+    SearchMessages {
+        query: String,
+    },
+    /// Open a channel around a specific message, for jumping to a search
+    /// result (ticket #6).
+    JumpToMessage {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
     },
     /// Request a voice access token for a voice channel. The server checks
     /// join permission before issuing it (NFR-2).
@@ -184,6 +230,23 @@ pub enum Event {
     Roles(Vec<Role>),
     /// The server's upcoming events, soonest first.
     Events(Vec<ScheduledEvent>),
+    /// Message search results, newest first (ticket #6).
+    SearchResults(Vec<SearchHit>),
+    /// A window of messages centred on a target, for jumping to a search
+    /// result (ticket #6). Replaces the current channel's message list.
+    MessagesAround {
+        channel_id: Uuid,
+        messages: Vec<Message>,
+        has_more: bool,
+        target: i64,
+    },
+    /// The channels an announcement channel is followed into.
+    Follows(Vec<ChannelFollow>),
+    /// The channels of a server loaded for the follow dialog's target picker.
+    ServerChannels {
+        server_id: Uuid,
+        channels: Vec<Channel>,
+    },
     /// A voice access token for the requested channel, ready to connect.
     VoiceTokenReady {
         channel_id: Uuid,
@@ -560,7 +623,10 @@ async fn handle_command(
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = CreateChannelRequest { name, kind };
+            let body = CreateChannelRequest {
+                name,
+                kind: Some(kind),
+            };
             let path = format!("/api/servers/{server_id}/channels");
             match post_json::<_, Channel>(&state.http, &state.base_url, &path, &body, Some(&token))
                 .await
@@ -575,6 +641,111 @@ async fn handle_command(
                         send(Event::ServerDetail(detail));
                     }
                 }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::FollowChannel {
+            source_server_id,
+            source_channel_id,
+            target_server_id,
+            target_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = FollowChannelRequest {
+                server_id: target_server_id,
+                channel_id: target_channel_id,
+            };
+            let path =
+                format!("/api/servers/{source_server_id}/channels/{source_channel_id}/follow");
+            match post_json::<_, ChannelFollow>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // Show the updated list of follows.
+                    let path = format!(
+                        "/api/servers/{source_server_id}/channels/{source_channel_id}/follows"
+                    );
+                    if let Ok(follows) = get_json::<Vec<ChannelFollow>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Follows(follows));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::UnfollowChannel {
+            source_server_id,
+            source_channel_id,
+            target_server_id,
+            target_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!(
+                "/api/servers/{source_server_id}/channels/{source_channel_id}/follow/\
+                 {target_server_id}/{target_channel_id}"
+            );
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(_) => {
+                    let path = format!(
+                        "/api/servers/{source_server_id}/channels/{source_channel_id}/follows"
+                    );
+                    if let Ok(follows) = get_json::<Vec<ChannelFollow>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Follows(follows));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadFollows {
+            source_server_id,
+            source_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path =
+                format!("/api/servers/{source_server_id}/channels/{source_channel_id}/follows");
+            match get_json::<Vec<ChannelFollow>>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(follows) => send(Event::Follows(follows)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadServerChannels { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}");
+            match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(detail) => send(Event::ServerChannels {
+                    server_id,
+                    channels: detail.channels,
+                }),
                 Err(e) => send(Event::Error(e)),
             }
         }
@@ -809,6 +980,33 @@ async fn handle_command(
         }
 
         // -------------------------------------------------------------------
+        // server settings: verification level
+        // -------------------------------------------------------------------
+        Command::UpdateVerification {
+            server_id,
+            level,
+            duration_secs,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = UpdateVerificationRequest {
+                level,
+                duration_secs,
+            };
+            let path = format!("/api/servers/{server_id}/verification");
+            // The updated server reaches everyone over the WebSocket
+            // (ServerUpdated), so the UI refreshes itself; only errors need
+            // surfacing here.
+            if let Err(e) =
+                put_json::<_, Server>(&state.http, &state.base_url, &path, &body, Some(&token))
+                    .await
+            {
+                send(Event::Error(e));
+            }
+        }
+
+        // -------------------------------------------------------------------
         // scheduled events
         // -------------------------------------------------------------------
         Command::LoadEvents { server_id } => {
@@ -939,6 +1137,54 @@ async fn handle_command(
                     {
                         send(Event::Events(events));
                     }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SearchMessages { query } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // The query is percent-encoded so quotes, spaces and operators
+            // travel safely; the server escapes it again for FTS5.
+            let path = format!("/api/search?q={}&limit=50", urlencode(&query));
+            match get_json::<Vec<SearchHit>>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(results) => send(Event::SearchResults(results)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::JumpToMessage {
+            server_id,
+            channel_id,
+            message_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // Make this the current channel so live events and catch-up target
+            // it, then ask for a window of messages centred on the target so it
+            // opens in context, however old it is.
+            state.current_server = Some(server_id);
+            state.current_channel = Some(channel_id);
+            let path = format!(
+                "/api/servers/{server_id}/channels/{channel_id}/messages?around={message_id}&limit=50"
+            );
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => {
+                    if let Some(last) = page.messages.last() {
+                        state.last_message_id = last.id;
+                    }
+                    ctx.request_repaint();
+                    let _ = evt_tx.send(Event::MessagesAround {
+                        channel_id,
+                        messages: page.messages,
+                        has_more: page.has_more,
+                        target: message_id,
+                    });
                 }
                 Err(e) => send(Event::Error(e)),
             }

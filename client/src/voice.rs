@@ -70,11 +70,15 @@ pub struct VoiceManager {
 
 impl VoiceManager {
     /// Starts the voice task on the given runtime handle.
-    pub fn spawn(handle: &tokio::runtime::Handle) -> Self {
+    ///
+    /// `ctx` is used to wake the UI whenever the voice state changes, so the
+    /// panel updates without the user moving or clicking (as `net::spawn`
+    /// does for chat events).
+    pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(VoiceState::default()));
         let task_state = Arc::clone(&state);
-        handle.spawn(async move { run(&mut rx, task_state).await });
+        handle.spawn(async move { run(&mut rx, task_state, ctx).await });
         Self { tx, state }
     }
 
@@ -113,7 +117,11 @@ struct Session {
     _audio: PlatformAudio,
 }
 
-async fn run(rx: &mut mpsc::UnboundedReceiver<VoiceCommand>, state: Arc<Mutex<VoiceState>>) {
+async fn run(
+    rx: &mut mpsc::UnboundedReceiver<VoiceCommand>,
+    state: Arc<Mutex<VoiceState>>,
+    ctx: egui::Context,
+) {
     let mut session: Option<Session> = None;
     // Mute/deafen flags survive a reconnect so the user's choice is kept.
     let mut muted = false;
@@ -139,6 +147,7 @@ async fn run(rx: &mut mpsc::UnboundedReceiver<VoiceCommand>, state: Arc<Mutex<Vo
                             s.status = VoiceStatus::Connecting;
                             s.error = None;
                         }
+                        ctx.request_repaint();
                         match connect(&url, &token, &display_name).await {
                             Ok(sess) => {
                                 session = Some(sess);
@@ -149,11 +158,13 @@ async fn run(rx: &mut mpsc::UnboundedReceiver<VoiceCommand>, state: Arc<Mutex<Vo
                                     s.muted = muted;
                                     s.deafened = deafened;
                                 }
+                                ctx.request_repaint();
                                 // Re-apply the user's flags to the fresh room.
                                 if let Some(sess) = session.as_mut() {
                                     apply_mute(&sess.room, muted);
                                     apply_deafen(&sess.room, deafened);
                                     refresh_participants(&sess.room, &state);
+                                    ctx.request_repaint();
                                 }
                             }
                             Err(err) => {
@@ -164,6 +175,7 @@ async fn run(rx: &mut mpsc::UnboundedReceiver<VoiceCommand>, state: Arc<Mutex<Vo
                                 s.error = Some(format!("Could not connect: {err}"));
                             }
                         }
+                        ctx.request_repaint();
                     }
                     VoiceCommand::Leave => {}
                     VoiceCommand::SetMuted(m) => muted = m,
@@ -182,7 +194,14 @@ async fn run(rx: &mut mpsc::UnboundedReceiver<VoiceCommand>, state: Arc<Mutex<Vo
                             | RoomEvent::TrackPublished { .. }
                             | RoomEvent::TrackUnpublished { .. }
                             | RoomEvent::ActiveSpeakersChanged { .. } => {
+                                if let RoomEvent::ActiveSpeakersChanged { speakers } = &evt {
+                                    eprintln!(
+                                        "[voice] ActiveSpeakersChanged: {:?}",
+                                        speakers.iter().map(|p| p.name()).collect::<Vec<_>>()
+                                    );
+                                }
                                 refresh_participants(&sess.room, &state);
+                                ctx.request_repaint();
                                 // A track published while deafened must start
                                 // disabled.
                                 apply_deafen(&sess.room, deafened);
@@ -198,6 +217,7 @@ async fn run(rx: &mut mpsc::UnboundedReceiver<VoiceCommand>, state: Arc<Mutex<Vo
                             }
                             _ => {}
                         }
+                        ctx.request_repaint();
                     }
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else { break };
@@ -227,6 +247,7 @@ async fn run(rx: &mut mpsc::UnboundedReceiver<VoiceCommand>, state: Arc<Mutex<Vo
                                 session = None;
                             }
                         }
+                        ctx.request_repaint();
                     }
                 }
             }
@@ -296,9 +317,10 @@ fn refresh_participants(room: &Room, state: &Arc<Mutex<VoiceState>>) {
         .track_publications()
         .values()
         .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
+    let local_speaking = local.is_speaking();
     participants.push(VoiceParticipant {
         name: local.name(),
-        speaking: local.is_speaking(),
+        speaking: local_speaking,
         muted: local_muted,
         is_self: true,
     });
@@ -308,13 +330,21 @@ fn refresh_participants(room: &Room, state: &Arc<Mutex<VoiceState>>) {
             .track_publications()
             .values()
             .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
+        let speaking = remote.is_speaking();
+        eprintln!(
+            "[voice] participant {} speaking={} muted={}",
+            remote.name(),
+            speaking,
+            muted
+        );
         participants.push(VoiceParticipant {
             name: remote.name(),
-            speaking: remote.is_speaking(),
+            speaking,
             muted,
             is_self: false,
         });
     }
+    eprintln!("[voice] local {} speaking={}", local.name(), local_speaking);
 
     state.lock().unwrap().participants = participants;
 }

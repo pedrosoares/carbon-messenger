@@ -1,14 +1,19 @@
 //! Carbonis server library: the HTTP API, WebSocket endpoint, storage and
 //! permission checks. The binary in `main.rs` wires this up and listens.
 
+pub mod announcements;
 pub mod auth;
+pub mod automod;
 pub mod bots;
 pub mod error;
 pub mod events;
 pub mod permissions;
 pub mod routes;
+pub mod search;
 pub mod state;
+pub mod verification;
 pub mod voice;
+pub mod webhooks;
 pub mod ws;
 
 pub use state::{open_db, AppState, Hub, SharedHub};
