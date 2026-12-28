@@ -1,6 +1,6 @@
 //! Full-text message search (ticket #6).
 //!
-//! The FTS5 index lives in migration `0017_search.sql` and is kept in sync
+//! The FTS5 index lives in migration `0018_search.sql` and is kept in sync
 //! by database triggers, so edits and deletes never leave stale entries.
 //!
 //! Two rules matter here:
