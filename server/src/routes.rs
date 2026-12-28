@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    routing::{get, patch, post, put},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use carbonis_protocol::{
@@ -57,6 +57,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/servers/{id}/events/{event_id}/interest",
             put(set_event_interest),
+        )
+        .route(
+            "/api/servers/{id}/onboarding",
+            get(crate::onboarding::get_onboarding).post(crate::onboarding::create_question),
+        )
+        .route(
+            "/api/servers/{id}/onboarding/{question_id}",
+            delete(crate::onboarding::delete_question),
+        )
+        .route(
+            "/api/servers/{id}/onboarding/complete",
+            post(crate::onboarding::complete_onboarding),
         )
         .route("/api/servers/{id}/roles", get(list_roles).post(create_role))
         .route(
