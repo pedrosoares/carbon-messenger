@@ -8,8 +8,8 @@ use carbonis_protocol::{
     invite_code_from_input, Channel, ChannelFollow, ChannelKind, CompleteOnboardingRequest,
     CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, Invite,
     Member, Message, OnboardingAnswer, OnboardingQuestion, OnboardingStatus, Permissions,
-    ReplyReference, Role, ScheduledEvent, Server, ServerDetail, ServerEvent, UpdateEventRequest,
-    User, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
+    ServerEvent, UpdateEventRequest, User, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -24,6 +24,9 @@ use crate::net::{self, Command, Event, NetHandle};
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
 const BRAND_ON: Color32 = Color32::from_rgb(0x00, 0x38, 0x2C);
+/// A subtle tint drawn over the message a search jump landed on, so the user
+/// can find it among the others.
+const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x00, 0xC9, 0xA7, 32);
 
 /// The timeout the dialog offers first: ten minutes.
 const DEFAULT_TIMEOUT_SECS: i64 = 10 * 60;
@@ -76,6 +79,7 @@ enum MainView {
     Roles,
     Events,
     Onboarding,
+    Search,
 }
 
 /// The role being edited in the role-management screen.
@@ -270,6 +274,25 @@ pub struct App {
     /// The message whose emoji picker is currently open, if any.
     emoji_picker_for: Option<i64>,
 
+    // message search (ticket #6)
+    /// The text in the search box.
+    search_query: String,
+    /// The most recent search results, newest first.
+    search_results: Vec<SearchHit>,
+    /// Whether a search has run, so the screen can tell "not searched yet"
+    /// from "no results".
+    search_ran: bool,
+    /// Whether a search is in flight, to show a subtle busy hint.
+    search_busy: bool,
+    /// A search result the user clicked, waiting for its channel to load so
+    /// the jump can be issued.
+    pending_jump: Option<SearchHit>,
+    /// The message to scroll to and highlight once its channel is rendered.
+    scroll_to_message: Option<i64>,
+    /// True right after a jump: scroll to `scroll_to_message` once, then stop
+    /// so the user can scroll away freely.
+    scroll_pending: bool,
+
     // role management
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
@@ -380,6 +403,13 @@ impl App {
             replying_to: None,
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_ran: false,
+            search_busy: false,
+            pending_jump: None,
+            scroll_to_message: None,
+            scroll_pending: false,
             view: MainView::Chat,
             role_editor: None,
             events: Vec::new(),
@@ -557,6 +587,29 @@ impl App {
                     self.append_messages(messages);
                 }
             }
+            Event::SearchResults(results) => {
+                self.search_results = results;
+                self.search_ran = true;
+                self.search_busy = false;
+            }
+            // A window of messages centred on a search result: replace the
+            // current channel's list and scroll to the target once rendered.
+            Event::MessagesAround {
+                channel_id,
+                messages,
+                has_more,
+                target,
+            } => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale
+                }
+                self.messages = messages;
+                self.has_more = has_more;
+                // The window replaced the list, so old rects are stale.
+                self.message_rects.clear();
+                self.scroll_to_message = Some(target);
+                self.scroll_pending = true;
+            }
             Event::Live(event) => self.handle_live(event),
             Event::WsReady => self.ws_connected = true,
             Event::WsDisconnected => self.ws_connected = false,
@@ -642,6 +695,15 @@ impl App {
                     }
                 }
             }
+            // A banned member is removed from the member list at once; the
+            // server also closes their own sockets, so they stop receiving
+            // events immediately.
+            ServerEvent::MemberBanned { server_id, user_id } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.members.retain(|m| m.user_id != user_id);
+                }
+            }
+            ServerEvent::MemberUnbanned { .. } => {}
             // Role changes arrive live so a member's abilities change without
             // reconnecting, and the role list stays in step with the server.
             ServerEvent::RoleCreated { server_id, role } => {
@@ -800,11 +862,84 @@ impl App {
                 server_id: server.id,
             });
         }
-        // Auto-open the first channel.
+        // Auto-open the first channel, or finish a pending search jump: open
+        // the channel the result pointed at and centre it on the message.
+        if let Some(hit) = self.pending_jump.take() {
+            if let SearchPlace::Channel {
+                server_id,
+                channel_id,
+                ..
+            } = &hit.place
+            {
+                let (server_id, channel_id) = (*server_id, *channel_id);
+                if let Some(channel) = self.channels.iter().find(|c| c.id == channel_id).cloned() {
+                    self.open_channel_around(server_id, channel_id, hit.id, channel);
+                    return;
+                }
+            }
+            // The channel is not visible (access removed since the search) or
+            // the result is a DM; fall through to the default below.
+        }
         if let Some(first) = self.channels.first().cloned() {
             self.select_channel(first);
         } else {
             self.current_channel = None;
+        }
+    }
+
+    /// Open `channel` and load a window of messages centred on `message_id`,
+    /// then scroll to it. Used by the search jump.
+    fn open_channel_around(
+        &mut self,
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+        channel: Channel,
+    ) {
+        self.current_channel = Some(channel);
+        self.messages.clear();
+        self.has_more = false;
+        self.replying_to = None;
+        self.message_rects.clear();
+        self.net.send(Command::JumpToMessage {
+            server_id,
+            channel_id,
+            message_id,
+        });
+    }
+
+    /// Open a search result in context: switch to its channel and centre the
+    /// message. If the result is on another server, open that server first and
+    /// finish the jump once its channels load.
+    fn jump_to_hit(&mut self, hit: SearchHit) {
+        self.view = MainView::Chat;
+        let (server_id, channel_id) = match &hit.place {
+            SearchPlace::Channel {
+                server_id,
+                channel_id,
+                ..
+            } => (*server_id, *channel_id),
+            SearchPlace::Dm { .. } => {
+                // The direct-message screens are a separate ticket; the search
+                // still lists DM messages, but they cannot be opened yet.
+                self.toasts
+                    .add(Toast::new("Direct messages cannot be opened yet."));
+                return;
+            }
+        };
+        if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+            match self.channels.iter().find(|c| c.id == channel_id).cloned() {
+                Some(channel) => self.open_channel_around(server_id, channel_id, hit.id, channel),
+                // The channel is not in the list: access was removed since the
+                // search ran. Tell the user instead of opening nothing.
+                None => self
+                    .toasts
+                    .add(Toast::new("That message is no longer available.")),
+            }
+        } else {
+            // Different server: open it; the jump finishes when it loads.
+            self.pending_jump = Some(hit);
+            self.net.send(Command::OpenServer { server_id });
         }
     }
 
@@ -825,6 +960,9 @@ impl App {
         // A pending reply belongs to the channel it was started in.
         self.replying_to = None;
         self.message_rects.clear();
+        // A search jump highlight belongs to the channel it was started in.
+        self.scroll_to_message = None;
+        self.scroll_pending = false;
         // So does the follow editor and the list of follows.
         self.follow_editor = None;
         self.follows.clear();
@@ -1049,6 +1187,11 @@ impl App {
         }
     }
 
+    /// Open the message-search screen.
+    fn open_search(&mut self) {
+        self.view = MainView::Search;
+    }
+
     fn back_to_chat(&mut self) {
         self.view = MainView::Chat;
         self.role_editor = None;
@@ -1255,6 +1398,7 @@ impl App {
                 MainView::Roles => self.ui_roles(ui),
                 MainView::Events => self.ui_events(ui),
                 MainView::Onboarding => self.ui_onboarding(ui),
+                MainView::Search => self.ui_search(ui),
             }
             self.ui_dialogs(ui);
         });
@@ -1353,6 +1497,21 @@ impl App {
 
             if self.channels.is_empty() && self.current_server.is_some() {
                 ui.label(RichText::new("No channels yet.").small().weak());
+            }
+
+            // Message search. Every member may search the messages they can
+            // see; the server filters results by permission.
+            if self.current_server.is_some() {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                let selected = self.view == MainView::Search;
+                if ui.add(Button::tonal("Search").full_width()).clicked() {
+                    self.open_search();
+                }
+                if selected {
+                    ui.label(RichText::new("open").small().weak());
+                }
             }
 
             // Scheduled events. Every member may see them; creating one needs
@@ -1699,6 +1858,16 @@ impl App {
             for message in &messages {
                 self.ui_message(ui, message, me);
             }
+            // A search jump: scroll to the target message once it is rendered,
+            // then stop so the user can scroll away freely.
+            if self.scroll_pending {
+                if let Some(target) = self.scroll_to_message {
+                    if let Some(rect) = self.message_rects.get(&target).copied() {
+                        ui.scroll_to_rect(rect, Some(Align::Center));
+                    }
+                }
+                self.scroll_pending = false;
+            }
         });
     }
 
@@ -1844,6 +2013,12 @@ impl App {
         // Remember where this message was drawn so a reply quote can jump to it.
         self.message_rects
             .insert(message.id, response.response.rect);
+        // Highlight the message a search jump landed on, so the user can find
+        // it among the others.
+        if self.scroll_to_message == Some(message.id) {
+            ui.painter()
+                .rect_filled(response.response.rect, 6.0, HIGHLIGHT);
+        }
         ui.add_space(8.0);
     }
 
@@ -2564,6 +2739,137 @@ impl App {
         }
     }
 
+    // -- message search ---------------------------------------------------
+
+    /// The message-search screen: a search box and the matching messages the
+    /// caller may see, across channels and direct messages. Clicking a result
+    /// opens it in context. The server filters results by permission, so only
+    /// messages the caller may view ever appear (NFR-2).
+    fn ui_search(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Search").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new("Search the messages you can see, across channels and direct messages.")
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        // The search box. Enter or the button runs the search.
+        let mut run = false;
+        ui.horizontal(|ui| {
+            // The Search button is added first so it keeps its width; the
+            // field asks for every pixel that is left and fills the rest.
+            let search_clicked = ui.add(Button::filled("Search")).clicked();
+            let field = TextField::new(&mut self.search_query, "Search messages")
+                .hint("type a word or phrase");
+            let response = ui.add(field);
+            let enter = ctx_input_enter(ui);
+            if (response.has_focus() && enter) || search_clicked {
+                run = true;
+            }
+        });
+        if run {
+            let query = self.search_query.trim().to_string();
+            if !query.is_empty() {
+                self.search_busy = true;
+                self.net.send(Command::SearchMessages { query });
+            }
+        }
+        ui.add_space(8.0);
+
+        // The results.
+        if self.search_busy {
+            ui.label(RichText::new("Searching…").small().weak());
+            return;
+        }
+        if !self.search_ran {
+            ui.label(
+                RichText::new("Type a word or phrase above to search.")
+                    .small()
+                    .weak(),
+            );
+            return;
+        }
+        if self.search_results.is_empty() {
+            ui.label(RichText::new("No messages found.").small().weak());
+            return;
+        }
+
+        // Snapshot the results so the jump can borrow `self` mutably.
+        let results = self.search_results.clone();
+        let mut clicked: Option<SearchHit> = None;
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            for hit in &results {
+                let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+                let place = match &hit.place {
+                    SearchPlace::Channel {
+                        channel_name,
+                        server_name,
+                        ..
+                    } => format!("#{} · {}", channel_name, server_name),
+                    SearchPlace::Dm { with_username, .. } => {
+                        format!("DM with {}", with_username)
+                    }
+                };
+                let frame = egui::Frame::default()
+                    .fill(colors.surface)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8));
+                let frame_response = frame.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&hit.author_name).strong());
+                        ui.label(RichText::new(&place).small().weak());
+                        ui.label(
+                            RichText::new(format_local_time(hit.created_at))
+                                .small()
+                                .weak(),
+                        );
+                    });
+                    ui.add(egui::Label::new(RichText::new(quote_excerpt(&hit.content))).wrap());
+                });
+                // Make the whole card clickable: open the message in context.
+                // The id must be unique per hit: `hit.id` is a per-table
+                // message id, so a channel message and a DM message can share
+                // the same number. Including the place keeps the two apart,
+                // or egui would treat the second card as the first.
+                let place_key = match &hit.place {
+                    SearchPlace::Channel { channel_id, .. } => format!("c{channel_id}"),
+                    SearchPlace::Dm {
+                        conversation_id, ..
+                    } => format!("d{conversation_id}"),
+                };
+                let click = ui.interact(
+                    frame_response.response.rect,
+                    ui.scope_id().with((hit.id, place_key)),
+                    Sense::click(),
+                );
+                if click.hovered() {
+                    ui.painter().rect_stroke(
+                        frame_response.response.rect,
+                        6.0,
+                        egui::Stroke::new(1.0, BRAND),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if click.clicked() {
+                    clicked = Some(hit.clone());
+                }
+                ui.add_space(6.0);
+            }
+        });
+        if let Some(hit) = clicked {
+            self.jump_to_hit(hit);
+        }
+    }
+
     // -- dialogs ----------------------------------------------------------
 
     fn ui_dialogs(&mut self, ui: &mut Ui) {
@@ -3108,7 +3414,7 @@ impl App {
                 && questions
                     .iter()
                     .all(|q| self.onboarding_answers.contains_key(&q.id));
-            Dialog::new(&mut open, title)
+            let chosen = Dialog::new(&mut open, title)
                 .message("Answer a few questions to get your roles and unlock channels.")
                 .action("Complete onboarding", ())
                 .cancel("Later")
@@ -3131,8 +3437,9 @@ impl App {
                 });
             // The action button only makes sense once every question is
             // answered; re-check here because the dialog cannot disable it.
-            if open && all_answered {
-                // Clicked "Complete onboarding" while every question is answered.
+            // `show_with` returns the answer only in the frame the button is
+            // clicked, so submission happens on the click, not automatically.
+            if chosen.is_some() && all_answered {
                 submit = true;
             }
             self.show_welcome = open;
@@ -3183,24 +3490,34 @@ impl App {
                     ui.label(RichText::new("OPTIONS").small().weak());
                     ui.add_space(2.0);
                     for j in 0..editor.options.len() {
+                        // The label field wants the whole row, so the role
+                        // menu gets its own row: side by side, the field's
+                        // infinite desired width would squeeze the menu to
+                        // zero and make it unclickable.
                         ui.horizontal(|ui| {
                             ui.set_width(300.0);
                             ui.add(
                                 TextField::new(&mut editor.options[j].label, "Option")
                                     .hint("Valorant"),
                             );
-                            let mut select = Select::new(&mut editor.options[j].role_id, "Role");
-                            for role in &grantable {
-                                select = select.option(Some(role.id), role.name.clone());
-                            }
-                            ui.add(select);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.set_width(300.0);
+                            // The remove button goes first so the menu gets
+                            // the space that is left of it.
                             if ui
                                 .add(IconButton::new(icon::DELETE, "Remove option"))
                                 .clicked()
                             {
                                 remove_idx = Some(j);
                             }
+                            let mut select = Select::new(&mut editor.options[j].role_id, "Role");
+                            for role in &grantable {
+                                select = select.option(Some(role.id), role.name.clone());
+                            }
+                            ui.add(select);
                         });
+                        ui.add_space(4.0);
                     }
                     ui.add_space(4.0);
                     if ui.add(Button::text("Add option")).clicked() {

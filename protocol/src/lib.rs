@@ -366,6 +366,39 @@ pub struct Invite {
 pub const INVITE_LINK_PREFIX: &str = "carbonis://join/";
 
 // ---------------------------------------------------------------------------
+// search (ticket #6)
+// ---------------------------------------------------------------------------
+
+/// Where a search hit lives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchPlace {
+    /// A message in a server channel.
+    Channel {
+        server_id: Uuid,
+        server_name: String,
+        channel_id: Uuid,
+        channel_name: String,
+    },
+    /// A message in a DM/group conversation.
+    Dm {
+        conversation_id: Uuid,
+        with_username: String,
+    },
+}
+
+/// One message matching a search query: the author, the content, the time
+/// and the place it was posted in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: i64,
+    pub author_id: Uuid,
+    pub author_name: String,
+    pub content: String,
+    pub created_at: i64,
+    pub place: SearchPlace,
+}
+
+// ---------------------------------------------------------------------------
 // REST payloads
 // ---------------------------------------------------------------------------
 
@@ -448,6 +481,16 @@ pub struct MemberTimeout {
     pub user_id: Uuid,
     /// Unix milliseconds when the timeout ends.
     pub expires_at: i64,
+}
+
+/// A member banned from a server: removed, and unable to rejoin by any
+/// invite until the ban is lifted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BannedMember {
+    pub user_id: Uuid,
+    pub username: String,
+    /// Unix milliseconds when the ban was applied.
+    pub banned_at: i64,
 }
 
 /// What an AutoMod rule filters on.
@@ -843,6 +886,18 @@ pub enum ServerEvent {
     /// A member's timeout was removed early. Sent to every member of the
     /// server.
     MemberTimeoutRemoved {
+        server_id: Uuid,
+        user_id: Uuid,
+    },
+    /// A member was banned: removed from the server and unable to rejoin by
+    /// any invite. Sent to every member of the server.
+    MemberBanned {
+        server_id: Uuid,
+        user_id: Uuid,
+    },
+    /// A member's ban was lifted; they may join again. Sent to every member
+    /// of the server.
+    MemberUnbanned {
         server_id: Uuid,
         user_id: Uuid,
     },

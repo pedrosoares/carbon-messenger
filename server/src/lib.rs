@@ -10,6 +10,7 @@ pub mod events;
 pub mod onboarding;
 pub mod permissions;
 pub mod routes;
+pub mod search;
 pub mod state;
 pub mod webhooks;
 pub mod ws;

@@ -10,8 +10,8 @@ use carbonis_protocol::{
     CompleteOnboardingRequest, CreateChannelRequest, CreateEventRequest,
     CreateOnboardingQuestionRequest, CreateRoleRequest, CreateServerRequest, ErrorBody,
     FollowChannelRequest, Invite, LoginRequest, Message, MessagesResponse, OnboardingStatus,
-    Permissions, RegisterRequest, Role, ScheduledEvent, SendMessageRequest, Server, ServerDetail,
-    ServerEvent, SetInterestRequest, SetMemberRolesRequest, TimeoutMemberRequest,
+    Permissions, RegisterRequest, Role, ScheduledEvent, SearchHit, SendMessageRequest, Server,
+    ServerDetail, ServerEvent, SetInterestRequest, SetMemberRolesRequest, TimeoutMemberRequest,
     UpdateEventRequest, UpdateRoleRequest, User,
 };
 use futures_util::StreamExt;
@@ -198,6 +198,18 @@ pub enum Command {
         server_id: Uuid,
         request: CompleteOnboardingRequest,
     },
+
+    /// Full-text search over the messages the caller may see (ticket #6).
+    SearchMessages {
+        query: String,
+    },
+    /// Open a channel around a specific message, for jumping to a search
+    /// result (ticket #6).
+    JumpToMessage {
+        server_id: Uuid,
+        channel_id: Uuid,
+        message_id: i64,
+    },
 }
 
 /// Background -> UI.
@@ -237,6 +249,16 @@ pub enum Event {
     /// without disturbing the open conversation (e.g. after onboarding
     /// granted roles).
     ServerDetailRefreshed(ServerDetail),
+    /// Message search results, newest first (ticket #6).
+    SearchResults(Vec<SearchHit>),
+    /// A window of messages centred on a target, for jumping to a search
+    /// result (ticket #6). Replaces the current channel's message list.
+    MessagesAround {
+        channel_id: Uuid,
+        messages: Vec<Message>,
+        has_more: bool,
+        target: i64,
+    },
     /// The channels an announcement channel is followed into.
     Follows(Vec<ChannelFollow>),
     /// The channels of a server loaded for the follow dialog's target picker.
@@ -1105,7 +1127,6 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
-
         // -------------------------------------------------------------------
         // member onboarding
         // -------------------------------------------------------------------
@@ -1213,6 +1234,55 @@ async fn handle_command(
                     {
                         send(Event::ServerDetailRefreshed(detail));
                     }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+
+        Command::SearchMessages { query } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // The query is percent-encoded so quotes, spaces and operators
+            // travel safely; the server escapes it again for FTS5.
+            let path = format!("/api/search?q={}&limit=50", urlencode(&query));
+            match get_json::<Vec<SearchHit>>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(results) => send(Event::SearchResults(results)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::JumpToMessage {
+            server_id,
+            channel_id,
+            message_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // Make this the current channel so live events and catch-up target
+            // it, then ask for a window of messages centred on the target so it
+            // opens in context, however old it is.
+            state.current_server = Some(server_id);
+            state.current_channel = Some(channel_id);
+            let path = format!(
+                "/api/servers/{server_id}/channels/{channel_id}/messages?around={message_id}&limit=50"
+            );
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => {
+                    if let Some(last) = page.messages.last() {
+                        state.last_message_id = last.id;
+                    }
+                    ctx.request_repaint();
+                    let _ = evt_tx.send(Event::MessagesAround {
+                        channel_id,
+                        messages: page.messages,
+                        has_more: page.has_more,
+                        target: message_id,
+                    });
                 }
                 Err(e) => send(Event::Error(e)),
             }
