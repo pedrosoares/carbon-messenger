@@ -51,6 +51,8 @@ pub enum Action {
     ManageEvents,
     /// Create, view and revoke a channel's incoming webhooks.
     ManageWebhooks,
+    /// Create, edit and delete the server's AutoMod message filters.
+    ManageAutoMod,
 }
 
 impl Action {
@@ -67,6 +69,7 @@ impl Action {
             Action::TimeoutMembers => Permissions::TIMEOUT_MEMBERS,
             Action::ManageEvents => Permissions::MANAGE_EVENTS,
             Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
+            Action::ManageAutoMod => Permissions::MANAGE_AUTOMOD,
         }
     }
 }
