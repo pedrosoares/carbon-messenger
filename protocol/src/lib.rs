@@ -25,11 +25,17 @@ pub struct Server {
     pub created_at: i64,
 }
 
-/// The kind of a channel. Only text channels exist so far.
+/// The kind of a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelKind {
+    /// An ordinary chat channel.
     Text,
+    /// An announcement channel: only roles holding the Post Announcements
+    /// permission post into it, and everyone with access reads it. Other
+    /// servers may follow it, and new announcements are copied into a channel
+    /// of their choosing with the source shown.
+    Announcement,
 }
 
 /// A channel inside a server.
@@ -86,6 +92,21 @@ pub struct Message {
     /// member's username.
     #[serde(default)]
     pub via_webhook: bool,
+    /// The announcement this message was copied from, when it is a copy made
+    /// by following an announcement channel. Shows the source of the copy.
+    #[serde(default)]
+    pub forwarded_from: Option<ForwardedSource>,
+}
+
+/// The source of a copied announcement: the server and channel the original
+/// was posted in. Stored denormalized on the copy, so the copy still shows
+/// where it came from even if the source channel or server is later deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardedSource {
+    pub server_id: Uuid,
+    pub server_name: String,
+    pub channel_id: Uuid,
+    pub channel_name: String,
 }
 
 /// A set of permissions, stored as a bitset. Every permission is one bit;
@@ -132,8 +153,11 @@ impl Permissions {
     pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
     /// Create, view and revoke a channel's incoming webhooks.
     pub const MANAGE_WEBHOOKS: Self = Self(1u64 << 16);
+    /// Post in an announcement channel. Announcement channels are read by
+    /// everyone with access, but only roles holding this permission post.
+    pub const POST_ANNOUNCEMENTS: Self = Self(1u64 << 17);
     /// Create, edit and delete the server's AutoMod message filters.
-    pub const MANAGE_AUTOMOD: Self = Self(1u64 << 17);
+    pub const MANAGE_AUTOMOD: Self = Self(1u64 << 18);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -203,6 +227,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::STREAM, "Stream"),
     (Permissions::MANAGE_EVENTS, "Manage Events"),
     (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
+    (Permissions::POST_ANNOUNCEMENTS, "Post Announcements"),
     (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
@@ -218,6 +243,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
 pub const CHANNEL_PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::VIEW_CHANNEL, "View Channel"),
     (Permissions::POST_MESSAGE, "Post Message"),
+    (Permissions::POST_ANNOUNCEMENTS, "Post Announcements"),
     (Permissions::CONNECT, "Connect"),
     (Permissions::SPEAK, "Speak"),
     (Permissions::PRIORITY_SPEAKER, "Priority Speaker"),
@@ -229,6 +255,7 @@ pub const CHANNEL_PERMISSION_BITS: &[(Permissions, &str)] = &[
 pub const CHANNEL_PERMISSIONS: Permissions = Permissions(
     Permissions::VIEW_CHANNEL.bits()
         | Permissions::POST_MESSAGE.bits()
+        | Permissions::POST_ANNOUNCEMENTS.bits()
         | Permissions::CONNECT.bits()
         | Permissions::SPEAK.bits()
         | Permissions::PRIORITY_SPEAKER.bits()
@@ -646,6 +673,31 @@ pub struct WebhookMessageRequest {
     pub content: String,
     /// The display name for the message. Defaults to the webhook's name.
     pub username: Option<String>,
+}
+
+/// The body for following an announcement channel: the channel of another
+/// server that new announcements are copied into.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FollowChannelRequest {
+    /// The server the announcements are copied into. Must be a different
+    /// server from the announcement channel's, and the caller must manage it.
+    pub server_id: Uuid,
+    /// The text channel of that server the announcements are copied into.
+    pub channel_id: Uuid,
+}
+
+/// One follow of an announcement channel: new messages posted into
+/// `source_channel_id` are copied into `target_channel_id` of `target_server_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelFollow {
+    pub source_channel_id: Uuid,
+    pub target_server_id: Uuid,
+    pub target_server_name: String,
+    pub target_channel_id: Uuid,
+    pub target_channel_name: String,
+    /// The user that set the follow up.
+    pub followed_by: Uuid,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
