@@ -82,6 +82,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
         .merge(crate::bots::router(state.clone()))
+        .merge(crate::automod::router(state.clone()))
         .merge(crate::webhooks::router(state))
 }
 
@@ -704,6 +705,10 @@ async fn send_message(
             MAX_MESSAGE_LEN
         )));
     }
+
+    // AutoMod filters (ticket #13): a matching message is blocked before it is
+    // stored or delivered, and the author is told why.
+    crate::automod::check_message(&state, server_id, user.id, content).await?;
 
     // A reply must quote a message that exists in this same channel. Fetch the
     // parent's author and content in the same query so the quote can be built

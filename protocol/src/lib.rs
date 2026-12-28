@@ -132,6 +132,8 @@ impl Permissions {
     pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
     /// Create, view and revoke a channel's incoming webhooks.
     pub const MANAGE_WEBHOOKS: Self = Self(1u64 << 16);
+    /// Create, edit and delete the server's AutoMod message filters.
+    pub const MANAGE_AUTOMOD: Self = Self(1u64 << 17);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -201,6 +203,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::STREAM, "Stream"),
     (Permissions::MANAGE_EVENTS, "Manage Events"),
     (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
+    (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -418,6 +421,82 @@ pub struct MemberTimeout {
     pub user_id: Uuid,
     /// Unix milliseconds when the timeout ends.
     pub expires_at: i64,
+}
+
+/// What an AutoMod rule filters on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoModRuleKind {
+    /// Block messages containing a word or phrase (case-insensitive).
+    BlockedWord,
+    /// Block messages containing links.
+    BlockLinks,
+    /// Limit how many messages a member may post per time window.
+    RateLimit,
+}
+
+/// One automatic message filter of a server.
+///
+/// The server checks every message about to be posted against the server's
+/// rules and blocks a match before it is stored or delivered, telling the
+/// author why. Members holding any role listed in `exempt_role_ids` are not
+/// filtered by this rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoModRule {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub kind: AutoModRuleKind,
+    /// The word or phrase a [`AutoModRuleKind::BlockedWord`] rule matches,
+    /// case-insensitively. `None` for the other kinds.
+    pub pattern: Option<String>,
+    /// Whether the rule is active. A disabled rule is kept but not enforced.
+    pub enabled: bool,
+    /// [`AutoModRuleKind::RateLimit`] only: the maximum number of messages a
+    /// member may post per window. `None` for the other kinds.
+    pub max_messages: Option<i64>,
+    /// [`AutoModRuleKind::RateLimit`] only: the window length in seconds.
+    /// `None` for the other kinds.
+    pub window_secs: Option<i64>,
+    /// Roles whose members are exempt from this rule.
+    pub exempt_role_ids: Vec<Uuid>,
+    pub created_at: i64,
+}
+
+/// The body for creating an AutoMod rule.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateAutoModRuleRequest {
+    pub kind: AutoModRuleKind,
+    /// Required for [`AutoModRuleKind::BlockedWord`]; ignored otherwise.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Required for [`AutoModRuleKind::RateLimit`]; ignored otherwise.
+    #[serde(default)]
+    pub max_messages: Option<i64>,
+    /// Required for [`AutoModRuleKind::RateLimit`]; ignored otherwise.
+    #[serde(default)]
+    pub window_secs: Option<i64>,
+    /// Roles whose members are exempt from this rule. Each must be a role of
+    /// the server.
+    #[serde(default)]
+    pub exempt_role_ids: Vec<Uuid>,
+}
+
+/// The body for editing an AutoMod rule. Only the fields present are changed.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateAutoModRuleRequest {
+    /// New word or phrase for a [`AutoModRuleKind::BlockedWord`] rule.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Turn the rule on or off.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub max_messages: Option<i64>,
+    #[serde(default)]
+    pub window_secs: Option<i64>,
+    /// Replaces the rule's exempt roles. An empty list exempts nobody.
+    #[serde(default)]
+    pub exempt_role_ids: Option<Vec<Uuid>>,
 }
 
 /// The body for creating a bot.
