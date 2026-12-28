@@ -7,12 +7,13 @@
 
 use carbonis_protocol::{
     invite_code_from_input, AuthResponse, Channel, ChannelFollow, ChannelKind,
-    CompleteOnboardingRequest, CreateChannelRequest, CreateEventRequest,
+    CompleteOnboardingRequest, CreateChannelRequest, CreateEventRequest, CreateForumPostRequest,
     CreateOnboardingQuestionRequest, CreateRoleRequest, CreateServerRequest, ErrorBody,
-    FollowChannelRequest, Invite, LoginRequest, Message, MessagesResponse, OnboardingStatus,
-    Permissions, RegisterRequest, Role, ScheduledEvent, SearchHit, SendMessageRequest, Server,
-    ServerDetail, ServerEvent, SetInterestRequest, SetMemberRolesRequest, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, User, VerificationLevel,
+    FollowChannelRequest, ForumPost, ForumPostsResponse, Invite, LoginRequest, Message,
+    MessagesResponse, OnboardingStatus, Permissions, RegisterRequest, Role, ScheduledEvent,
+    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
+    SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
+    UpdateVerificationRequest, User, VerificationLevel,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -67,7 +68,7 @@ pub enum Command {
     CreateChannel {
         server_id: Uuid,
         name: String,
-        /// Text or announcement.
+        /// Text, announcement or forum.
         kind: ChannelKind,
     },
     /// Copy new announcements of `source_channel_id` into a channel of
@@ -94,6 +95,17 @@ pub enum Command {
     /// follow dialog's target picker.
     LoadServerChannels {
         server_id: Uuid,
+    },
+    /// The posts of a forum channel, newest first.
+    LoadPosts {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    CreatePost {
+        server_id: Uuid,
+        channel_id: Uuid,
+        title: String,
+        content: String,
     },
     CreateInvite {
         server_id: Uuid,
@@ -241,6 +253,15 @@ pub enum Event {
         prepend: bool,
     },
     Live(ServerEvent),
+    /// The posts of a forum channel, newest first.
+    Posts {
+        channel_id: Uuid,
+        posts: Vec<ForumPost>,
+    },
+    /// The caller's new post was stored.
+    PostCreated(ForumPost),
+    /// The caller's new post was refused; the draft is kept.
+    PostFailed(String),
     /// The socket just (re)connected; the UI should trigger a catch-up.
     WsReady,
     WsDisconnected,
@@ -601,6 +622,48 @@ async fn handle_command(
             {
                 Ok(_) => {}
                 Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadPosts {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
+            match get_json::<ForumPostsResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::Posts {
+                    channel_id,
+                    posts: page.posts,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreatePost {
+            server_id,
+            channel_id,
+            title,
+            content,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = CreateForumPostRequest { title, content };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
+            match post_json::<_, ForumPost>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(post) => send(Event::PostCreated(post)),
+                Err(e) => send(Event::PostFailed(e)),
             }
         }
         Command::CreateServer { name } => {

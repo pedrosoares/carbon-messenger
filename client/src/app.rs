@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use carbonis_protocol::{
     invite_code_from_input, Channel, ChannelFollow, ChannelKind, CompleteOnboardingRequest,
-    CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, Invite,
-    Member, Message, OnboardingAnswer, OnboardingQuestion, OnboardingStatus, Permissions,
+    CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, ForumPost,
+    Invite, Member, Message, OnboardingAnswer, OnboardingQuestion, OnboardingStatus, Permissions,
     ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
     ServerEvent, UpdateEventRequest, User, VerificationLevel, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
@@ -294,6 +294,18 @@ pub struct App {
     /// so the user can scroll away freely.
     scroll_pending: bool,
 
+    // forum channels
+    /// The current forum channel's posts, newest first.
+    posts: Vec<ForumPost>,
+    /// The post being read; `None` shows the list.
+    open_post: Option<ForumPost>,
+    /// The "New post" form, when open: (title, text).
+    post_draft: Option<(String, String)>,
+    /// A post is being sent.
+    posting: bool,
+    /// A search jump into a forum: the post to open once the list arrives.
+    pending_post_message: Option<i64>,
+
     // role management
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
@@ -418,6 +430,11 @@ impl App {
             pending_jump: None,
             scroll_to_message: None,
             scroll_pending: false,
+            posts: Vec::new(),
+            open_post: None,
+            post_draft: None,
+            posting: false,
+            pending_post_message: None,
             view: MainView::Chat,
             role_editor: None,
             settings_level: VerificationLevel::None,
@@ -555,8 +572,29 @@ impl App {
                     if !self.channels.iter().any(|c| c.id == current.id) {
                         self.current_channel = None;
                         self.messages.clear();
+                        self.clear_forum();
                     }
                 }
+            }
+            Event::Posts { channel_id, posts } => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale
+                }
+                self.posts = posts;
+                if let Some(target) = self.pending_post_message.take() {
+                    self.open_post = self.posts.iter().find(|p| p.message_id == target).cloned();
+                }
+            }
+            Event::PostCreated(post) => {
+                self.posting = false;
+                if self.current_channel.as_ref().map(|c| c.id) == Some(post.channel_id) {
+                    self.post_draft = None;
+                    self.add_post(post);
+                }
+            }
+            Event::PostFailed(msg) => {
+                self.posting = false;
+                self.toasts.add(Toast::new(msg));
             }
             Event::Follows(follows) => {
                 self.follows = follows;
@@ -621,7 +659,11 @@ impl App {
                 self.scroll_pending = true;
             }
             Event::Live(event) => self.handle_live(event),
-            Event::WsReady => self.ws_connected = true,
+            Event::WsReady => {
+                self.ws_connected = true;
+                // Catch up on posts created while disconnected.
+                self.load_posts();
+            }
             Event::WsDisconnected => self.ws_connected = false,
             Event::InviteCreated(invite) => {
                 self.invite = Some(invite);
@@ -644,6 +686,13 @@ impl App {
                     && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
                 {
                     self.append_messages(vec![message]);
+                }
+            }
+            ServerEvent::ForumPostCreated { server_id, post } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(post.channel_id)
+                {
+                    self.add_post(post);
                 }
             }
             ServerEvent::ChannelCreated { server_id, channel } => {
@@ -916,6 +965,13 @@ impl App {
         message_id: i64,
         channel: Channel,
     ) {
+        // A forum has no message history: open the post the hit is in.
+        if channel.kind == ChannelKind::Forum {
+            self.select_channel(channel);
+            self.pending_post_message = Some(message_id);
+            return;
+        }
+        self.clear_forum();
         self.current_channel = Some(channel);
         self.messages.clear();
         self.has_more = false;
@@ -963,6 +1019,37 @@ impl App {
         }
     }
 
+    /// Put a post in the list, keeping it newest first and without duplicates.
+    fn add_post(&mut self, post: ForumPost) {
+        if !self.posts.iter().any(|p| p.id == post.id) {
+            let at = self
+                .posts
+                .partition_point(|p| p.message_id > post.message_id);
+            self.posts.insert(at, post);
+        }
+    }
+
+    /// Reload the post list, if a forum channel is selected.
+    fn load_posts(&mut self) {
+        if let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) {
+            if channel.kind == ChannelKind::Forum {
+                self.net.send(Command::LoadPosts {
+                    server_id: server.id,
+                    channel_id: channel.id,
+                });
+            }
+        }
+    }
+
+    /// Drop everything belonging to the forum channel that was open.
+    fn clear_forum(&mut self) {
+        self.posts.clear();
+        self.open_post = None;
+        self.post_draft = None;
+        self.posting = false;
+        self.pending_post_message = None;
+    }
+
     fn append_messages(&mut self, mut messages: Vec<Message>) {
         messages.sort_by_key(|m| m.id);
         let last = self.messages.last().map(|m| m.id).unwrap_or(0);
@@ -986,12 +1073,14 @@ impl App {
         // So does the follow editor and the list of follows.
         self.follow_editor = None;
         self.follows.clear();
+        self.clear_forum();
         if let Some(server) = &self.current_server {
             self.net.send(Command::SelectChannel {
                 server_id: server.id,
                 channel_id: channel.id,
             });
         }
+        self.load_posts();
     }
 
     /// Open the follow dialog for the announcement channel currently open,
@@ -1049,6 +1138,7 @@ impl App {
         self.confirm_delete_question = None;
         self.show_welcome = false;
         self.follow_target_channels.clear();
+        self.clear_forum();
         self.ws_connected = false;
         self.password.clear();
     }
@@ -1830,17 +1920,9 @@ impl App {
         ui.horizontal(|ui| {
             if let Some(channel) = &self.current_channel {
                 ui.label(
-                    RichText::new(format!(
-                        "{} {}",
-                        if channel.kind == ChannelKind::Announcement {
-                            "\u{1f4e2}"
-                        } else {
-                            "#"
-                        },
-                        channel.name
-                    ))
-                    .heading()
-                    .size(18.0),
+                    RichText::new(format!("{} {}", channel_marker(channel.kind), channel.name))
+                        .heading()
+                        .size(18.0),
                 );
                 ui.add_space(8.0);
                 if ui
@@ -1913,6 +1995,15 @@ impl App {
                     ui.label("Select a channel to start chatting.");
                 }
             });
+            return;
+        }
+
+        if self
+            .current_channel
+            .as_ref()
+            .is_some_and(|c| c.kind == ChannelKind::Forum)
+        {
+            self.ui_forum(ui);
             return;
         }
 
@@ -1999,6 +2090,97 @@ impl App {
                 self.scroll_pending = false;
             }
         });
+    }
+
+    /// A forum channel: the post list with its "New post" form, or one post.
+    fn ui_forum(&mut self, ui: &mut Ui) {
+        let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
+            return;
+        };
+
+        if let Some(post) = self.open_post.clone() {
+            if ui.add(Button::text("Back to posts")).clicked() {
+                self.open_post = None;
+                return;
+            }
+            scroll_area(ui.ctx())
+                .id_salt(post.id)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&post.title).heading());
+                    ui.label(RichText::new(post_byline(&post)).small().weak());
+                    ui.add_space(8.0);
+                    ui.label(&post.content);
+                });
+            return;
+        }
+
+        if let Some((title, content)) = &mut self.post_draft {
+            ui.add(TextField::new(title, "Title"));
+            ui.add_space(4.0);
+            ui.add(TextField::new(content, "Text").multiline(4));
+            ui.add_space(4.0);
+            let ready = !self.posting && !title.trim().is_empty() && !content.trim().is_empty();
+            let (mut publish, mut cancel) = (false, false);
+            ui.horizontal(|ui| {
+                publish = ui.add_enabled(ready, Button::filled("Publish")).clicked();
+                cancel = ui.add(Button::text("Cancel")).clicked();
+            });
+            if publish {
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::CreatePost {
+                        server_id: server.id,
+                        channel_id,
+                        title: title.clone(),
+                        content: content.clone(),
+                    });
+                    self.posting = true;
+                }
+            }
+            if cancel {
+                self.post_draft = None;
+            }
+            ui.separator();
+        } else if ui.add(Button::filled("New post")).clicked() {
+            self.post_draft = Some(Default::default());
+        }
+        ui.add_space(6.0);
+
+        let mut open = None;
+        scroll_area(ui.ctx())
+            .id_salt(channel_id)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.posts.is_empty() {
+                    ui.label(RichText::new("No posts yet.").weak());
+                }
+                for post in &self.posts {
+                    let row = egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(&post.title).strong().size(16.0))
+                                .selectable(false)
+                                .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(post_byline(post)).small().weak())
+                                .selectable(false),
+                        );
+                    });
+                    if row
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open = Some(post.clone());
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        if open.is_some() {
+            self.open_post = open;
+        }
     }
 
     fn ui_message(&mut self, ui: &mut Ui, message: &Message, me: Option<Uuid>) {
@@ -3250,6 +3432,7 @@ impl App {
                 let kinds = [
                     (ChannelKind::Text, "Text channel"),
                     (ChannelKind::Announcement, "Announcement channel"),
+                    (ChannelKind::Forum, "Forum channel"),
                 ];
                 let mut kind = self.create_channel_kind;
                 egui::ComboBox::from_id_salt("create_channel_kind")
@@ -3268,6 +3451,13 @@ impl App {
                         }
                     });
                 self.create_channel_kind = kind;
+                if kind == ChannelKind::Forum {
+                    ui.label(
+                        RichText::new("Members create titled posts instead of chatting.")
+                            .small()
+                            .weak(),
+                    );
+                }
                 if kind == ChannelKind::Announcement {
                     ui.label(
                         RichText::new(
@@ -3359,17 +3549,12 @@ impl App {
                             .map(|(_, channels)| channels.clone());
                         match cached {
                             Some(channels) => {
-                                for channel in &channels {
+                                for channel in
+                                    channels.iter().filter(|c| c.kind != ChannelKind::Forum)
+                                {
                                     let picked = editor.target_channel_id == channel.id;
-                                    let label = format!(
-                                        "{}{}",
-                                        if channel.kind == ChannelKind::Announcement {
-                                            "\u{1f4e2}"
-                                        } else {
-                                            "#"
-                                        },
-                                        channel.name
-                                    );
+                                    let label =
+                                        format!("{}{}", channel_marker(channel.kind), channel.name);
                                     if ui
                                         .selectable_label(picked, label)
                                         .on_hover_text("Copy new announcements here")
@@ -3945,19 +4130,29 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
         Align2::LEFT_CENTER,
         // Announcement channels are marked so members can tell them apart at
         // a glance: only permitted roles post into them.
-        format!(
-            "{} {}",
-            if channel.kind == ChannelKind::Announcement {
-                "\u{1f4e2}"
-            } else {
-                "#"
-            },
-            channel.name
-        ),
+        format!("{} {}", channel_marker(channel.kind), channel.name),
         FontId::new(15.0, egui::FontFamily::Proportional),
         text_color,
     );
     response.clicked()
+}
+
+/// The sign shown before a channel's name, telling the kinds apart.
+fn channel_marker(kind: ChannelKind) -> &'static str {
+    match kind {
+        ChannelKind::Text => "#",
+        ChannelKind::Announcement => "\u{1f4e2}",
+        ChannelKind::Forum => "\u{1f4ac}",
+    }
+}
+
+/// Who wrote a forum post, and when.
+fn post_byline(post: &ForumPost) -> String {
+    format!(
+        "{} \u{00b7} {}",
+        post.author_name,
+        format_local_time(post.created_at)
+    )
 }
 
 /// What the user asked the role screen to do, collected during drawing and
