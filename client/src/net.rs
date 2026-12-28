@@ -6,11 +6,12 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateEventRequest,
-    CreateRoleRequest, CreateServerRequest, ErrorBody, Invite, LoginRequest, Message,
-    MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent, SendMessageRequest,
-    Server, ServerDetail, ServerEvent, SetInterestRequest, SetMemberRolesRequest,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    invite_code_from_input, AuthResponse, Channel, ChannelFollow, ChannelKind,
+    CreateChannelRequest, CreateEventRequest, CreateRoleRequest, CreateServerRequest, ErrorBody,
+    FollowChannelRequest, Invite, LoginRequest, Message, MessagesResponse, Permissions,
+    RegisterRequest, Role, ScheduledEvent, SendMessageRequest, Server, ServerDetail, ServerEvent,
+    SetInterestRequest, SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest,
+    UpdateRoleRequest, User,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -65,6 +66,28 @@ pub enum Command {
     CreateChannel {
         server_id: Uuid,
         name: String,
+        /// Text or announcement.
+        kind: ChannelKind,
+    },
+    /// Copy new announcements of `source_channel_id` into a channel of
+    /// `target_server_id`.
+    FollowChannel {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
+        target_server_id: Uuid,
+        target_channel_id: Uuid,
+    },
+    /// Stop copying an announcement channel.
+    UnfollowChannel {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
+        target_server_id: Uuid,
+        target_channel_id: Uuid,
+    },
+    /// The channels an announcement channel is followed into.
+    LoadFollows {
+        source_server_id: Uuid,
+        source_channel_id: Uuid,
     },
     CreateInvite {
         server_id: Uuid,
@@ -175,6 +198,8 @@ pub enum Event {
     Roles(Vec<Role>),
     /// The server's upcoming events, soonest first.
     Events(Vec<ScheduledEvent>),
+    /// The channels an announcement channel is followed into.
+    Follows(Vec<ChannelFollow>),
     Error(String),
     LoggedOut,
 }
@@ -537,11 +562,18 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
-        Command::CreateChannel { server_id, name } => {
+        Command::CreateChannel {
+            server_id,
+            name,
+            kind,
+        } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = CreateChannelRequest { name, kind: None };
+            let body = CreateChannelRequest {
+                name,
+                kind: Some(kind),
+            };
             let path = format!("/api/servers/{server_id}/channels");
             match post_json::<_, Channel>(&state.http, &state.base_url, &path, &body, Some(&token))
                 .await
@@ -556,6 +588,97 @@ async fn handle_command(
                         send(Event::ServerDetail(detail));
                     }
                 }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::FollowChannel {
+            source_server_id,
+            source_channel_id,
+            target_server_id,
+            target_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = FollowChannelRequest {
+                server_id: target_server_id,
+                channel_id: target_channel_id,
+            };
+            let path =
+                format!("/api/servers/{source_server_id}/channels/{source_channel_id}/follow");
+            match post_json::<_, ChannelFollow>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // Show the updated list of follows.
+                    let path = format!(
+                        "/api/servers/{source_server_id}/channels/{source_channel_id}/follows"
+                    );
+                    if let Ok(follows) = get_json::<Vec<ChannelFollow>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Follows(follows));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::UnfollowChannel {
+            source_server_id,
+            source_channel_id,
+            target_server_id,
+            target_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!(
+                "/api/servers/{source_server_id}/channels/{source_channel_id}/follow/\
+                 {target_server_id}/{target_channel_id}"
+            );
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(_) => {
+                    let path = format!(
+                        "/api/servers/{source_server_id}/channels/{source_channel_id}/follows"
+                    );
+                    if let Ok(follows) = get_json::<Vec<ChannelFollow>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Follows(follows));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadFollows {
+            source_server_id,
+            source_channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path =
+                format!("/api/servers/{source_server_id}/channels/{source_channel_id}/follows");
+            match get_json::<Vec<ChannelFollow>>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(follows) => send(Event::Follows(follows)),
                 Err(e) => send(Event::Error(e)),
             }
         }

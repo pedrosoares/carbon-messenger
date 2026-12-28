@@ -351,6 +351,7 @@ async fn webhook_post(
         reply_to: None,
         reactions: Vec::new(),
         via_webhook: true,
+        forwarded_from: None,
     };
 
     // Live fan-out to every member of the server, exactly like a normal

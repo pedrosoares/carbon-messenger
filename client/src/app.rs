@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Channel, CreateEventRequest, Invite, Member, Message, Permissions,
-    ReplyReference, Role, ScheduledEvent, Server, ServerDetail, ServerEvent, UpdateEventRequest,
-    User, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    invite_code_from_input, Channel, ChannelFollow, ChannelKind, CreateEventRequest, Invite,
+    Member, Message, Permissions, ReplyReference, Role, ScheduledEvent, Server, ServerDetail,
+    ServerEvent, UpdateEventRequest, User, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -172,6 +172,18 @@ impl EventEditor {
     }
 }
 
+/// The announcement channel whose follows are being managed, with the target
+/// picked in the dialog.
+#[derive(Clone)]
+struct FollowEditor {
+    source_server_id: Uuid,
+    source_channel_id: Uuid,
+    /// The server the announcements are copied into.
+    target_server_id: Uuid,
+    /// The channel of that server they are copied into.
+    target_channel_id: Uuid,
+}
+
 /// Render Unix milliseconds as the local `YYYY-MM-DD` and `HH:MM` pair used by
 /// the event editor. Empty strings when the timestamp cannot be rendered.
 fn split_local_time(ms: i64) -> (String, String) {
@@ -246,6 +258,15 @@ pub struct App {
     join_input: String,
     show_create_channel: bool,
     create_channel_name: String,
+    /// The kind picked in the create-channel dialog.
+    create_channel_kind: ChannelKind,
+
+    // announcement channels
+    /// The announcement channel whose follows are being managed.
+    follow_editor: Option<FollowEditor>,
+    /// The channels the announcement channel in [`Self::follow_editor`] is
+    /// followed into.
+    follows: Vec<ChannelFollow>,
     show_invite: bool,
     invite: Option<Invite>,
     /// The role awaiting confirmation before deletion.
@@ -319,6 +340,9 @@ impl App {
             join_input: String::new(),
             show_create_channel: false,
             create_channel_name: String::new(),
+            create_channel_kind: ChannelKind::Text,
+            follow_editor: None,
+            follows: Vec::new(),
             show_invite: false,
             invite: None,
             confirm_delete_role: None,
@@ -408,6 +432,9 @@ impl App {
                         }
                     }
                 }
+            }
+            Event::Follows(follows) => {
+                self.follows = follows;
             }
             Event::Messages {
                 channel_id,
@@ -682,12 +709,37 @@ impl App {
         // A pending reply belongs to the channel it was started in.
         self.replying_to = None;
         self.message_rects.clear();
+        // So does the follow editor and the list of follows.
+        self.follow_editor = None;
+        self.follows.clear();
         if let Some(server) = &self.current_server {
             self.net.send(Command::SelectChannel {
                 server_id: server.id,
                 channel_id: channel.id,
             });
         }
+    }
+
+    /// Open the follow dialog for the announcement channel currently open,
+    /// loading the channels it is already followed into.
+    fn open_follows(&mut self) {
+        let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) else {
+            return;
+        };
+        if channel.kind != ChannelKind::Announcement {
+            return;
+        }
+        self.follows.clear();
+        self.follow_editor = Some(FollowEditor {
+            source_server_id: server.id,
+            source_channel_id: channel.id,
+            target_server_id: server.id,
+            target_channel_id: channel.id,
+        });
+        self.net.send(Command::LoadFollows {
+            source_server_id: server.id,
+            source_channel_id: channel.id,
+        });
     }
 
     fn reset_to_auth(&mut self) {
@@ -1339,12 +1391,21 @@ impl App {
     fn ui_messages(&mut self, ui: &mut Ui) {
         // Header
         ui.add_space(6.0);
+        let mut open_follows = false;
         ui.horizontal(|ui| {
             if let Some(channel) = &self.current_channel {
                 ui.label(
-                    RichText::new(format!("# {}", channel.name))
-                        .heading()
-                        .size(18.0),
+                    RichText::new(format!(
+                        "{} {}",
+                        if channel.kind == ChannelKind::Announcement {
+                            "\u{1f4e2}"
+                        } else {
+                            "#"
+                        },
+                        channel.name
+                    ))
+                    .heading()
+                    .size(18.0),
                 );
                 ui.add_space(8.0);
                 if ui
@@ -1357,10 +1418,37 @@ impl App {
                         });
                     }
                 }
+                // An announcement channel can be followed into other servers'
+                // channels.
+                if channel.kind == ChannelKind::Announcement
+                    && ui
+                        .add(Button::tonal("Follow"))
+                        .on_hover_text("Copy new announcements into a channel of your server")
+                        .clicked()
+                {
+                    open_follows = true;
+                }
             } else {
                 ui.label(RichText::new("Carbonis").heading().size(18.0));
             }
         });
+        if open_follows {
+            self.open_follows();
+        }
+        // Say who may post here, so a member who cannot post knows why.
+        if let Some(channel) = &self.current_channel {
+            if channel.kind == ChannelKind::Announcement
+                && !self
+                    .my_permissions()
+                    .implies(Permissions::POST_ANNOUNCEMENTS)
+            {
+                ui.label(
+                    RichText::new("Only roles with Post Announcements can post here.")
+                        .small()
+                        .weak(),
+                );
+            }
+        }
         ui.separator();
 
         if self.current_channel.is_none() {
@@ -1511,6 +1599,17 @@ impl App {
                             RichText::new("WEBHOOK")
                                 .small()
                                 .color(colors.on_surface_muted),
+                        );
+                    }
+                    // A copy of an announcement shows where it came from.
+                    if let Some(source) = &message.forwarded_from {
+                        ui.label(
+                            RichText::new(format!(
+                                "\u{21B3} forwarded from {} / #{}",
+                                source.server_name, source.channel_name
+                            ))
+                            .small()
+                            .color(colors.on_surface_muted),
                         );
                     }
                     ui.label(
@@ -2259,7 +2358,9 @@ impl App {
             }
         }
 
-        // Create a channel.
+        // Create a channel. The kind decides who may post into it: an
+        // announcement channel is read by everyone with access but posted in
+        // only by roles holding Post Announcements.
         let mut channel = self.show_create_channel;
         let chosen = Dialog::new(&mut channel, "Create a channel")
             .action("Create", ())
@@ -2269,6 +2370,37 @@ impl App {
                     TextField::new(&mut self.create_channel_name, "Channel name")
                         .hint("game-strategy"),
                 );
+                ui.add_space(4.0);
+                let kinds = [
+                    (ChannelKind::Text, "Text channel"),
+                    (ChannelKind::Announcement, "Announcement channel"),
+                ];
+                let mut kind = self.create_channel_kind;
+                egui::ComboBox::from_id_salt("create_channel_kind")
+                    .selected_text(
+                        kinds
+                            .iter()
+                            .find(|(k, _)| *k == kind)
+                            .map(|(_, label)| *label)
+                            .unwrap_or("Text channel"),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (k, label) in kinds {
+                            if ui.selectable_label(kind == k, label).clicked() {
+                                kind = k;
+                            }
+                        }
+                    });
+                self.create_channel_kind = kind;
+                if kind == ChannelKind::Announcement {
+                    ui.label(
+                        RichText::new(
+                            "Only roles with Post Announcements post here; everyone else reads.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
             });
         self.show_create_channel = channel;
         if chosen.is_some() {
@@ -2278,8 +2410,123 @@ impl App {
                     self.net.send(Command::CreateChannel {
                         server_id: server.id,
                         name,
+                        kind: self.create_channel_kind,
                     });
                 }
+            }
+        }
+
+        // Follow an announcement channel: pick the server and channel the new
+        // announcements are copied into, and stop existing copies.
+        let mut follow_action: Option<(Command, Uuid)> = None;
+        if let Some(editor) = self.follow_editor.clone() {
+            let mut open = true;
+            let source_name = self
+                .channels
+                .iter()
+                .find(|c| c.id == editor.source_channel_id)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "this channel".to_string());
+            // The channels the caller can copy into. Only the current server's
+            // are loaded, so the target is picked from those; the server still
+            // checks that the caller manages the target server.
+            let channels = self.channels.clone();
+            let mut follow = false;
+            let mut unfollow: Option<(Uuid, Uuid)> = None;
+            let follows = self.follows.clone();
+            let chosen = Dialog::new(&mut open, "Follow announcements")
+                .message(format!(
+                    "New announcements from #{source_name} are copied into the channel you pick, \
+                     marked with where they came from."
+                ))
+                .action("Follow", ())
+                .cancel("Close")
+                .show_with(ui, |ui| {
+                    ui.set_width(320.0);
+                    for channel in &channels {
+                        if channel.id == editor.source_channel_id {
+                            continue;
+                        }
+                        let picked = editor.target_channel_id == channel.id;
+                        let label = format!(
+                            "{}{}",
+                            if channel.kind == ChannelKind::Announcement {
+                                "\u{1f4e2}"
+                            } else {
+                                "#"
+                            },
+                            channel.name
+                        );
+                        if ui
+                            .selectable_label(picked, label)
+                            .on_hover_text("Copy new announcements here")
+                            .clicked()
+                        {
+                            if let Some(e) = self.follow_editor.as_mut() {
+                                e.target_server_id = editor.source_server_id;
+                                e.target_channel_id = channel.id;
+                            }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if follows.is_empty() {
+                        ui.label(RichText::new("Not followed anywhere yet.").weak());
+                    } else {
+                        ui.label(RichText::new("Followed into:").strong());
+                        for f in &follows {
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{} / {}",
+                                    f.target_server_name, f.target_channel_name
+                                ));
+                                if ui
+                                    .small_button(
+                                        RichText::new("Stop")
+                                            .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                                    )
+                                    .on_hover_text("Stop copying announcements here")
+                                    .clicked()
+                                {
+                                    unfollow = Some((f.target_server_id, f.target_channel_id));
+                                }
+                            });
+                        }
+                    }
+                });
+            if chosen.is_some() {
+                follow = true;
+            } else if !open {
+                self.follow_editor = None;
+            }
+            if follow {
+                follow_action = Some((
+                    Command::FollowChannel {
+                        source_server_id: editor.source_server_id,
+                        source_channel_id: editor.source_channel_id,
+                        target_server_id: editor.target_server_id,
+                        target_channel_id: editor.target_channel_id,
+                    },
+                    editor.target_channel_id,
+                ));
+            }
+            if let Some((server_id, channel_id)) = unfollow {
+                follow_action = Some((
+                    Command::UnfollowChannel {
+                        source_server_id: editor.source_server_id,
+                        source_channel_id: editor.source_channel_id,
+                        target_server_id: server_id,
+                        target_channel_id: channel_id,
+                    },
+                    channel_id,
+                ));
+            }
+        }
+        if let Some((command, target)) = follow_action {
+            self.net.send(command);
+            // Keep the dialog open on the same target so the refreshed list
+            // shows the change.
+            if let Some(editor) = self.follow_editor.as_mut() {
+                editor.target_channel_id = target;
             }
         }
 
@@ -2550,7 +2797,17 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     ui.painter().text(
         egui::pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
-        format!("# {}", channel.name),
+        // Announcement channels are marked so members can tell them apart at
+        // a glance: only permitted roles post into them.
+        format!(
+            "{} {}",
+            if channel.kind == ChannelKind::Announcement {
+                "\u{1f4e2}"
+            } else {
+                "#"
+            },
+            channel.name
+        ),
         FontId::new(15.0, egui::FontFamily::Proportional),
         text_color,
     );

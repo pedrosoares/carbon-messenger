@@ -51,6 +51,9 @@ pub enum Action {
     ManageEvents,
     /// Create, view and revoke a channel's incoming webhooks.
     ManageWebhooks,
+    /// Post in an announcement channel. Announcement channels are read by
+    /// everyone with access, but only roles holding this permission post.
+    PostAnnouncement,
 }
 
 impl Action {
@@ -67,6 +70,7 @@ impl Action {
             Action::TimeoutMembers => Permissions::TIMEOUT_MEMBERS,
             Action::ManageEvents => Permissions::MANAGE_EVENTS,
             Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
+            Action::PostAnnouncement => Permissions::POST_ANNOUNCEMENTS,
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Carbonis server library: the HTTP API, WebSocket endpoint, storage and
 //! permission checks. The binary in `main.rs` wires this up and listens.
 
+pub mod announcements;
 pub mod auth;
 pub mod bots;
 pub mod error;
