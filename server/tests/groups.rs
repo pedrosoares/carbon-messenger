@@ -239,6 +239,7 @@ async fn group_creation_and_live_delivery_to_all_members() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "hello group".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -366,6 +367,7 @@ async fn member_can_add_another_user() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "hi from dave".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -473,6 +475,7 @@ async fn leaving_stops_delivery_and_reading() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "after bob left".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -511,6 +514,7 @@ async fn leaving_stops_delivery_and_reading() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "sneak".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -561,6 +565,7 @@ async fn non_member_cannot_read_the_group() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "peek".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await

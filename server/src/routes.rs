@@ -26,6 +26,7 @@ use crate::{
     error::{AppError, Result},
     permissions::{self, Action},
     state::AppState,
+    uploads::{download_attachment, upload_attachment},
     ws,
 };
 
@@ -43,6 +44,16 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/channels/{channel_id}/messages",
             get(list_messages).post(send_message),
         )
+        // File attachments (ticket #21). Upload is multipart and carries a
+        // raised body limit so the configured per-file size limit — not axum's
+        // default 2 MiB — is what rejects an oversized file.
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/attachments",
+            post(upload_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::uploads::upload_body_limit(state.max_upload_bytes),
+            )),
+        )
+        .route("/api/attachments/{attachment_id}", get(download_attachment))
         .route(
             "/api/servers/{id}/channels/{channel_id}/messages/{message_id}/reactions/{emoji}",
             put(add_reaction).delete(remove_reaction),
@@ -227,6 +238,9 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
         reactions: Vec::new(),
         via_webhook: row.try_get("via_webhook").map_err(AppError::Internal)?,
         forwarded_from,
+        // Attachments are loaded separately and attached in place by
+        // `attach_attachments`; a bare row starts with none.
+        attachments: Vec::new(),
     })
 }
 
@@ -687,6 +701,7 @@ async fn list_messages(
             messages.push(row_to_message(row)?);
         }
         attach_reactions(&state, &mut messages).await?;
+        attach_attachments(&state, &mut messages).await?;
         return Ok(Json(MessagesResponse {
             messages,
             has_more: false,
@@ -735,6 +750,7 @@ async fn list_messages(
             .collect::<Result<_>>()?;
         messages.extend(after);
         attach_reactions(&state, &mut messages).await?;
+        attach_attachments(&state, &mut messages).await?;
         return Ok(Json(MessagesResponse { messages, has_more }));
     }
 
@@ -769,6 +785,7 @@ async fn list_messages(
         .collect::<Result<_>>()?;
     messages.reverse(); // oldest first
     attach_reactions(&state, &mut messages).await?;
+    attach_attachments(&state, &mut messages).await?;
     Ok(Json(MessagesResponse { messages, has_more }))
 }
 
@@ -853,6 +870,13 @@ async fn send_message(
     .await?;
     let message_id = result.last_insert_rowid();
 
+    // Link any files the client uploaded for this message. Each id must be an
+    // unattached upload in this channel; the linked files ride along on the
+    // message so they appear live for everyone who can see it.
+    let attachments =
+        crate::uploads::link_attachments(&state, channel_id, message_id, &body.attachment_ids)
+            .await?;
+
     let message = Message {
         id: message_id,
         channel_id,
@@ -864,6 +888,7 @@ async fn send_message(
         reactions: Vec::new(),
         via_webhook: false,
         forwarded_from: None,
+        attachments,
     };
 
     // Live fan-out to every member of the server. Membership was just checked
@@ -881,6 +906,23 @@ async fn send_message(
             },
         )
         .await;
+    // Also push the attachment list explicitly, so connected members see the
+    // files even if they join the message list mid-flight.
+    if !message.attachments.is_empty() {
+        state
+            .hub
+            .send_to_server(
+                server_id,
+                &members,
+                carbonis_protocol::ServerEvent::MessageAttachmentsUpdated {
+                    server_id,
+                    channel_id,
+                    message_id,
+                    attachments: message.attachments.clone(),
+                },
+            )
+            .await;
+    }
 
     // An announcement posted into an announcement channel is copied into every
     // channel that follows it, marked with the source it came from.
@@ -938,6 +980,22 @@ async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<
     for m in messages.iter_mut() {
         if let Some(reacts) = map.remove(&m.id) {
             m.reactions = reacts;
+        }
+    }
+    Ok(())
+}
+
+/// Load the file attachments for the given messages and attach them in place,
+/// mirroring [`attach_reactions`]. Messages without files keep an empty list.
+async fn attach_attachments(state: &AppState, messages: &mut [Message]) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+    let map = crate::uploads::attachments_for_messages(state, &ids).await?;
+    for m in messages.iter_mut() {
+        if let Some(attachments) = map.get(&m.id) {
+            m.attachments = attachments.clone();
         }
     }
     Ok(())

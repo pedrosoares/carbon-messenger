@@ -310,6 +310,7 @@ async fn dm_message_is_pushed_to_both_and_readable() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "hey bob".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -400,6 +401,7 @@ async fn dm_persists_across_restart() {
             .json(&carbonis_protocol::SendMessageRequest {
                 content: "remember me".into(),
                 reply_to: None,
+                attachment_ids: Vec::new(),
             })
             .send()
             .await
@@ -491,6 +493,7 @@ async fn third_user_is_refused_and_cannot_see_the_conversation() {
         .json(&carbonis_protocol::SendMessageRequest {
             content: "pwned".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await

@@ -112,6 +112,7 @@ async fn post_message(
         .json(&SendMessageRequest {
             content: content.into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -221,6 +222,7 @@ async fn search_finds_channel_and_dm_messages_and_filters_by_permission() {
         .json(&SendMessageRequest {
             content: "watermelon sugar".into(),
             reply_to: None,
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
