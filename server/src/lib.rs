@@ -13,6 +13,7 @@ pub mod permissions;
 pub mod routes;
 pub mod search;
 pub mod state;
+pub mod uploads;
 pub mod verification;
 pub mod webhooks;
 pub mod ws;

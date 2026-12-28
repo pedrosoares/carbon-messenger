@@ -109,6 +109,7 @@ async fn reply(
     let body = SendMessageRequest {
         content: format!("echo: {}", message.content),
         reply_to: None,
+        attachment_ids: Vec::new(),
     };
     let response = http
         .post(&url)
