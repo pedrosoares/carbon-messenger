@@ -1506,6 +1506,737 @@ async fn role_manager_cannot_edit_higher_role_or_over_grant() {
 }
 
 // ---------------------------------------------------------------------------
+// FR-2: per-channel role overrides
+// ---------------------------------------------------------------------------
+
+fn overrides_path(server_id: Uuid, channel_id: Uuid) -> String {
+    format!(
+        "/api/servers/{}/channels/{}/overrides",
+        server_id, channel_id
+    )
+}
+
+#[tokio::test]
+async fn channel_overrides_owner_sets_and_persists() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let db_str = tmp.path().to_str().unwrap().to_string();
+
+    let role_id;
+    let channel_id;
+    // First run: the owner sets overrides on a channel.
+    {
+        let server = TestServer::start(&db_str).await;
+        let alice = register(&server, "alice@example.com", "password123").await;
+        let client = reqwest::Client::new();
+        let srv: Server = client
+            .post(server.url("/api/servers"))
+            .bearer_auth(&alice.token)
+            .json(&CreateServerRequest {
+                name: "Overrides".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let channel: carbonis_protocol::Channel = client
+            .post(server.url(&format!("/api/servers/{}/channels", srv.id)))
+            .bearer_auth(&alice.token)
+            .json(&CreateChannelRequest {
+                name: "staff".into(),
+                kind: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        channel_id = channel.id;
+        let role: carbonis_protocol::Role = client
+            .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+            .bearer_auth(&alice.token)
+            .json(&carbonis_protocol::CreateRoleRequest {
+                name: "Tester".into(),
+                permissions: None,
+                position: Some(5),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        role_id = role.id;
+
+        // A channel with no overrides yet returns an empty list.
+        let overrides: Vec<carbonis_protocol::ChannelOverride> = client
+            .get(server.url(&overrides_path(srv.id, channel_id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(overrides.is_empty());
+
+        // The owner denies Post Message and allows View Channel for the role.
+        let resp = client
+            .put(server.url(&overrides_path(srv.id, channel_id)))
+            .bearer_auth(&alice.token)
+            .json(&carbonis_protocol::SetChannelOverridesRequest {
+                overrides: vec![
+                    carbonis_protocol::ChannelOverride {
+                        role_id,
+                        permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                        state: carbonis_protocol::OverrideState::Deny,
+                    },
+                    carbonis_protocol::ChannelOverride {
+                        role_id,
+                        permission: carbonis_protocol::Permissions::VIEW_CHANNEL,
+                        state: carbonis_protocol::OverrideState::Allow,
+                    },
+                ],
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        // The choices come back when the settings are reopened.
+        let overrides: Vec<carbonis_protocol::ChannelOverride> = client
+            .get(server.url(&overrides_path(srv.id, channel_id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(overrides.len(), 2);
+        let post = overrides
+            .iter()
+            .find(|o| o.permission == carbonis_protocol::Permissions::POST_MESSAGE)
+            .unwrap();
+        assert_eq!(post.role_id, role_id);
+        assert_eq!(post.state, carbonis_protocol::OverrideState::Deny);
+        let view = overrides
+            .iter()
+            .find(|o| o.permission == carbonis_protocol::Permissions::VIEW_CHANNEL)
+            .unwrap();
+        assert_eq!(view.state, carbonis_protocol::OverrideState::Allow);
+
+        // Setting everything back to inherit clears the stored rows.
+        let resp = client
+            .put(server.url(&overrides_path(srv.id, channel_id)))
+            .bearer_auth(&alice.token)
+            .json(&carbonis_protocol::SetChannelOverridesRequest {
+                overrides: vec![carbonis_protocol::ChannelOverride {
+                    role_id,
+                    permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                    state: carbonis_protocol::OverrideState::Inherit,
+                }],
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+        let overrides: Vec<carbonis_protocol::ChannelOverride> = client
+            .get(server.url(&overrides_path(srv.id, channel_id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(overrides.is_empty());
+
+        // Set one again so the restart below has something to find.
+        let resp = client
+            .put(server.url(&overrides_path(srv.id, channel_id)))
+            .bearer_auth(&alice.token)
+            .json(&carbonis_protocol::SetChannelOverridesRequest {
+                overrides: vec![carbonis_protocol::ChannelOverride {
+                    role_id,
+                    permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                    state: carbonis_protocol::OverrideState::Deny,
+                }],
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        server.stop().await;
+    }
+
+    // Second run against the same database: the override survived the restart.
+    {
+        let server = TestServer::start(&db_str).await;
+        let alice = login(&server, "alice@example.com", "password123").await;
+        let client = reqwest::Client::new();
+        let servers: Vec<Server> = client
+            .get(server.url("/api/servers"))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let overrides: Vec<carbonis_protocol::ChannelOverride> = client
+            .get(server.url(&overrides_path(servers[0].id, channel_id)))
+            .bearer_auth(&alice.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].role_id, role_id);
+        assert_eq!(
+            overrides[0].permission,
+            carbonis_protocol::Permissions::POST_MESSAGE
+        );
+        assert_eq!(overrides[0].state, carbonis_protocol::OverrideState::Deny);
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn channel_override_blocks_posting_without_reconnecting() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Locked".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+
+    let detail: ServerDetail = client
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let general = detail
+        .channels
+        .iter()
+        .find(|c| c.name == "general")
+        .unwrap();
+    let everyone = detail.roles.iter().find(|r| r.name == "@everyone").unwrap();
+
+    // Bob connects over the WebSocket and stays connected the whole time.
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(server.ws_url(Some(&bob.token)))
+        .await
+        .expect("bob ws");
+    let first = next_event(&mut ws).await;
+    assert!(matches!(first, ServerEvent::Ready));
+
+    // Baseline: Bob can post in #general.
+    let resp = client
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            srv.id, general.id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&SendMessageRequest {
+            content: "hello".into(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // Bob's own message comes back to him live; consume it so the next read
+    // lines up with the override change below.
+    let received = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("MessageCreated not delivered within 1s");
+    assert!(matches!(received, ServerEvent::MessageCreated { .. }));
+
+    // Alice denies Post Message for @everyone in #general.
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest {
+            overrides: vec![carbonis_protocol::ChannelOverride {
+                role_id: everyone.id,
+                permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                state: carbonis_protocol::OverrideState::Deny,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // Bob sees the change live, without reconnecting.
+    let received = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("ChannelOverridesUpdated not delivered within 1s");
+    match received {
+        ServerEvent::ChannelOverridesUpdated {
+            server_id,
+            channel_id,
+            overrides,
+        } => {
+            assert_eq!(server_id, srv.id);
+            assert_eq!(channel_id, general.id);
+            assert_eq!(overrides.len(), 1);
+            assert_eq!(overrides[0].role_id, everyone.id);
+            assert_eq!(
+                overrides[0].permission,
+                carbonis_protocol::Permissions::POST_MESSAGE
+            );
+            assert_eq!(overrides[0].state, carbonis_protocol::OverrideState::Deny);
+        }
+        other => panic!("expected ChannelOverridesUpdated, got {other:?}"),
+    }
+
+    // Bob can no longer post in #general.
+    let resp = client
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            srv.id, general.id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&SendMessageRequest {
+            content: "blocked".into(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // The override is per channel: Bob can still post in another channel.
+    let other: carbonis_protocol::Channel = client
+        .post(server.url(&format!("/api/servers/{}/channels", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&CreateChannelRequest {
+            name: "other".into(),
+            kind: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            srv.id, other.id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&SendMessageRequest {
+            content: "still fine".into(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // Alice sets the override back to inherit: Bob can post again.
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest {
+            overrides: vec![carbonis_protocol::ChannelOverride {
+                role_id: everyone.id,
+                permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                state: carbonis_protocol::OverrideState::Inherit,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let resp = client
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/messages",
+            srv.id, general.id
+        )))
+        .bearer_auth(&bob.token)
+        .json(&SendMessageRequest {
+            content: "back".into(),
+            reply_to: None,
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn channel_overrides_refuse_unauthorized() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Refused".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+
+    let detail: ServerDetail = client
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let general = detail
+        .channels
+        .iter()
+        .find(|c| c.name == "general")
+        .unwrap();
+
+    // Bob has no Manage Roles: reading and writing overrides is refused.
+    let resp = client
+        .get(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest { overrides: vec![] })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // A channel from another server is not found under this server.
+    let other: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Elsewhere".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = client
+        .get(server.url(&overrides_path(srv.id, other.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, other.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest { overrides: vec![] })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // An unauthenticated caller is refused too.
+    let resp = client
+        .get(server.url(&overrides_path(srv.id, general.id)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn role_manager_cannot_override_higher_role_or_unheld_permission() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+    let client = reqwest::Client::new();
+
+    let srv: Server = client
+        .post(server.url("/api/servers"))
+        .bearer_auth(&alice.token)
+        .json(&CreateServerRequest {
+            name: "Hierarchy Overrides".into(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let invite: Invite = client
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+
+    // The owner creates a high role (position 10) and a low role (position 1),
+    // both with MANAGE_ROLES, and gives Bob the low one.
+    let boss: carbonis_protocol::Role = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Boss".into(),
+            permissions: Some(carbonis_protocol::Permissions::MANAGE_ROLES),
+            position: Some(10),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mod_role: carbonis_protocol::Role = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Mod".into(),
+            permissions: Some(carbonis_protocol::Permissions::MANAGE_ROLES),
+            position: Some(5),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let junior: carbonis_protocol::Role = client
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::CreateRoleRequest {
+            name: "Junior".into(),
+            permissions: None,
+            position: Some(1),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    client
+        .put(server.url(&format!(
+            "/api/servers/{}/members/{}/roles",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetMemberRolesRequest {
+            role_ids: vec![mod_role.id],
+        })
+        .send()
+        .await
+        .unwrap();
+
+    let detail: ServerDetail = client
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let general = detail
+        .channels
+        .iter()
+        .find(|c| c.name == "general")
+        .unwrap();
+    let everyone = detail.roles.iter().find(|r| r.name == "@everyone").unwrap();
+
+    // Bob cannot override the higher "Boss" role.
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest {
+            overrides: vec![carbonis_protocol::ChannelOverride {
+                role_id: boss.id,
+                permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                state: carbonis_protocol::OverrideState::Deny,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob cannot override his own role (it is not strictly below his highest).
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest {
+            overrides: vec![carbonis_protocol::ChannelOverride {
+                role_id: mod_role.id,
+                permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                state: carbonis_protocol::OverrideState::Deny,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // The owner removes Post Message from @everyone, so Bob no longer holds
+    // it and cannot grant it to anyone.
+    let resp = client
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, everyone.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: None,
+            permissions: Some(
+                carbonis_protocol::Permissions::VIEW_SERVER
+                    | carbonis_protocol::Permissions::VIEW_CHANNEL
+                    | carbonis_protocol::Permissions::CREATE_CHANNEL
+                    | carbonis_protocol::Permissions::CREATE_INVITE
+                    | carbonis_protocol::Permissions::CONNECT
+                    | carbonis_protocol::Permissions::SPEAK,
+            ),
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // Bob cannot allow a permission he does not hold (Post Message).
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest {
+            overrides: vec![carbonis_protocol::ChannelOverride {
+                role_id: junior.id,
+                permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                state: carbonis_protocol::OverrideState::Allow,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Bob CAN override the lower "Junior" role with a permission he holds
+    // (Connect), and the owner can override any role.
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&bob.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest {
+            overrides: vec![carbonis_protocol::ChannelOverride {
+                role_id: junior.id,
+                permission: carbonis_protocol::Permissions::CONNECT,
+                state: carbonis_protocol::OverrideState::Allow,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let resp = client
+        .put(server.url(&overrides_path(srv.id, general.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::SetChannelOverridesRequest {
+            overrides: vec![carbonis_protocol::ChannelOverride {
+                role_id: boss.id,
+                permission: carbonis_protocol::Permissions::POST_MESSAGE,
+                state: carbonis_protocol::OverrideState::Deny,
+            }],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
 // Upgrade path: a server that predates the roles table still gets @everyone
 // ---------------------------------------------------------------------------
 
