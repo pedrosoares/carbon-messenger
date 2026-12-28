@@ -12,9 +12,9 @@ pub type Db = Pool<Sqlite>;
 
 /// Pushes events to the WebSocket connections of online users.
 ///
-/// Each connected socket registers an unbounded channel; the hub only ever
-/// sends to channels whose owner is a member of the target server, so
-/// authorization happens before anything is queued.
+/// Each connected socket registers an unbounded channel. The hub delivers to
+/// whoever it is given: callers authorize the recipients before anything is
+/// queued (channel events through `permissions::send_to_channel`).
 #[derive(Default)]
 pub struct Hub {
     /// user id -> one sender per open socket
@@ -47,6 +47,15 @@ impl Hub {
         // Mark this receiver's senders closed by dropping nothing here; the
         // receiver is dropped by the caller right after, which closes them.
         let _ = rx;
+    }
+
+    /// Whether `user_id` has at least one open socket.
+    pub async fn is_connected(&self, user_id: Uuid) -> bool {
+        self.connections
+            .lock()
+            .await
+            .get(&user_id)
+            .is_some_and(|senders| senders.iter().any(|tx| !tx.is_closed()))
     }
 
     /// Send `event` to every open socket of `user_id`.
@@ -99,24 +108,36 @@ pub async fn open_db(path: &str) -> Result<Db, sqlx::Error> {
 pub struct AppState {
     pub db: Db,
     pub hub: SharedHub,
+    /// The voice media backend, chosen by configuration (NFR-4).
+    pub voice: Arc<dyn crate::voice::MediaProvider>,
     /// Directory where uploaded files are stored on disk (self-hosted, no
     /// third-party storage). Created on demand by the uploads module.
     pub storage_dir: std::path::PathBuf,
     /// Maximum size, in bytes, of a single uploaded file. Uploads larger than
     /// this are rejected. Configurable via `CARBONIS_MAX_UPLOAD_BYTES`.
     pub max_upload_bytes: u64,
+    /// Slash commands waiting for their bot to answer.
+    pub interactions: Arc<crate::commands::Interactions>,
+    /// How long a bot has to answer a slash command.
+    pub command_timeout: std::time::Duration,
 }
 
 /// Default per-file upload limit: 10 MiB.
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Default time a bot has to answer a slash command.
+pub const DEFAULT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl AppState {
     pub fn new(db: Db, hub: SharedHub) -> Self {
         Self {
             db,
             hub,
+            voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
             storage_dir: std::path::PathBuf::from("uploads"),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            interactions: Arc::default(),
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
         }
     }
 
@@ -132,8 +153,11 @@ impl AppState {
         Self {
             db,
             hub,
+            voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
             storage_dir: storage_dir.into(),
             max_upload_bytes,
+            interactions: Arc::default(),
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
         }
     }
 }

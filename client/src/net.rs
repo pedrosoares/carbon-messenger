@@ -9,11 +9,12 @@ use carbonis_protocol::{
     invite_code_from_input, Attachment, AuthResponse, Channel, ChannelFollow, ChannelKind,
     CompleteOnboardingRequest, CreateChannelRequest, CreateEventRequest, CreateForumPostRequest,
     CreateOnboardingQuestionRequest, CreateRoleRequest, CreateServerRequest, ErrorBody,
-    FollowChannelRequest, ForumPost, ForumPostsResponse, Invite, LoginRequest, Message,
-    MessagesResponse, OnboardingStatus, Permissions, RegisterRequest, Role, ScheduledEvent,
-    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
-    SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
-    UpdateVerificationRequest, User, VerificationLevel,
+    FollowChannelRequest, ForumPost, ForumPostsResponse, Invite, InvokeCommandRequest,
+    LoginRequest, Message, MessagesResponse, OnboardingStatus, Permissions, RegisterRequest, Role,
+    ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
+    SetInterestRequest, SetMemberRolesRequest, SlashCommand, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, VoiceTokenResponse, WelcomeScreen,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -49,6 +50,17 @@ pub enum Command {
     SelectChannel {
         server_id: Uuid,
         channel_id: Uuid,
+    },
+    /// The slash commands usable in a channel.
+    LoadCommands {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Run a slash command and wait for the bot's answer.
+    Invoke {
+        server_id: Uuid,
+        channel_id: Uuid,
+        request: InvokeCommandRequest,
     },
     SendMessage {
         server_id: Uuid,
@@ -91,7 +103,7 @@ pub enum Command {
     CreateChannel {
         server_id: Uuid,
         name: String,
-        /// Text, announcement or forum.
+        /// Text, voice, announcement or forum.
         kind: ChannelKind,
     },
     /// Copy new announcements of `source_channel_id` into a channel of
@@ -174,6 +186,19 @@ pub enum Command {
         server_id: Uuid,
         user_id: Uuid,
     },
+    /// Fetch the server's welcome screen as the caller sees it.
+    LoadWelcome {
+        server_id: Uuid,
+    },
+    /// Replace the server's welcome screen.
+    SaveWelcome {
+        server_id: Uuid,
+        request: UpdateWelcomeRequest,
+    },
+    /// Do not show the welcome screen to the caller again.
+    DismissWelcome {
+        server_id: Uuid,
+    },
     /// Change the server's verification level: the level new members must
     /// meet before they may post.
     UpdateVerification {
@@ -254,11 +279,19 @@ pub enum Command {
         channel_id: Uuid,
         message_id: i64,
     },
+    /// Request a voice access token for a voice channel. The server checks
+    /// join permission before issuing it (NFR-2).
+    VoiceToken {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
 }
 
 /// Background -> UI.
 #[derive(Debug)]
 pub enum Event {
+    Welcome(WelcomeScreen),
+    WelcomeSaved(WelcomeScreen),
     Authenticated {
         user: User,
         token: String,
@@ -276,6 +309,17 @@ pub enum Event {
         prepend: bool,
     },
     Live(ServerEvent),
+    /// The slash commands of a channel, or why they cannot be run there.
+    Commands {
+        channel_id: Uuid,
+        result: Result<Vec<SlashCommand>, String>,
+    },
+    /// A slash command ended: the bot's reply was posted, or `error` says why
+    /// not.
+    CommandFinished {
+        name: String,
+        error: Option<String>,
+    },
     /// The posts of a forum channel, newest first.
     Posts {
         channel_id: Uuid,
@@ -318,6 +362,12 @@ pub enum Event {
     ServerChannels {
         server_id: Uuid,
         channels: Vec<Channel>,
+    },
+    /// A voice access token for the requested channel, ready to connect.
+    VoiceTokenReady {
+        channel_id: Uuid,
+        url: String,
+        token: String,
     },
     /// A file upload finished; the attachment is ready to be attached to a
     /// message (ticket #21).
@@ -640,6 +690,40 @@ async fn handle_command(
                 }),
                 Err(e) => send(Event::Error(e)),
             }
+        }
+        Command::LoadCommands {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/commands");
+            let result = get_json(&state.http, &state.base_url, &path, Some(&token)).await;
+            send(Event::Commands { channel_id, result });
+        }
+        Command::Invoke {
+            server_id,
+            channel_id,
+            request,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/commands");
+            // The answer can take as long as the bot does, so wait for it
+            // aside: other commands and live events keep flowing.
+            let (http, base_url) = (state.http.clone(), state.base_url.clone());
+            let (evt_tx, ctx) = (evt_tx.clone(), ctx.clone());
+            tokio::spawn(async move {
+                let result =
+                    post_json::<_, Message>(&http, &base_url, &path, &request, Some(&token)).await;
+                let _ = evt_tx.send(Event::CommandFinished {
+                    name: request.name,
+                    error: result.err(),
+                });
+                ctx.request_repaint();
+            });
         }
         Command::SendMessage {
             server_id,
@@ -1168,6 +1252,56 @@ async fn handle_command(
         }
 
         // -------------------------------------------------------------------
+        // welcome screen
+        // -------------------------------------------------------------------
+        Command::LoadWelcome { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/welcome");
+            match get_json::<WelcomeScreen>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(screen) => send(Event::Welcome(screen)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SaveWelcome { server_id, request } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/welcome");
+            match put_json::<_, WelcomeScreen>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(screen) => send(Event::WelcomeSaved(screen)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::DismissWelcome { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/welcome/dismiss");
+            if let Err(e) = post_json::<_, ()>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
+            {
+                send(Event::Error(e));
+            }
+        }
+
+        // -------------------------------------------------------------------
         // scheduled events
         // -------------------------------------------------------------------
         Command::LoadEvents { server_id } => {
@@ -1459,6 +1593,31 @@ async fn handle_command(
                         target: message_id,
                     });
                 }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::VoiceToken {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/voice-token");
+            match post_json::<_, VoiceTokenResponse>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(resp) => send(Event::VoiceTokenReady {
+                    channel_id,
+                    url: resp.url,
+                    token: resp.token,
+                }),
                 Err(e) => send(Event::Error(e)),
             }
         }

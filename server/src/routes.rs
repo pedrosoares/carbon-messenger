@@ -16,7 +16,7 @@ use carbonis_protocol::{
     LoginRequest, Member, MemberTimeout, Message, MessagesResponse, Permissions, Reaction,
     RegisterRequest, ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server,
     ServerDetail, SetInterestRequest, SetMemberRolesRequest, StartDmRequest, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, User,
+    UpdateEventRequest, UpdateRoleRequest, User, VoiceTokenResponse,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -27,6 +27,7 @@ use crate::{
     permissions::{self, Action},
     state::AppState,
     uploads::{download_attachment, upload_attachment},
+    voice::ParticipantGrant,
     ws,
 };
 
@@ -54,6 +55,10 @@ pub fn router(state: AppState) -> Router {
             )),
         )
         .route("/api/attachments/{attachment_id}", get(download_attachment))
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/voice-token",
+            post(voice_token),
+        )
         .route(
             "/api/servers/{id}/channels/{channel_id}/messages/{message_id}/reactions/{emoji}",
             put(add_reaction).delete(remove_reaction),
@@ -123,8 +128,10 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::announcements::router(state.clone()))
         .merge(crate::forum::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
+        .merge(crate::commands::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))
+        .merge(crate::welcome::router(state.clone()))
         .merge(crate::webhooks::router(state))
 }
 
@@ -169,6 +176,7 @@ fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> Result<Channel> {
         name: row.try_get("name").map_err(AppError::Internal)?,
         kind: match kind.as_str() {
             "text" => ChannelKind::Text,
+            "voice" => ChannelKind::Voice,
             "announcement" => ChannelKind::Announcement,
             "forum" => ChannelKind::Forum,
             other => {
@@ -641,6 +649,7 @@ async fn create_channel(
         .bind(&channel.name)
         .bind(match kind {
             ChannelKind::Text => "text",
+            ChannelKind::Voice => "voice",
             ChannelKind::Announcement => "announcement",
             ChannelKind::Forum => "forum",
         })
@@ -649,19 +658,78 @@ async fn create_channel(
         .execute(&state.db)
         .await?;
 
-    let members = permissions::member_ids(&state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel.id,
+        carbonis_protocol::ServerEvent::ChannelCreated {
             server_id,
-            &members,
-            carbonis_protocol::ServerEvent::ChannelCreated {
-                server_id,
-                channel: channel.clone(),
-            },
-        )
-        .await;
+            channel: channel.clone(),
+        },
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(channel)))
+}
+
+// ---------------------------------------------------------------------------
+// voice
+// ---------------------------------------------------------------------------
+
+/// Issue a voice access token for a voice channel.
+///
+/// Join permission is checked here, on the server, before a token is handed
+/// out (NFR-2): a member without Connect cannot join, even by requesting a
+/// token directly. The token's publish grant follows the member's Speak
+/// permission, so a listen-only member cannot send audio either.
+async fn voice_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Json<VoiceTokenResponse>> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::Connect,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    // A timed-out member cannot speak (ticket #7).
+    permissions::require_not_timed_out(&state, user.id, server_id).await?;
+
+    // The channel must exist in this server and be a voice channel.
+    let row = sqlx::query("SELECT kind FROM channels WHERE id = ? AND server_id = ?")
+        .bind(channel_id.to_string())
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
+    if kind != "voice" {
+        return Err(AppError::BadRequest(
+            "channel is not a voice channel".into(),
+        ));
+    }
+
+    // Publish only when the member may speak in this channel; everyone else
+    // gets a listen-only token.
+    let can_publish =
+        permissions::check(&state, user.id, Action::Speak, server_id, Some(channel_id))
+            .await
+            .is_ok();
+
+    let token = state.voice.access_token(&ParticipantGrant {
+        identity: user.id.to_string(),
+        display_name: user.username.clone(),
+        room: channel_id.to_string(),
+        can_publish,
+    });
+    Ok(Json(VoiceTokenResponse {
+        url: state.voice.url().to_string(),
+        token,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -826,7 +894,7 @@ async fn list_messages(
 
 pub(crate) const MAX_MESSAGE_LEN: usize = 2000;
 
-async fn send_message(
+pub(crate) async fn send_message(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, channel_id)): Path<(String, String)>,
@@ -947,37 +1015,33 @@ async fn send_message(
         attachments,
     };
 
-    // Live fan-out to every member of the server. Membership was just checked
-    // above, and the hub only delivers to members' sockets.
-    let members = permissions::member_ids(&state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    // Live fan-out to the members who may view the channel.
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel_id,
+        carbonis_protocol::ServerEvent::MessageCreated {
             server_id,
-            &members,
-            carbonis_protocol::ServerEvent::MessageCreated {
-                server_id,
-                channel_id,
-                message: message.clone(),
-            },
-        )
-        .await;
+            channel_id,
+            message: message.clone(),
+        },
+    )
+    .await;
     // Also push the attachment list explicitly, so connected members see the
     // files even if they join the message list mid-flight.
     if !message.attachments.is_empty() {
-        state
-            .hub
-            .send_to_server(
+        permissions::send_to_channel(
+            &state,
+            server_id,
+            channel_id,
+            carbonis_protocol::ServerEvent::MessageAttachmentsUpdated {
                 server_id,
-                &members,
-                carbonis_protocol::ServerEvent::MessageAttachmentsUpdated {
-                    server_id,
-                    channel_id,
-                    message_id,
-                    attachments: message.attachments.clone(),
-                },
-            )
-            .await;
+                channel_id,
+                message_id,
+                attachments: message.attachments.clone(),
+            },
+        )
+        .await;
     }
 
     // An announcement posted into an announcement channel is copied into every
@@ -1176,20 +1240,18 @@ async fn broadcast_reactions(state: &AppState, server_id: Uuid, channel_id: Uuid
             });
         }
     }
-    let member_ids = permissions::member_ids(state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    permissions::send_to_channel(
+        state,
+        server_id,
+        channel_id,
+        carbonis_protocol::ServerEvent::MessageReactionsUpdated {
             server_id,
-            &member_ids,
-            carbonis_protocol::ServerEvent::MessageReactionsUpdated {
-                server_id,
-                channel_id,
-                message_id,
-                reactions,
-            },
-        )
-        .await;
+            channel_id,
+            message_id,
+            reactions,
+        },
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1875,7 +1937,7 @@ async fn join_by_invite(
     }
 
     // Joining is idempotent: re-joining an existing membership is a no-op.
-    sqlx::query(
+    let joined = sqlx::query(
         "INSERT INTO server_members (server_id, user_id, joined_at) VALUES (?, ?, ?)
          ON CONFLICT (server_id, user_id) DO NOTHING",
     )
@@ -1884,6 +1946,9 @@ async fn join_by_invite(
     .bind(now_ms())
     .execute(&state.db)
     .await?;
+    if joined.rows_affected() > 0 {
+        crate::welcome::member_joined(&state, server_id, user.id).await?;
+    }
 
     let row = sqlx::query(
         "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs

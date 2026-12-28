@@ -1629,7 +1629,14 @@ async fn migration_backfills_everyone_for_existing_servers() {
     );
     assert_eq!(roles[0].0, "@everyone");
     assert_eq!(roles[0].1, 0, "@everyone sits at position 0");
-    assert_eq!(roles[0].2, 31, "@everyone holds the default permissions");
+    // The backfill (0003) grants 31; the voice migration (0019) adds CONNECT
+    // and SPEAK on top, so every member can drop into voice.
+    assert_eq!(
+        roles[0].2,
+        31 | carbonis_protocol::Permissions::CONNECT.bits() as i64
+            | carbonis_protocol::Permissions::SPEAK.bits() as i64,
+        "@everyone holds the default permissions"
+    );
     assert_eq!(roles[0].3, 1, "@everyone is managed");
 
     // Running the migration again changes nothing: the guard holds.
@@ -2955,6 +2962,127 @@ async fn non_member_cannot_react() {
         .unwrap();
     let message = page.messages.iter().find(|m| m.id == message_id).unwrap();
     assert!(message.reactions.is_empty());
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// NFR-2: live events respect View Channel (ticket #39)
+// ---------------------------------------------------------------------------
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect(server: &TestServer, token: &str) -> Socket {
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(server.ws_url(Some(token)))
+        .await
+        .expect("ws");
+    assert!(matches!(next_event(&mut ws).await, ServerEvent::Ready));
+    ws
+}
+
+/// Every event already on its way to the socket.
+async fn drain(ws: &mut Socket) -> Vec<ServerEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), next_event(ws)).await
+    {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn live_events_follow_view_channel() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let (alice, bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
+    let client = reqwest::Client::new();
+    let mut alice_ws = connect(&server, &alice.token).await;
+    let mut bob_ws = connect(&server, &bob.token).await;
+
+    let roles: Vec<carbonis_protocol::Role> = client
+        .get(server.url(&format!("/api/servers/{server_id}/roles")))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let everyone = roles.iter().find(|r| r.managed).expect("@everyone").clone();
+
+    // Visible, hidden, visible again, all on the same sockets.
+    for (round, can_view) in [true, false, true].into_iter().enumerate() {
+        let mut permissions = everyone.permissions;
+        if !can_view {
+            permissions.0 &= !carbonis_protocol::Permissions::VIEW_CHANNEL.0;
+        }
+        let resp = client
+            .patch(server.url(&format!("/api/servers/{server_id}/roles/{}", everyone.id)))
+            .bearer_auth(&alice.token)
+            .json(&carbonis_protocol::UpdateRoleRequest {
+                name: None,
+                permissions: Some(permissions),
+                position: None,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+
+        let resp = client
+            .post(server.url(&format!("/api/servers/{server_id}/channels")))
+            .bearer_auth(&alice.token)
+            .json(&CreateChannelRequest {
+                name: format!("round-{round}"),
+                kind: Default::default(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+        let resp = client
+            .post(server.url(&format!(
+                "/api/servers/{server_id}/channels/{channel_id}/messages"
+            )))
+            .bearer_auth(&alice.token)
+            .json(&SendMessageRequest {
+                content: format!("round {round}"),
+                reply_to: None,
+                attachment_ids: Vec::new(),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+        let path = reaction_path(server_id, channel_id, message_id, &format!("r{round}"));
+        client_put_reaction(&server, &alice.token, &path).await;
+
+        for (ws, sees) in [(&mut alice_ws, true), (&mut bob_ws, can_view)] {
+            let events = drain(ws).await;
+            // Role events reach everyone, so clients stay up to date.
+            assert!(events
+                .iter()
+                .any(|e| matches!(e, ServerEvent::RoleUpdated { .. })));
+            let channel_events = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        ServerEvent::ChannelCreated { .. }
+                            | ServerEvent::MessageCreated { .. }
+                            | ServerEvent::MessageReactionsUpdated { .. }
+                    )
+                })
+                .count();
+            assert_eq!(
+                channel_events,
+                if sees { 3 } else { 0 },
+                "round {round}: {events:?}"
+            );
+        }
+    }
 
     server.stop().await;
 }
