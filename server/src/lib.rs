@@ -9,6 +9,7 @@ pub mod events;
 pub mod permissions;
 pub mod routes;
 pub mod state;
+pub mod verification;
 pub mod webhooks;
 pub mod ws;
 

@@ -93,6 +93,7 @@ pub fn router(state: AppState) -> Router {
         .with_state(state.clone())
         .merge(crate::bots::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
+        .merge(crate::verification::router(state.clone()))
         .merge(crate::webhooks::router(state))
 }
 
@@ -115,12 +116,17 @@ pub(crate) fn uuid_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Uui
         .map_err(|_| AppError::Internal(sqlx::Error::Protocol(format!("bad uuid in {column}"))))
 }
 
-fn row_to_server(row: &sqlx::sqlite::SqliteRow) -> Result<Server> {
+pub(crate) fn row_to_server(row: &sqlx::sqlite::SqliteRow) -> Result<Server> {
     Ok(Server {
         id: uuid_of(row, "id")?,
         name: row.try_get("name").map_err(AppError::Internal)?,
         owner_id: uuid_of(row, "owner_id")?,
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+        verification_level: crate::verification::parse_level(
+            &row.try_get::<String, _>("verification_level")
+                .unwrap_or_default(),
+        ),
+        verification_duration_secs: row.try_get("verification_duration_secs").unwrap_or(0),
     })
 }
 
@@ -451,6 +457,8 @@ async fn create_server(
         name,
         owner_id: user.id,
         created_at: now,
+        verification_level: carbonis_protocol::VerificationLevel::None,
+        verification_duration_secs: 0,
     };
     state
         .hub
@@ -466,7 +474,8 @@ async fn create_server(
 
 async fn list_servers(State(state): State<AppState>, user: AuthUser) -> Result<Json<Vec<Server>>> {
     let rows = sqlx::query(
-        "SELECT s.id, s.name, s.owner_id, s.created_at FROM servers s
+        "SELECT s.id, s.name, s.owner_id, s.created_at, s.verification_level, s.verification_duration_secs
+         FROM servers s
          JOIN server_members m ON m.server_id = s.id
          WHERE m.user_id = ?
          ORDER BY s.created_at",
@@ -489,11 +498,14 @@ async fn server_detail(
     let server_id = parse_uuid(&id)?;
     permissions::check(&state, user.id, Action::ViewServer, server_id, None).await?;
 
-    let row = sqlx::query("SELECT id, name, owner_id, created_at FROM servers WHERE id = ?")
-        .bind(server_id.to_string())
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let row = sqlx::query(
+        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
+         FROM servers WHERE id = ?",
+    )
+    .bind(server_id.to_string())
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
     let server = row_to_server(&row)?;
 
     let channel_rows = sqlx::query(
@@ -707,6 +719,9 @@ async fn send_message(
     .await?;
     // A timed-out member can read but cannot post (ticket #7).
     permissions::require_not_timed_out(&state, user.id, server_id).await?;
+    // A member who does not meet the server's verification level cannot post
+    // (ticket #31). Enforced here so a direct API call cannot bypass it.
+    crate::verification::check_can_post(&state, server_id, user.id).await?;
 
     let content = body.content.trim();
     if content.is_empty() || content.len() > MAX_MESSAGE_LEN {
@@ -1525,10 +1540,13 @@ async fn join_by_invite(
     .execute(&state.db)
     .await?;
 
-    let row = sqlx::query("SELECT id, name, owner_id, created_at FROM servers WHERE id = ?")
-        .bind(server_id.to_string())
-        .fetch_one(&state.db)
-        .await?;
+    let row = sqlx::query(
+        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
+         FROM servers WHERE id = ?",
+    )
+    .bind(server_id.to_string())
+    .fetch_one(&state.db)
+    .await?;
     let server = row_to_server(&row)?;
 
     let channel_rows = sqlx::query(

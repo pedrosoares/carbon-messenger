@@ -16,6 +16,24 @@ pub struct User {
     pub created_at: i64,
 }
 
+/// The verification level a server requires before new members may post.
+///
+/// The server owner picks one of these in server settings. A member who does
+/// not meet the level is refused when they try to post and is told why; the
+/// server owner and members who hold a role are always exempt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationLevel {
+    /// No verification: anyone may post. The default.
+    #[default]
+    None,
+    /// The account must be at least `verification_duration_secs` old.
+    AccountAge,
+    /// The member must have been in the server for at least
+    /// `verification_duration_secs`.
+    Membership,
+}
+
 /// A server, for example one per game.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Server {
@@ -23,6 +41,12 @@ pub struct Server {
     pub name: String,
     pub owner_id: Uuid,
     pub created_at: i64,
+    /// The verification level new members must meet before posting.
+    pub verification_level: VerificationLevel,
+    /// How old the account / membership must be, in seconds, for the chosen
+    /// level. Ignored when [`verification_level`](Self::verification_level)
+    /// is [`VerificationLevel::None`].
+    pub verification_duration_secs: i64,
 }
 
 /// The kind of a channel. Only text channels exist so far.
@@ -367,6 +391,20 @@ pub struct CreateServerRequest {
     pub name: String,
 }
 
+/// The body for changing a server's verification level. The owner (or a
+/// member holding `MANAGE_SERVER`) picks the level new members must meet
+/// before posting. `duration_secs` is required for
+/// [`VerificationLevel::AccountAge`] and [`VerificationLevel::Membership`]
+/// and ignored for [`VerificationLevel::None`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateVerificationRequest {
+    pub level: VerificationLevel,
+    /// How old the account / membership must be, in seconds. Only used when
+    /// `level` is not [`VerificationLevel::None`].
+    #[serde(default)]
+    pub duration_secs: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateChannelRequest {
     pub name: String,
@@ -691,6 +729,12 @@ pub enum ServerEvent {
     ServerJoined {
         server: Server,
         channels: Vec<Channel>,
+    },
+    /// A server's settings changed (for example its verification level). Sent
+    /// to every member of the server so their view stays in sync.
+    ServerUpdated {
+        server_id: Uuid,
+        server: Server,
     },
     MemberJoined {
         server_id: Uuid,

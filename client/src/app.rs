@@ -476,6 +476,16 @@ impl App {
                 }
                 let _ = channels; // the join command already loaded the detail
             }
+            // A server's settings changed (for example its verification
+            // level): keep the cached copy in step so the UI reflects it.
+            ServerEvent::ServerUpdated { server_id, server } => {
+                if let Some(existing) = self.servers.iter_mut().find(|s| s.id == server_id) {
+                    *existing = server.clone();
+                }
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.current_server = Some(server);
+                }
+            }
             ServerEvent::MemberJoined { server_id, member } => {
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
                     && !self.members.iter().any(|m| m.user_id == member.user_id)
