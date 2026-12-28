@@ -23,7 +23,11 @@ async fn main() {
     let audio1 = PlatformAudio::new().expect("audio device");
     let mic = LocalAudioTrack::create_audio_track("mic", audio1.rtc_source());
     let mut opts1 = RoomOptions::default();
-    opts1.publish_tracks = vec![(LocalTrack::Audio(mic), TrackPublishOptions::default())];
+    let publish = TrackPublishOptions {
+        source: TrackSource::Microphone,
+        ..Default::default()
+    };
+    opts1.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
     let (room1, mut events1) = Room::connect(url, &args[2], opts1)
         .await
         .expect("participant 1 connect");

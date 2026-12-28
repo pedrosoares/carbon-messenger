@@ -194,12 +194,6 @@ async fn run(
                             | RoomEvent::TrackPublished { .. }
                             | RoomEvent::TrackUnpublished { .. }
                             | RoomEvent::ActiveSpeakersChanged { .. } => {
-                                if let RoomEvent::ActiveSpeakersChanged { speakers } = &evt {
-                                    eprintln!(
-                                        "[voice] ActiveSpeakersChanged: {:?}",
-                                        speakers.iter().map(|p| p.name()).collect::<Vec<_>>()
-                                    );
-                                }
                                 refresh_participants(&sess.room, &state);
                                 ctx.request_repaint();
                                 // A track published while deafened must start
@@ -270,7 +264,13 @@ async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session,
     let mic = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
 
     let mut options = RoomOptions::default();
-    options.publish_tracks = vec![(LocalTrack::Audio(mic), TrackPublishOptions::default())];
+    // The media server only detects active speakers on tracks marked as a
+    // microphone; without the source nobody is ever shown as speaking.
+    let publish = TrackPublishOptions {
+        source: TrackSource::Microphone,
+        ..Default::default()
+    };
+    options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
 
     let (room, events) = Room::connect(url, token, options)
         .await
@@ -331,12 +331,6 @@ fn refresh_participants(room: &Room, state: &Arc<Mutex<VoiceState>>) {
             .values()
             .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
         let speaking = remote.is_speaking();
-        eprintln!(
-            "[voice] participant {} speaking={} muted={}",
-            remote.name(),
-            speaking,
-            muted
-        );
         participants.push(VoiceParticipant {
             name: remote.name(),
             speaking,
@@ -344,7 +338,6 @@ fn refresh_participants(room: &Room, state: &Arc<Mutex<VoiceState>>) {
             is_self: false,
         });
     }
-    eprintln!("[voice] local {} speaking={}", local.name(), local_speaking);
 
     state.lock().unwrap().participants = participants;
 }

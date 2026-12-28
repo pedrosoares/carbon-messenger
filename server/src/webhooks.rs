@@ -276,7 +276,7 @@ async fn webhook_post(
 ) -> Result<(StatusCode, Json<Message>)> {
     let row = sqlx::query(
         "SELECT w.id, w.channel_id, w.name, w.created_by, w.created_at, w.revoked_at,
-                c.server_id
+                c.server_id, c.kind
          FROM webhooks w JOIN channels c ON c.id = w.channel_id
          WHERE w.token = ?",
     )
@@ -295,6 +295,13 @@ async fn webhook_post(
     let server_id = routes::uuid_of(&row, "server_id")?;
     let author_id = routes::uuid_of(&row, "created_by")?;
     let webhook_name: String = row.try_get("name").map_err(AppError::Internal)?;
+
+    let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
+    if kind == "forum" {
+        return Err(AppError::BadRequest(
+            "webhooks cannot post into a forum channel".into(),
+        ));
+    }
 
     // The message is attributed to the webhook's creator, so a timed-out
     // creator may not post through their webhook either (NFR-2): every way

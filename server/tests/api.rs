@@ -1621,7 +1621,7 @@ async fn migration_backfills_everyone_for_existing_servers() {
     );
     assert_eq!(roles[0].0, "@everyone");
     assert_eq!(roles[0].1, 0, "@everyone sits at position 0");
-    // The backfill (0003) grants 31; the voice migration (0010) adds CONNECT
+    // The backfill (0003) grants 31; the voice migration (0019) adds CONNECT
     // and SPEAK on top, so every member can drop into voice.
     assert_eq!(
         roles[0].2,
