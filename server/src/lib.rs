@@ -7,6 +7,7 @@ pub mod error;
 pub mod events;
 pub mod permissions;
 pub mod routes;
+pub mod search;
 pub mod state;
 pub mod ws;
 
