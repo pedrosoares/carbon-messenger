@@ -424,8 +424,41 @@ pub struct CreateBotRequest {
     pub name: String,
 }
 
-/// A bot owned by a user.
-///
+/// A conversation (DM or, later, group chat).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: Uuid,
+    /// "dm" for one-to-one; "group" reserved for group chats.
+    pub kind: String,
+    /// The other participant (for DMs).
+    pub recipient: User,
+    pub created_at: i64,
+}
+
+/// Request body for starting a DM.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StartDmRequest {
+    pub user_id: Uuid,
+}
+
+/// A message in a conversation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConversationMessage {
+    pub id: i64,
+    pub conversation_id: Uuid,
+    pub sender_id: Uuid,
+    pub sender_name: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+/// A page of conversation messages.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConversationMessagesResponse {
+    pub messages: Vec<ConversationMessage>,
+    pub has_more: bool,
+}
+
 /// A bot is an ordinary member: it holds the permissions of its roles and
 /// nothing more. `token` is only present in the responses of the create and
 /// reset-token endpoints, which are the only times the owner is handed the
@@ -544,6 +577,12 @@ pub enum ServerEvent {
         server_id: Uuid,
         user_id: Uuid,
         role_ids: Vec<Uuid>,
+    },
+    /// A new direct message. Sent to every connected socket of both
+    /// conversation participants.
+    DmMessageCreated {
+        conversation_id: Uuid,
+        message: ConversationMessage,
     },
     /// A member was timed out. Sent to every member of the server; the
     /// timed-out member sees until when the timeout runs.

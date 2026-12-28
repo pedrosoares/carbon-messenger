@@ -5,6 +5,7 @@
 mod app;
 mod config;
 mod net;
+mod voice;
 
 fn main() -> eframe::Result {
     // Log to stderr so a packaged build stays quiet unless something is wrong.

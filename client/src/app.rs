@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Channel, CreateEventRequest, Invite, Member, Message, Permissions,
-    ReplyReference, Role, ScheduledEvent, Server, ServerDetail, ServerEvent, UpdateEventRequest,
-    User, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    invite_code_from_input, Channel, ChannelKind, CreateEventRequest, Invite, Member, Message,
+    Permissions, ReplyReference, Role, ScheduledEvent, Server, ServerDetail, ServerEvent,
+    UpdateEventRequest, User, INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
+use crate::voice::{VoiceManager, VoiceStatus};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -189,6 +190,9 @@ pub struct App {
     // networking
     net: NetHandle,
     evt_rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    /// The voice channel connection: join/leave, mute/deafen and the
+    /// participant list.
+    voice: VoiceManager,
 
     // session
     session: Session,
@@ -246,6 +250,8 @@ pub struct App {
     join_input: String,
     show_create_channel: bool,
     create_channel_name: String,
+    /// The kind picked in the create-channel dialog.
+    create_channel_kind: ChannelKind,
     show_invite: bool,
     invite: Option<Invite>,
     /// The role awaiting confirmation before deletion.
@@ -272,6 +278,7 @@ impl App {
 
         let session = Session::load();
         let server_url = session.server_url.clone();
+        let voice = VoiceManager::spawn(&handle);
         let (net, evt_rx) = net::spawn(cc.egui_ctx.clone(), session.clone(), handle);
 
         // If we have a stored token, start on the main screen and validate it
@@ -285,6 +292,7 @@ impl App {
         Self {
             net,
             evt_rx,
+            voice,
             session,
             screen,
             user: None,
@@ -319,6 +327,7 @@ impl App {
             join_input: String::new(),
             show_create_channel: false,
             create_channel_name: String::new(),
+            create_channel_kind: ChannelKind::Text,
             show_invite: false,
             invite: None,
             confirm_delete_role: None,
@@ -408,6 +417,20 @@ impl App {
                         }
                     }
                 }
+            }
+            Event::VoiceTokenReady {
+                channel_id,
+                url,
+                token,
+            } => {
+                // The server checked join permission before issuing the token;
+                // connect to the media server with it.
+                let name = self
+                    .user
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .unwrap_or_default();
+                self.voice.join(url, token, name, channel_id);
             }
             Event::Messages {
                 channel_id,
@@ -626,10 +649,13 @@ impl App {
                         .add(Toast::new(format!("“{}” is starting now", event.name)));
                 }
             }
+            // Direct messages arrive over the socket, but the DM screens are
+            // a separate ticket; nothing to do with them yet.
             // Channel permission overrides are enforced server-side; the
             // client ignores the event for now (hiding channels and filtering
             // live events are follow-up tickets).
-            ServerEvent::MessageDeleted { .. }
+            ServerEvent::DmMessageCreated { .. }
+            | ServerEvent::MessageDeleted { .. }
             | ServerEvent::ChannelOverridesUpdated { .. }
             | ServerEvent::Ready => {}
         }
@@ -687,9 +713,108 @@ impl App {
         }
     }
 
+    /// Ask the server for a voice access token and connect to the media
+    /// server with it. The server checks join permission before issuing the
+    /// token (NFR-2), so a member without Connect is refused here.
+    fn join_voice(&mut self, channel: &Channel) {
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::VoiceToken {
+                server_id: server.id,
+                channel_id: channel.id,
+            });
+        }
+    }
+
+    /// The panel shown under the voice channel list while connected: who is
+    /// in the channel, who is speaking, and the mute/deafen/disconnect
+    /// controls.
+    fn ui_voice_panel(&mut self, ui: &mut Ui) {
+        let state = self.voice.state();
+        let Some(channel_id) = state.channel_id else {
+            // Not connected: surface the last join error, if any.
+            if let Some(err) = state.error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(err)
+                        .small()
+                        .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                );
+            }
+            return;
+        };
+        let channel_name = self
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Voice".to_string());
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Voice: {channel_name}"))
+                    .small()
+                    .strong(),
+            );
+            let status = match state.status {
+                VoiceStatus::Connecting => "connecting…",
+                VoiceStatus::Connected => "connected",
+                VoiceStatus::Disconnected => "",
+            };
+            ui.label(RichText::new(status).small().weak());
+        });
+
+        // Participants: the local user first, then everyone else. Speaking
+        // participants are highlighted in the brand colour.
+        for p in &state.participants {
+            let name = if p.is_self {
+                format!("{} (you)", p.name)
+            } else {
+                p.name.clone()
+            };
+            let mut text = RichText::new(name).small();
+            if p.speaking {
+                text = text.color(BRAND).strong();
+            }
+            ui.horizontal(|ui| {
+                ui.label(text);
+                if p.muted {
+                    ui.label(RichText::new("(muted)").small().weak());
+                }
+            });
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let mute_label = if state.muted { "Unmute" } else { "Mute" };
+            if ui
+                .small_button(mute_label)
+                .on_hover_text("Stop others hearing you")
+                .clicked()
+            {
+                self.voice.set_muted(!state.muted);
+            }
+            let deafen_label = if state.deafened { "Undeafen" } else { "Deafen" };
+            if ui
+                .small_button(deafen_label)
+                .on_hover_text("Stop hearing others")
+                .clicked()
+            {
+                self.voice.set_deafened(!state.deafened);
+            }
+            if ui.small_button("Disconnect").clicked() {
+                self.voice.leave();
+            }
+        });
+    }
+
     fn reset_to_auth(&mut self) {
         self.user = None;
         self.screen = Screen::Auth;
+        // Leave any voice channel before the session goes away.
+        self.voice.leave();
         // Drop the stored session so a restart after sign-out shows a clean
         // sign-in screen instead of restoring the now-deleted token.
         self.session.clear_token();
@@ -1148,7 +1273,7 @@ impl App {
 
             let channels = self.channels.clone();
             let current = self.current_channel.as_ref().map(|c| c.id);
-            for channel in &channels {
+            for channel in channels.iter().filter(|c| c.kind == ChannelKind::Text) {
                 let selected = Some(channel.id) == current;
                 if channel_row(ui, channel, selected) {
                     self.select_channel(channel.clone());
@@ -1158,6 +1283,37 @@ impl App {
             if self.channels.is_empty() && self.current_server.is_some() {
                 ui.label(RichText::new("No channels yet.").small().weak());
             }
+
+            // Voice channels: one click joins, and the panel below shows who
+            // is connected and speaking.
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("VOICE CHANNELS").small().weak());
+                let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                if add.clicked() {
+                    self.show_create_channel = true;
+                }
+            });
+            let voice_channels: Vec<Channel> = channels
+                .iter()
+                .filter(|c| c.kind == ChannelKind::Voice)
+                .cloned()
+                .collect();
+            let voice_channel_id = self.voice.state().channel_id;
+            for channel in &voice_channels {
+                if channel_row(ui, channel, Some(channel.id) == voice_channel_id) {
+                    // Already in this channel: clicking again does nothing.
+                    if Some(channel.id) != voice_channel_id {
+                        self.join_voice(channel);
+                    }
+                }
+            }
+            if voice_channels.is_empty() && self.current_server.is_some() {
+                ui.label(RichText::new("No voice channels yet.").small().weak());
+            }
+
+            // The connected voice channel: participants, mute and deafen.
+            self.ui_voice_panel(ui);
 
             // Scheduled events. Every member may see them; creating one needs
             // MANAGE_EVENTS, which the screen itself gates.
@@ -2257,18 +2413,33 @@ impl App {
                     TextField::new(&mut self.create_channel_name, "Channel name")
                         .hint("game-strategy"),
                 );
+                ui.horizontal(|ui| {
+                    ui.set_width(280.0);
+                    ui.add(
+                        Select::new(&mut self.create_channel_kind, "Channel type")
+                            .option(ChannelKind::Text, "Text")
+                            .option(ChannelKind::Voice, "Voice"),
+                    );
+                });
             });
         self.show_create_channel = channel;
         if chosen.is_some() {
             let name = std::mem::take(&mut self.create_channel_name);
+            let kind = self.create_channel_kind;
+            // The next dialog starts on text again.
+            self.create_channel_kind = ChannelKind::Text;
             if !name.trim().is_empty() {
                 if let Some(server) = &self.current_server {
                     self.net.send(Command::CreateChannel {
                         server_id: server.id,
                         name,
+                        kind: Some(kind),
                     });
                 }
             }
+        } else if !channel {
+            // Closed without creating: the next dialog starts on text again.
+            self.create_channel_kind = ChannelKind::Text;
         }
 
         // Invite link.
@@ -2535,10 +2706,14 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     } else {
         colors.on_surface_muted
     };
+    let label = match channel.kind {
+        ChannelKind::Text => format!("# {}", channel.name),
+        ChannelKind::Voice => format!("♪ {}", channel.name),
+    };
     ui.painter().text(
         egui::pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
-        format!("# {}", channel.name),
+        label,
         FontId::new(15.0, egui::FontFamily::Proportional),
         text_color,
     );

@@ -6,11 +6,12 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, AuthResponse, Channel, CreateChannelRequest, CreateEventRequest,
-    CreateRoleRequest, CreateServerRequest, ErrorBody, Invite, LoginRequest, Message,
-    MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent, SendMessageRequest,
-    Server, ServerDetail, ServerEvent, SetInterestRequest, SetMemberRolesRequest,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    invite_code_from_input, AuthResponse, Channel, ChannelKind, CreateChannelRequest,
+    CreateEventRequest, CreateRoleRequest, CreateServerRequest, ErrorBody, Invite, LoginRequest,
+    Message, MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent,
+    SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
+    SetMemberRolesRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    VoiceTokenResponse,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -65,6 +66,8 @@ pub enum Command {
     CreateChannel {
         server_id: Uuid,
         name: String,
+        /// Text or voice; `None` means text.
+        kind: Option<ChannelKind>,
     },
     CreateInvite {
         server_id: Uuid,
@@ -145,6 +148,12 @@ pub enum Command {
         event_id: Uuid,
         interested: bool,
     },
+    /// Request a voice access token for a voice channel. The server checks
+    /// join permission before issuing it (NFR-2).
+    VoiceToken {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
 }
 
 /// Background -> UI.
@@ -175,6 +184,12 @@ pub enum Event {
     Roles(Vec<Role>),
     /// The server's upcoming events, soonest first.
     Events(Vec<ScheduledEvent>),
+    /// A voice access token for the requested channel, ready to connect.
+    VoiceTokenReady {
+        channel_id: Uuid,
+        url: String,
+        token: String,
+    },
     Error(String),
     LoggedOut,
 }
@@ -537,11 +552,15 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
-        Command::CreateChannel { server_id, name } => {
+        Command::CreateChannel {
+            server_id,
+            name,
+            kind,
+        } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = CreateChannelRequest { name, kind: None };
+            let body = CreateChannelRequest { name, kind };
             let path = format!("/api/servers/{server_id}/channels");
             match post_json::<_, Channel>(&state.http, &state.base_url, &path, &body, Some(&token))
                 .await
@@ -921,6 +940,31 @@ async fn handle_command(
                         send(Event::Events(events));
                     }
                 }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::VoiceToken {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/voice-token");
+            match post_json::<_, VoiceTokenResponse>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(resp) => send(Event::VoiceTokenReady {
+                    channel_id,
+                    url: resp.url,
+                    token: resp.token,
+                }),
                 Err(e) => send(Event::Error(e)),
             }
         }

@@ -1,0 +1,320 @@
+//! Voice channels: connects to the media server (the self-hosted LiveKit
+//! backend, chosen by the server's configuration) and keeps the state the UI
+//! shows: who is connected, who is speaking, and the local mute/deafen flags.
+//!
+//! The LiveKit room runs on a background Tokio task. The UI thread only sends
+//! [`VoiceCommand`]s and reads the shared [`VoiceState`], so it never blocks
+//! on the network or on audio.
+
+use std::sync::{Arc, Mutex};
+
+use livekit::prelude::*;
+use livekit::PlatformAudio;
+use tokio::sync::mpsc;
+
+/// What the UI shows for one participant in a voice channel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VoiceParticipant {
+    pub name: String,
+    pub speaking: bool,
+    /// True when the participant's microphone is muted on the server side.
+    pub muted: bool,
+    pub is_self: bool,
+}
+
+/// Connection state of the voice channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VoiceStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+/// The state the UI reads every frame.
+#[derive(Clone, Debug, Default)]
+pub struct VoiceState {
+    pub status: VoiceStatus,
+    /// The voice channel the user is in, if connected.
+    pub channel_id: Option<uuid::Uuid>,
+    pub muted: bool,
+    pub deafened: bool,
+    /// Everyone in the channel, the local user first.
+    pub participants: Vec<VoiceParticipant>,
+    /// The last error, shown to the user until the next successful join.
+    pub error: Option<String>,
+}
+
+/// Commands from the UI to the voice task.
+pub enum VoiceCommand {
+    /// Connect to a voice channel with a token the server issued after
+    /// checking join permission.
+    Join {
+        url: String,
+        token: String,
+        display_name: String,
+        channel_id: uuid::Uuid,
+    },
+    Leave,
+    SetMuted(bool),
+    SetDeafened(bool),
+}
+
+/// The handle the UI holds. Cloning is cheap; the task lives for the app's
+/// lifetime.
+#[derive(Clone)]
+pub struct VoiceManager {
+    tx: mpsc::UnboundedSender<VoiceCommand>,
+    state: Arc<Mutex<VoiceState>>,
+}
+
+impl VoiceManager {
+    /// Starts the voice task on the given runtime handle.
+    pub fn spawn(handle: &tokio::runtime::Handle) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(VoiceState::default()));
+        let task_state = Arc::clone(&state);
+        handle.spawn(async move { run(&mut rx, task_state).await });
+        Self { tx, state }
+    }
+
+    /// A snapshot of the current voice state.
+    pub fn state(&self) -> VoiceState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn join(&self, url: String, token: String, display_name: String, channel_id: uuid::Uuid) {
+        let _ = self.tx.send(VoiceCommand::Join {
+            url,
+            token,
+            display_name,
+            channel_id,
+        });
+    }
+
+    pub fn leave(&self) {
+        let _ = self.tx.send(VoiceCommand::Leave);
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.tx.send(VoiceCommand::SetMuted(muted));
+    }
+
+    pub fn set_deafened(&self, deafened: bool) {
+        let _ = self.tx.send(VoiceCommand::SetDeafened(deafened));
+    }
+}
+
+/// A live connection to one voice channel.
+struct Session {
+    room: Room,
+    events: mpsc::UnboundedReceiver<RoomEvent>,
+    /// Kept alive so the microphone stream is not dropped while connected.
+    _audio: PlatformAudio,
+}
+
+async fn run(rx: &mut mpsc::UnboundedReceiver<VoiceCommand>, state: Arc<Mutex<VoiceState>>) {
+    let mut session: Option<Session> = None;
+    // Mute/deafen flags survive a reconnect so the user's choice is kept.
+    let mut muted = false;
+    let mut deafened = false;
+
+    loop {
+        match session.as_mut() {
+            // Not connected: wait for a join command.
+            None => {
+                let cmd = match rx.recv().await {
+                    Some(cmd) => cmd,
+                    None => break,
+                };
+                match cmd {
+                    VoiceCommand::Join {
+                        url,
+                        token,
+                        display_name,
+                        channel_id,
+                    } => {
+                        {
+                            let mut s = state.lock().unwrap();
+                            s.status = VoiceStatus::Connecting;
+                            s.error = None;
+                        }
+                        match connect(&url, &token, &display_name).await {
+                            Ok(sess) => {
+                                session = Some(sess);
+                                {
+                                    let mut s = state.lock().unwrap();
+                                    s.status = VoiceStatus::Connected;
+                                    s.channel_id = Some(channel_id);
+                                    s.muted = muted;
+                                    s.deafened = deafened;
+                                }
+                                // Re-apply the user's flags to the fresh room.
+                                if let Some(sess) = session.as_mut() {
+                                    apply_mute(&sess.room, muted);
+                                    apply_deafen(&sess.room, deafened);
+                                    refresh_participants(&sess.room, &state);
+                                }
+                            }
+                            Err(err) => {
+                                let mut s = state.lock().unwrap();
+                                s.status = VoiceStatus::Disconnected;
+                                s.channel_id = None;
+                                s.participants.clear();
+                                s.error = Some(format!("Could not connect: {err}"));
+                            }
+                        }
+                    }
+                    VoiceCommand::Leave => {}
+                    VoiceCommand::SetMuted(m) => muted = m,
+                    VoiceCommand::SetDeafened(d) => deafened = d,
+                }
+            }
+
+            // Connected: react to room events and UI commands.
+            Some(sess) => {
+                tokio::select! {
+                    evt = sess.events.recv() => {
+                        let Some(evt) = evt else { break };
+                        match evt {
+                            RoomEvent::ParticipantConnected(_)
+                            | RoomEvent::ParticipantDisconnected(_)
+                            | RoomEvent::TrackPublished { .. }
+                            | RoomEvent::TrackUnpublished { .. }
+                            | RoomEvent::ActiveSpeakersChanged { .. } => {
+                                refresh_participants(&sess.room, &state);
+                                // A track published while deafened must start
+                                // disabled.
+                                apply_deafen(&sess.room, deafened);
+                            }
+                            RoomEvent::Disconnected { .. } => {
+                                // The server dropped us; the room is final.
+                                let _ = sess.room.close().await;
+                                session = None;
+                                let mut s = state.lock().unwrap();
+                                s.status = VoiceStatus::Disconnected;
+                                s.channel_id = None;
+                                s.participants.clear();
+                            }
+                            _ => {}
+                        }
+                    }
+                    cmd = rx.recv() => {
+                        let Some(cmd) = cmd else { break };
+                        match cmd {
+                            VoiceCommand::Leave => {
+                                let _ = sess.room.close().await;
+                                session = None;
+                                let mut s = state.lock().unwrap();
+                                s.status = VoiceStatus::Disconnected;
+                                s.channel_id = None;
+                                s.participants.clear();
+                            }
+                            VoiceCommand::SetMuted(m) => {
+                                muted = m;
+                                apply_mute(&sess.room, m);
+                                state.lock().unwrap().muted = m;
+                            }
+                            VoiceCommand::SetDeafened(d) => {
+                                deafened = d;
+                                apply_deafen(&sess.room, d);
+                                state.lock().unwrap().deafened = d;
+                            }
+                            VoiceCommand::Join { .. } => {
+                                // Already in a channel; joining another one
+                                // leaves first.
+                                let _ = sess.room.close().await;
+                                session = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The UI is gone: leave the channel and stop the microphone.
+    if let Some(sess) = session.as_mut() {
+        let _ = sess.room.close().await;
+    }
+}
+
+/// Connects to the media server and publishes the microphone.
+///
+/// The display name travels in the token's `name` claim, which the media
+/// server applies at join; no metadata update is needed (and the token does
+/// not grant one).
+async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session, String> {
+    let audio = PlatformAudio::new().map_err(|e| format!("audio device: {e}"))?;
+    let mic = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
+
+    let mut options = RoomOptions::default();
+    options.publish_tracks = vec![(LocalTrack::Audio(mic), TrackPublishOptions::default())];
+
+    let (room, events) = Room::connect(url, token, options)
+        .await
+        .map_err(|e| format!("{e}"))?;
+
+    Ok(Session {
+        room,
+        events,
+        _audio: audio,
+    })
+}
+
+/// Mutes or unmutes the local microphone track.
+fn apply_mute(room: &Room, muted: bool) {
+    let local = room.local_participant();
+    for publication in local.track_publications().values() {
+        if publication.kind() == TrackKind::Audio {
+            if muted {
+                publication.mute();
+            } else {
+                publication.unmute();
+            }
+        }
+    }
+}
+
+/// Deafens or undeafens: disables or enables every remote audio track.
+fn apply_deafen(room: &Room, deafened: bool) {
+    for participant in room.remote_participants().values() {
+        for publication in participant.track_publications().values() {
+            if publication.kind() == TrackKind::Audio {
+                publication.set_enabled(!deafened);
+            }
+        }
+    }
+}
+
+/// Rebuilds the participant list the UI shows.
+fn refresh_participants(room: &Room, state: &Arc<Mutex<VoiceState>>) {
+    let mut participants = Vec::new();
+
+    let local = room.local_participant();
+    let local_muted = local
+        .track_publications()
+        .values()
+        .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
+    participants.push(VoiceParticipant {
+        name: local.name(),
+        speaking: local.is_speaking(),
+        muted: local_muted,
+        is_self: true,
+    });
+
+    for remote in room.remote_participants().values() {
+        let muted = remote
+            .track_publications()
+            .values()
+            .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
+        participants.push(VoiceParticipant {
+            name: remote.name(),
+            speaking: remote.is_speaking(),
+            muted,
+            is_self: false,
+        });
+    }
+
+    state.lock().unwrap().participants = participants;
+}
