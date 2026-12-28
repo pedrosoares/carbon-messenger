@@ -850,12 +850,15 @@ impl App {
                 }
             }
             // The start notice is shown as a toast so the member is told an
-            // event has begun, wherever they are in the app.
+            // event has begun, wherever they are in the app. The server only
+            // sends it to members of the event's server, so it is not tied to
+            // the server that happens to be open.
             ServerEvent::EventStarting { server_id, event } => {
-                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
-                    self.toasts
-                        .add(Toast::new(format!("“{}” is starting now", event.name)));
-                }
+                self.toasts.add(Toast::new(event_start_notice(
+                    &self.servers,
+                    server_id,
+                    &event.name,
+                )));
             }
             // Direct messages arrive over the socket, but the DM screens are
             // a separate ticket; nothing to do with them yet.
@@ -3837,6 +3840,16 @@ fn channel_marker(kind: ChannelKind) -> &'static str {
         ChannelKind::Text => "#",
         ChannelKind::Announcement => "\u{1f4e2}",
         ChannelKind::Forum => "\u{1f4ac}",
+    }
+}
+
+/// The text of an event's start notice, naming the server it is in. The name
+/// is left out in the rare case the server list has not loaded yet, so the
+/// notice is never lost.
+fn event_start_notice(servers: &[Server], server_id: Uuid, event_name: &str) -> String {
+    match servers.iter().find(|s| s.id == server_id) {
+        Some(server) => format!("“{event_name}” is starting now in {}", server.name),
+        None => format!("“{event_name}” is starting now"),
     }
 }
 
