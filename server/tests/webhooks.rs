@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    AuthResponse, CreateServerRequest, CreateWebhookRequest, Invite, Message, RegisterRequest,
-    Server, ServerDetail, ServerEvent, Webhook, WebhookMessageRequest,
+    AuthResponse, CreateRoleRequest, CreateServerRequest, CreateWebhookRequest, Invite, Message,
+    Permissions, RegisterRequest, Server, ServerDetail, ServerEvent, SetMemberRolesRequest,
+    TimeoutMemberRequest, Webhook, WebhookMessageRequest,
 };
 use carbonis_server::{
     routes,
@@ -545,6 +546,131 @@ async fn webhook_size_and_rate_limits() {
         reqwest::StatusCode::TOO_MANY_REQUESTS,
         "the rate limit must refuse the excess"
     );
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// a timed-out creator cannot post through their webhook
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn webhook_post_refused_while_creator_timed_out() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+    let srv = create_server(&server, &alice.token, "Timeout Server").await;
+    let detail = server_detail(&server, &alice.token, srv.id).await;
+    let channel_id = detail.channels[0].id;
+
+    // Bob joins the server.
+    let invite: Invite = reqwest::Client::new()
+        .post(server.url(&format!("/api/servers/{}/invites", srv.id)))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let joined: ServerDetail = reqwest::Client::new()
+        .post(server.url(&format!("/api/invites/{}/join", invite.code)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(joined.server.id, srv.id);
+
+    // Bob gets a role with Manage Webhooks and creates a webhook himself, so
+    // the webhook's creator (the attributed author) is Bob.
+    let role: carbonis_protocol::Role = reqwest::Client::new()
+        .post(server.url(&format!("/api/servers/{}/roles", srv.id)))
+        .bearer_auth(&alice.token)
+        .json(&CreateRoleRequest {
+            name: "Integrations".into(),
+            permissions: Some(Permissions::MANAGE_WEBHOOKS),
+            position: Some(1),
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp: reqwest::Response = reqwest::Client::new()
+        .put(server.url(&format!(
+            "/api/servers/{}/members/{}/roles",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&SetMemberRolesRequest {
+            role_ids: vec![role.id],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let hook = create_webhook(&server, &bob.token, srv.id, channel_id, "CI").await;
+    let token = hook.token.expect("creation returns the token");
+
+    // Alice (the owner) times Bob out for 60 seconds.
+    let resp = reqwest::Client::new()
+        .post(server.url(&format!(
+            "/api/servers/{}/members/{}/timeout",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&TimeoutMemberRequest { duration_secs: 60 })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    // While Bob is timed out, his webhook post is refused: the message would
+    // be attributed to him, so the timeout must apply (NFR-2).
+    let resp = webhook_post(
+        &server,
+        &token,
+        &WebhookMessageRequest {
+            content: "sneaky".into(),
+            username: None,
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Once the timeout is removed, the webhook works again.
+    let resp = reqwest::Client::new()
+        .delete(server.url(&format!(
+            "/api/servers/{}/members/{}/timeout",
+            srv.id, bob.user.id
+        )))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let resp = webhook_post(
+        &server,
+        &token,
+        &WebhookMessageRequest {
+            content: "back online".into(),
+            username: None,
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
 
     server.stop().await;
 }

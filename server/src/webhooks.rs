@@ -296,6 +296,11 @@ async fn webhook_post(
     let author_id = routes::uuid_of(&row, "created_by")?;
     let webhook_name: String = row.try_get("name").map_err(AppError::Internal)?;
 
+    // The message is attributed to the webhook's creator, so a timed-out
+    // creator may not post through their webhook either (NFR-2): every way
+    // to speak in a server goes through this check.
+    permissions::require_not_timed_out(&state, author_id, server_id).await?;
+
     // Size limits: the message text and the display name.
     let content = body.content.trim();
     if content.is_empty() || content.len() > routes::MAX_MESSAGE_LEN {
