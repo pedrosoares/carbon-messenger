@@ -5,9 +5,11 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Channel, CreateEventRequest, Invite, Member, Message, Permissions,
-    ReplyReference, Role, ScheduledEvent, Server, ServerDetail, ServerEvent, UpdateEventRequest,
-    User, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    invite_code_from_input, Channel, CompleteOnboardingRequest, CreateEventRequest,
+    CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, Invite, Member, Message,
+    OnboardingAnswer, OnboardingQuestion, OnboardingStatus, Permissions, ReplyReference, Role,
+    ScheduledEvent, Server, ServerDetail, ServerEvent, UpdateEventRequest, User,
+    INVITE_LINK_PREFIX, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -73,6 +75,7 @@ enum MainView {
     Chat,
     Roles,
     Events,
+    Onboarding,
 }
 
 /// The role being edited in the role-management screen.
@@ -185,6 +188,36 @@ fn split_local_time(ms: i64) -> (String, String) {
     }
 }
 
+/// One option being edited in the question dialog: a label and the role it
+/// grants. A `None` role means the option is not finished yet.
+struct OptionEditor {
+    label: String,
+    role_id: Option<Uuid>,
+}
+
+/// The onboarding question being created in the question dialog.
+///
+/// Each option pairs a label with the role it grants. Only roles without
+/// management or moderation permissions may be picked; the server refuses the
+/// rest, and the dialog only offers the grantable ones.
+struct OnboardingQuestionEditor {
+    prompt: String,
+    options: Vec<OptionEditor>,
+}
+
+impl OnboardingQuestionEditor {
+    /// Start creating a question with one empty option.
+    fn new_question() -> Self {
+        Self {
+            prompt: String::new(),
+            options: vec![OptionEditor {
+                label: String::new(),
+                role_id: None,
+            }],
+        }
+    }
+}
+
 pub struct App {
     // networking
     net: NetHandle,
@@ -237,6 +270,20 @@ pub struct App {
     event_editor: Option<EventEditor>,
     /// The event awaiting confirmation before cancellation.
     confirm_delete_event: Option<Uuid>,
+
+    // member onboarding
+    /// The current server's onboarding: its questions and whether the caller
+    /// has completed them.
+    onboarding: Option<OnboardingStatus>,
+    /// The answers picked so far, question id to option id.
+    onboarding_answers: std::collections::HashMap<Uuid, Uuid>,
+    /// The question open in the create dialog.
+    onboarding_editor: Option<OnboardingQuestionEditor>,
+    /// The question awaiting confirmation before deletion.
+    confirm_delete_question: Option<Uuid>,
+    /// Whether the welcome screen (the onboarding dialog for new members) is
+    /// open.
+    show_welcome: bool,
 
     // dialogs
     show_add: bool,
@@ -312,6 +359,11 @@ impl App {
             events: Vec::new(),
             event_editor: None,
             confirm_delete_event: None,
+            onboarding: None,
+            onboarding_answers: std::collections::HashMap::new(),
+            onboarding_editor: None,
+            confirm_delete_question: None,
+            show_welcome: false,
             show_add: false,
             show_create_server: false,
             create_server_name: String::new(),
@@ -406,6 +458,33 @@ impl App {
                         if !self.events.iter().any(|e| e.id == id) {
                             self.event_editor = None;
                         }
+                    }
+                }
+            }
+            Event::Onboarding { server_id, status } => {
+                let in_current = self.current_server.as_ref().map(|s| s.id) == Some(server_id);
+                if !in_current {
+                    return; // stale: the user switched servers
+                }
+                self.onboarding = Some(status.clone());
+                // A new member who has not been through onboarding yet sees
+                // the welcome screen right away.
+                if !status.completed && !status.questions.is_empty() {
+                    self.show_welcome = true;
+                }
+            }
+            Event::ServerDetailRefreshed(detail) => {
+                // Refresh channels, members and roles in place (e.g. after
+                // onboarding granted roles) without disturbing the open
+                // conversation.
+                self.channels = detail.channels;
+                self.members = detail.members;
+                self.roles = sort_roles(detail.roles);
+                // Drop the current channel if it is no longer listed.
+                if let Some(current) = &self.current_channel {
+                    if !self.channels.iter().any(|c| c.id == current.id) {
+                        self.current_channel = None;
+                        self.messages.clear();
                     }
                 }
             }
@@ -626,6 +705,13 @@ impl App {
                         .add(Toast::new(format!("“{}” is starting now", event.name)));
                 }
             }
+            // The onboarding questions changed: reload them so the list stays
+            // in step without a manual refresh.
+            ServerEvent::OnboardingUpdated { server_id } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.net.send(Command::LoadOnboarding { server_id });
+                }
+            }
             // Direct messages arrive over the socket, but the DM screens are
             // a separate ticket; nothing to do with them yet.
             // Channel permission overrides are enforced server-side; the
@@ -652,8 +738,18 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        // Onboarding belongs to the server just opened too; drop the previous
+        // server's state and load the new one.
+        self.onboarding = None;
+        self.onboarding_answers.clear();
+        self.onboarding_editor = None;
+        self.confirm_delete_question = None;
+        self.show_welcome = false;
         if let Some(server) = &self.current_server {
             self.net.send(Command::LoadEvents {
+                server_id: server.id,
+            });
+            self.net.send(Command::LoadOnboarding {
                 server_id: server.id,
             });
         }
@@ -713,6 +809,11 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.onboarding = None;
+        self.onboarding_answers.clear();
+        self.onboarding_editor = None;
+        self.confirm_delete_question = None;
+        self.show_welcome = false;
         self.ws_connected = false;
         self.password.clear();
     }
@@ -859,12 +960,26 @@ impl App {
         }
     }
 
+    /// Open the onboarding screen.
+    fn open_onboarding(&mut self) {
+        self.view = MainView::Onboarding;
+        self.onboarding_editor = None;
+        self.confirm_delete_question = None;
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadOnboarding {
+                server_id: server.id,
+            });
+        }
+    }
+
     fn back_to_chat(&mut self) {
         self.view = MainView::Chat;
         self.role_editor = None;
         self.confirm_delete_role = None;
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.onboarding_editor = None;
+        self.confirm_delete_question = None;
     }
 
     fn send_message(&mut self) {
@@ -1062,6 +1177,7 @@ impl App {
                 MainView::Chat => self.ui_messages(ui),
                 MainView::Roles => self.ui_roles(ui),
                 MainView::Events => self.ui_events(ui),
+                MainView::Onboarding => self.ui_onboarding(ui),
             }
             self.ui_dialogs(ui);
         });
@@ -1171,6 +1287,19 @@ impl App {
                 let selected = self.view == MainView::Events;
                 if ui.add(Button::tonal("Events").full_width()).clicked() {
                     self.open_events();
+                }
+                if selected {
+                    ui.label(RichText::new("open").small().weak());
+                }
+            }
+
+            // Member onboarding. Every member may answer the questions; the
+            // screen itself gates the owner-only management controls.
+            if self.current_server.is_some() {
+                ui.add_space(6.0);
+                let selected = self.view == MainView::Onboarding;
+                if ui.add(Button::tonal("Onboarding").full_width()).clicked() {
+                    self.open_onboarding();
                 }
                 if selected {
                     ui.label(RichText::new("open").small().weak());
@@ -1976,6 +2105,179 @@ impl App {
         }
     }
 
+    /// The onboarding screen: the server's welcome questions. Members answer
+    /// them to receive roles; the owner (or anyone with MANAGE_ROLES) can also
+    /// manage the questions here.
+    fn ui_onboarding(&mut self, ui: &mut Ui) {
+        let Some(server) = self.current_server.clone() else {
+            self.back_to_chat();
+            return;
+        };
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Onboarding").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!("{} — welcome questions", server.name))
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        let can_manage = self.can_manage_roles();
+        // Snapshot what the UI reads so the answer form can borrow `self` mutably.
+        let status = self.onboarding.clone();
+
+        let mut action: Option<OnboardingAction> = None;
+
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            let Some(status) = &status else {
+                ui.label(RichText::new("Loading onboarding…").weak());
+                return;
+            };
+
+            if can_manage {
+                if ui.add(Button::filled("New question")).clicked() {
+                    action = Some(OnboardingAction::CreateQuestion);
+                }
+                ui.add_space(8.0);
+            }
+
+            if status.questions.is_empty() {
+                ui.label(RichText::new("No onboarding questions yet.").weak());
+            } else {
+                for question in &status.questions {
+                    self.ui_onboarding_question_card(ui, question, can_manage, &mut action);
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if status.completed {
+                    ui.label(RichText::new("You have completed onboarding. Thank you!").strong());
+                } else {
+                    ui.label(RichText::new("Answer the questions to get your roles:").strong());
+                    self.ui_onboarding_answers(ui, &status.questions);
+                    ui.add_space(12.0);
+                    let all_answered = status
+                        .questions
+                        .iter()
+                        .all(|q| self.onboarding_answers.contains_key(&q.id));
+                    let button = Button::filled("Complete onboarding");
+                    if ui.add_enabled(all_answered, button).clicked() {
+                        let answers: Vec<OnboardingAnswer> = status
+                            .questions
+                            .iter()
+                            .map(|q| OnboardingAnswer {
+                                question_id: q.id,
+                                option_id: self.onboarding_answers[&q.id],
+                            })
+                            .collect();
+                        action = Some(OnboardingAction::Complete(answers));
+                    }
+                }
+            }
+        });
+
+        if let Some(action) = action {
+            self.apply_onboarding_action(&server, action);
+        }
+    }
+
+    /// Render the answer form: one row of option buttons per question. Picking
+    /// an option records it in `onboarding_answers`.
+    fn ui_onboarding_answers(&mut self, ui: &mut Ui, questions: &[OnboardingQuestion]) {
+        for question in questions {
+            ui.add_space(8.0);
+            ui.label(RichText::new(&question.prompt).strong());
+            ui.horizontal_wrapped(|ui| {
+                for option in &question.options {
+                    let selected = self.onboarding_answers.get(&question.id) == Some(&option.id);
+                    let label = if selected {
+                        format!("✓ {}", option.label)
+                    } else {
+                        option.label.clone()
+                    };
+                    let button = if selected {
+                        Button::filled(label)
+                    } else {
+                        Button::tonal(label)
+                    };
+                    if ui.add(button).clicked() {
+                        self.onboarding_answers.insert(question.id, option.id);
+                    }
+                }
+            });
+        }
+    }
+
+    /// One onboarding question card: the prompt and its options with the role
+    /// each grants, plus a delete button when the caller may manage questions.
+    fn ui_onboarding_question_card(
+        &mut self,
+        ui: &mut Ui,
+        question: &OnboardingQuestion,
+        can_manage: bool,
+        action: &mut Option<OnboardingAction>,
+    ) {
+        let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+        egui::Frame::default()
+            .fill(colors.surface)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&question.prompt).strong());
+                    if can_manage {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(IconButton::new(icon::DELETE, "Delete question"))
+                                .clicked()
+                            {
+                                *action = Some(OnboardingAction::AskDeleteQuestion(question.id));
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                for option in &question.options {
+                    let role_name = self
+                        .roles
+                        .iter()
+                        .find(|r| r.id == option.role_id)
+                        .map(|r| r.name.as_str())
+                        .unwrap_or("unknown role");
+                    ui.label(RichText::new(format!("• {} → {}", option.label, role_name)).small());
+                }
+            });
+        ui.add_space(6.0);
+    }
+
+    /// Turn a UI action into the matching server command.
+    fn apply_onboarding_action(&mut self, server: &Server, action: OnboardingAction) {
+        match action {
+            OnboardingAction::CreateQuestion => {
+                self.onboarding_editor = Some(OnboardingQuestionEditor::new_question());
+            }
+            OnboardingAction::AskDeleteQuestion(question_id) => {
+                self.confirm_delete_question = Some(question_id);
+            }
+            OnboardingAction::Complete(answers) => {
+                self.net.send(Command::CompleteOnboarding {
+                    server_id: server.id,
+                    request: CompleteOnboardingRequest { answers },
+                });
+            }
+        }
+    }
+
     /// One event card: what it is, when it starts, where, who is going, and
     /// the management buttons when the caller may manage events.
     fn ui_event_card(
@@ -2466,6 +2768,199 @@ impl App {
             }
         }
 
+        // The welcome screen: a new member who has not completed onboarding yet
+        // sees the questions right away and can answer them here.
+        if self.show_welcome {
+            let title = match &self.current_server {
+                Some(s) => format!("Welcome to {}!", s.name),
+                None => "Welcome!".to_string(),
+            };
+            let mut open = true;
+            let mut submit = false;
+            let status = self.onboarding.clone();
+            let questions: Vec<OnboardingQuestion> = status
+                .as_ref()
+                .map(|s| s.questions.clone())
+                .unwrap_or_default();
+            let all_answered = !questions.is_empty()
+                && questions
+                    .iter()
+                    .all(|q| self.onboarding_answers.contains_key(&q.id));
+            Dialog::new(&mut open, title)
+                .message("Answer a few questions to get your roles and unlock channels.")
+                .action("Complete onboarding", ())
+                .cancel("Later")
+                .show_with(ui, |ui| {
+                    if questions.is_empty() {
+                        ui.label(RichText::new("No questions yet.").weak());
+                        return;
+                    }
+                    scroll_area(ui.ctx()).max_height(320.0).show(ui, |ui| {
+                        self.ui_onboarding_answers(ui, &questions);
+                    });
+                    ui.add_space(8.0);
+                    if !all_answered {
+                        ui.label(
+                            RichText::new("Answer every question to continue.")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
+            // The action button only makes sense once every question is
+            // answered; re-check here because the dialog cannot disable it.
+            if open && all_answered {
+                // Clicked "Complete onboarding" while every question is answered.
+                submit = true;
+            }
+            self.show_welcome = open;
+            if submit {
+                if let Some(server) = &self.current_server {
+                    let answers: Vec<OnboardingAnswer> = questions
+                        .iter()
+                        .map(|q| OnboardingAnswer {
+                            question_id: q.id,
+                            option_id: self.onboarding_answers[&q.id],
+                        })
+                        .collect();
+                    self.net.send(Command::CompleteOnboarding {
+                        server_id: server.id,
+                        request: CompleteOnboardingRequest { answers },
+                    });
+                }
+            }
+        }
+
+        // Create an onboarding question. Each option pairs a label with the
+        // role it grants; only roles without management or moderation
+        // permissions may be picked.
+        let roles_for_editor = self.roles.clone();
+        let mut save_clicked = false;
+        let mut editor_open = false;
+        if let Some(editor) = self.onboarding_editor.as_mut() {
+            let grantable: Vec<Role> = roles_for_editor
+                .iter()
+                .filter(|r| !r.managed && !role_is_privileged(r.permissions))
+                .cloned()
+                .collect();
+            let mut open = true;
+            let mut remove_idx: Option<usize> = None;
+            let mut add_option = false;
+            let chosen = Dialog::new(&mut open, "New question")
+                .action("Save", ())
+                .cancel("Cancel")
+                .show_with(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_width(300.0);
+                        ui.add(
+                            TextField::new(&mut editor.prompt, "Question")
+                                .hint("Which game do you play?"),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("OPTIONS").small().weak());
+                    ui.add_space(2.0);
+                    for j in 0..editor.options.len() {
+                        ui.horizontal(|ui| {
+                            ui.set_width(300.0);
+                            ui.add(
+                                TextField::new(&mut editor.options[j].label, "Option")
+                                    .hint("Valorant"),
+                            );
+                            let mut select = Select::new(&mut editor.options[j].role_id, "Role");
+                            for role in &grantable {
+                                select = select.option(Some(role.id), role.name.clone());
+                            }
+                            ui.add(select);
+                            if ui
+                                .add(IconButton::new(icon::DELETE, "Remove option"))
+                                .clicked()
+                            {
+                                remove_idx = Some(j);
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    if ui.add(Button::text("Add option")).clicked() {
+                        add_option = true;
+                    }
+                });
+            editor_open = open;
+            save_clicked = chosen.is_some();
+            if add_option {
+                editor.options.push(OptionEditor {
+                    label: String::new(),
+                    role_id: None,
+                });
+            }
+            if let Some(j) = remove_idx {
+                if j < editor.options.len() {
+                    editor.options.remove(j);
+                }
+            }
+        }
+        if save_clicked {
+            if let Some(server) = &self.current_server {
+                // The Save button was clicked: take the half-finished editor,
+                // validate it and send the request.
+                if let Some(editor) = self.onboarding_editor.take() {
+                    let prompt = editor.prompt.trim().to_string();
+                    let options: Vec<CreateOnboardingOptionRequest> = editor
+                        .options
+                        .iter()
+                        .filter(|o| !o.label.trim().is_empty() && o.role_id.is_some())
+                        .map(|o| CreateOnboardingOptionRequest {
+                            label: o.label.trim().to_string(),
+                            role_id: o.role_id.unwrap_or_default(),
+                        })
+                        .collect();
+                    if prompt.is_empty() || options.is_empty() {
+                        self.toasts
+                            .add(Toast::new("Enter a question and at least one option."));
+                    } else {
+                        self.net.send(Command::CreateOnboardingQuestion {
+                            server_id: server.id,
+                            request: CreateOnboardingQuestionRequest { prompt, options },
+                        });
+                    }
+                }
+            }
+        } else if !editor_open {
+            // Closed with Cancel or the X: drop the half-finished editor.
+            self.onboarding_editor = None;
+        }
+
+        // Delete an onboarding question. Deleting removes it for everyone, so
+        // it asks first.
+        if let Some(question_id) = self.confirm_delete_question {
+            let prompt = self
+                .onboarding
+                .as_ref()
+                .and_then(|s| s.questions.iter().find(|q| q.id == question_id))
+                .map(|q| q.prompt.clone())
+                .unwrap_or_else(|| "this question".to_string());
+            let mut open = true;
+            let confirmed = Dialog::new(&mut open, "Delete question")
+                .message(format!(
+                    "Delete \"{prompt}\"? It will disappear from every member's onboarding."
+                ))
+                .destructive("Delete question", ())
+                .cancel("Keep")
+                .show(ui)
+                .is_some();
+            if confirmed {
+                self.confirm_delete_question = None;
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::DeleteOnboardingQuestion {
+                        server_id: server.id,
+                        question_id,
+                    });
+                }
+            } else if !open {
+                self.confirm_delete_question = None;
+            }
+        }
+
         // Toasts float above everything.
         self.toasts.show(ui);
     }
@@ -2477,6 +2972,19 @@ impl App {
 
 fn colors_surface(ui: &Ui) -> Color32 {
     carbonis_ui::current_theme(ui.ctx()).tokens().colors.surface
+}
+
+/// Whether a role carries management or moderation permissions, and so may
+/// not be granted by onboarding. Mirrors the server's `is_privileged` so the
+/// question dialog only offers roles the server would accept.
+fn role_is_privileged(permissions: Permissions) -> bool {
+    const PRIVILEGED: u64 = Permissions::ADMINISTRATOR.bits()
+        | Permissions::MANAGE_SERVER.bits()
+        | Permissions::MANAGE_ROLES.bits()
+        | Permissions::TIMEOUT_MEMBERS.bits()
+        | Permissions::MANAGE_EVENTS.bits()
+        | Permissions::MANAGE_WEBHOOKS.bits();
+    (permissions.bits() & PRIVILEGED) != 0
 }
 
 /// A round server button with the server's initials. Returns true when clicked.
@@ -2583,6 +3091,17 @@ enum EventAction {
     AskDelete(Uuid),
     /// Mark or unmark the caller's interest in an event.
     ToggleInterest(Uuid, bool),
+}
+
+/// What the user asked the onboarding screen to do, collected during drawing
+/// and applied afterwards so the UI never borrows `self` twice.
+enum OnboardingAction {
+    /// Open the dialog for a new question.
+    CreateQuestion,
+    /// Ask before deleting a question.
+    AskDeleteQuestion(Uuid),
+    /// Answer every question and receive the chosen roles.
+    Complete(Vec<OnboardingAnswer>),
 }
 
 /// The buttons on one row of the role list.

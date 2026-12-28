@@ -45,12 +45,13 @@ pub async fn get_onboarding(
     permissions::check(&state, user.id, Action::ViewServer, server_id, None).await?;
 
     let questions = questions_of(&state, server_id).await?;
-    let completed: Option<(i64,)> =
-        sqlx::query_as("SELECT completed_at FROM onboarding_completions WHERE server_id = ? AND user_id = ?")
-            .bind(server_id.to_string())
-            .bind(user.id.to_string())
-            .fetch_optional(&state.db)
-            .await?;
+    let completed: Option<(i64,)> = sqlx::query_as(
+        "SELECT completed_at FROM onboarding_completions WHERE server_id = ? AND user_id = ?",
+    )
+    .bind(server_id.to_string())
+    .bind(user.id.to_string())
+    .fetch_optional(&state.db)
+    .await?;
 
     Ok(Json(OnboardingStatus {
         completed: completed.is_some(),
@@ -106,7 +107,7 @@ pub async fn create_question(
                 MAX_LABEL_LEN
             )));
         }
-        ensure_grantable_role(&state, &mut tx, server_id, option.role_id).await?;
+        ensure_grantable_role(&mut tx, server_id, option.role_id).await?;
         question.options.push(OnboardingOption {
             id: Uuid::new_v4(),
             label: label.to_string(),
@@ -153,13 +154,11 @@ pub async fn delete_question(
     let question_id = parse_uuid(&question_id)?;
     permissions::check(&state, user.id, Action::ManageRoles, server_id, None).await?;
 
-    let removed = sqlx::query(
-        "DELETE FROM onboarding_questions WHERE id = ? AND server_id = ?",
-    )
-    .bind(question_id.to_string())
-    .bind(server_id.to_string())
-    .execute(&state.db)
-    .await?;
+    let removed = sqlx::query("DELETE FROM onboarding_questions WHERE id = ? AND server_id = ?")
+        .bind(question_id.to_string())
+        .bind(server_id.to_string())
+        .execute(&state.db)
+        .await?;
     if removed.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
@@ -201,7 +200,6 @@ pub async fn complete_onboarding(
             "every question must be answered".into(),
         ));
     }
-    let mut granted: Vec<Uuid> = Vec::new();
     let mut tx = state.db.begin().await?;
     for answer in &body.answers {
         let Some(question) = questions.iter().find(|q| q.id == answer.question_id) else {
@@ -212,7 +210,7 @@ pub async fn complete_onboarding(
         };
         // Re-check the role: it may have gained management or moderation
         // permissions since the question was created.
-        ensure_grantable_role(&state, &mut tx, server_id, option.role_id).await?;
+        ensure_grantable_role(&mut tx, server_id, option.role_id).await?;
         sqlx::query(
             "INSERT OR IGNORE INTO member_roles (server_id, user_id, role_id) VALUES (?, ?, ?)",
         )
@@ -221,9 +219,6 @@ pub async fn complete_onboarding(
         .bind(option.role_id.to_string())
         .execute(&mut *tx)
         .await?;
-        if !granted.contains(&option.role_id) {
-            granted.push(option.role_id);
-        }
     }
     sqlx::query(
         "INSERT OR IGNORE INTO onboarding_completions (server_id, user_id, completed_at)
@@ -237,14 +232,28 @@ pub async fn complete_onboarding(
     tx.commit().await?;
 
     // Push the new roles to every member so the member list and the channel
-    // visibility of everyone update immediately.
+    // visibility of everyone update immediately. The event carries the
+    // member's full role set, like the role-management endpoint does.
+    let role_ids: Vec<String> =
+        sqlx::query_scalar("SELECT role_id FROM member_roles WHERE server_id = ? AND user_id = ?")
+            .bind(server_id.to_string())
+            .bind(user.id.to_string())
+            .fetch_all(&state.db)
+            .await?;
+    let role_ids: Vec<Uuid> = role_ids
+        .iter()
+        .filter_map(|id| Uuid::parse_str(id).ok())
+        .collect();
     let event = carbonis_protocol::ServerEvent::MemberRolesUpdated {
         server_id,
         user_id: user.id,
-        role_ids: granted,
+        role_ids,
     };
     let member_ids = permissions::member_ids(&state, server_id).await;
-    state.hub.send_to_server(server_id, &member_ids, event).await;
+    state
+        .hub
+        .send_to_server(server_id, &member_ids, event)
+        .await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -270,8 +279,10 @@ async fn questions_of(state: &AppState, server_id: Uuid) -> Result<Vec<Onboardin
         .fetch_all(&state.db)
         .await?;
         questions.push(OnboardingQuestion {
-            id: Uuid::parse_str(&id).map_err(AppError::Internal)?,
-            server_id: Uuid::parse_str(&server_id).map_err(AppError::Internal)?,
+            id: Uuid::parse_str(&id)
+                .map_err(|e| AppError::Internal(sqlx::Error::Decode(Box::new(e))))?,
+            server_id: Uuid::parse_str(&server_id)
+                .map_err(|e| AppError::Internal(sqlx::Error::Decode(Box::new(e))))?,
             prompt: row.try_get("prompt").map_err(AppError::Internal)?,
             options: options
                 .iter()
@@ -279,7 +290,8 @@ async fn questions_of(state: &AppState, server_id: Uuid) -> Result<Vec<Onboardin
                     Some(OnboardingOption {
                         id: Uuid::parse_str(&option.try_get::<String, _>("id").ok()?).ok()?,
                         label: option.try_get("label").ok()?,
-                        role_id: Uuid::parse_str(&option.try_get::<String, _>("role_id").ok()?).ok()?,
+                        role_id: Uuid::parse_str(&option.try_get::<String, _>("role_id").ok()?)
+                            .ok()?,
                     })
                 })
                 .collect(),
@@ -292,7 +304,6 @@ async fn questions_of(state: &AppState, server_id: Uuid) -> Result<Vec<Onboardin
 /// server, must not be the managed `@everyone` role, and must carry no
 /// management or moderation permissions.
 async fn ensure_grantable_role(
-    state: &AppState,
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     server_id: Uuid,
     role_id: Uuid,
@@ -300,7 +311,7 @@ async fn ensure_grantable_role(
     let role = sqlx::query("SELECT permissions, managed FROM roles WHERE id = ? AND server_id = ?")
         .bind(role_id.to_string())
         .bind(server_id.to_string())
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
     let Some(role) = role else {
         return Err(AppError::BadRequest("role is not on this server".into()));
