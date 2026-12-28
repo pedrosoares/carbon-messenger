@@ -2330,11 +2330,14 @@ impl App {
         // The search box. Enter or the button runs the search.
         let mut run = false;
         ui.horizontal(|ui| {
+            // The Search button is added first so it keeps its width; the
+            // field asks for every pixel that is left and fills the rest.
+            let search_clicked = ui.add(Button::filled("Search")).clicked();
             let field = TextField::new(&mut self.search_query, "Search messages")
                 .hint("type a word or phrase");
             let response = ui.add(field);
             let enter = ctx_input_enter(ui);
-            if (response.has_focus() && enter) || ui.add(Button::filled("Search")).clicked() {
+            if (response.has_focus() && enter) || search_clicked {
                 run = true;
             }
         });

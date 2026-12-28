@@ -682,7 +682,7 @@ async fn list_messages(
             .map(row_to_message)
             .collect::<Result<_>>()?;
         messages.reverse(); // oldest first
-        // Everything after the target, oldest first.
+                            // Everything after the target, oldest first.
         let after_rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
              WHERE m.channel_id = ? AND m.id > ?
