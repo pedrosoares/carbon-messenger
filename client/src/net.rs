@@ -707,11 +707,15 @@ async fn handle_command(
             };
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/messages");
             // The message comes back over the WebSocket; we only surface errors.
+            eprintln!("[dbg] send: base={} path={} token={}", state.base_url, path, &token[..12.min(token.len())]);
             match post_json::<_, Message>(&state.http, &state.base_url, &path, &body, Some(&token))
                 .await
             {
                 Ok(_) => {}
-                Err(e) => send(Event::Error(e)),
+                Err(e) => {
+                    eprintln!("[dbg] send failed: {e}");
+                    send(Event::Error(e))
+                }
             }
         }
         Command::UploadAttachment {
