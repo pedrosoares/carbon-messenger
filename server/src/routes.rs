@@ -10,11 +10,12 @@ use axum::{
     Json, Router,
 };
 use carbonis_protocol::{
-    AuthResponse, Channel, ChannelKind, CreateChannelRequest, CreateEventRequest,
-    CreateRoleRequest, CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message,
-    MessagesResponse, Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
+    AuthResponse, Channel, ChannelKind, Conversation, ConversationMessage,
+    ConversationMessagesResponse, CreateChannelRequest, CreateEventRequest, CreateRoleRequest,
+    CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
+    Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
     SendMessageRequest, Server, ServerDetail, SetInterestRequest, SetMemberRolesRequest,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
+    StartDmRequest, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -72,6 +73,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/invites/{code}", get(invite_preview))
         .route("/api/invites/{code}/join", post(join_by_invite))
+        .route("/api/conversations/dm", post(start_dm))
+        .route("/api/conversations", get(list_conversations))
+        .route(
+            "/api/conversations/{id}/messages",
+            get(list_conversation_messages).post(send_conversation_message),
+        )
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
         .merge(crate::bots::router(state))
@@ -1559,6 +1566,327 @@ async fn join_by_invite(
 
 pub(crate) fn parse_uuid(s: &str) -> Result<Uuid> {
     Uuid::parse_str(s).map_err(|_| AppError::NotFound)
+}
+
+// ---------------------------------------------------------------------------
+// direct messages (ticket #5)
+// ---------------------------------------------------------------------------
+
+/// The conversation the two users already share, if any.
+///
+/// DMs hold exactly two members, so the count check keeps conversations that
+/// hold more members (group chats, later) out of the reuse path.
+async fn existing_dm(state: &AppState, a: Uuid, b: Uuid) -> Result<Option<(Uuid, i64)>> {
+    let row = sqlx::query(
+        "SELECT c.id, c.created_at FROM conversations c
+         JOIN conversation_members m1 ON m1.conversation_id = c.id AND m1.user_id = ?
+         JOIN conversation_members m2 ON m2.conversation_id = c.id AND m2.user_id = ?
+         WHERE c.kind = 'dm'
+           AND (SELECT COUNT(*) FROM conversation_members WHERE conversation_id = c.id) = 2
+         LIMIT 1",
+    )
+    .bind(a.to_string())
+    .bind(b.to_string())
+    .fetch_optional(&state.db)
+    .await?;
+    match row {
+        Some(row) => Ok(Some((
+            uuid_of(&row, "id")?,
+            row.try_get("created_at").map_err(AppError::Internal)?,
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// True when both users belong to at least one common server.
+async fn share_a_server(state: &AppState, a: Uuid, b: Uuid) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT 1 FROM server_members mine
+         JOIN server_members theirs ON theirs.server_id = mine.server_id
+         WHERE mine.user_id = ? AND theirs.user_id = ?
+         LIMIT 1",
+    )
+    .bind(a.to_string())
+    .bind(b.to_string())
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// The caller must be a member of the conversation; everyone else is refused.
+async fn require_conversation_member(
+    state: &AppState,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> Result<()> {
+    let exists: Option<i64> = sqlx::query("SELECT 1 FROM conversations WHERE id = ?")
+        .bind(conversation_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .map(|_| 1);
+    if exists.is_none() {
+        return Err(AppError::NotFound);
+    }
+    let member: Option<i64> =
+        sqlx::query("SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?")
+            .bind(conversation_id.to_string())
+            .bind(user_id.to_string())
+            .fetch_optional(&state.db)
+            .await?
+            .map(|_| 1);
+    if member.is_none() {
+        return Err(AppError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Every member of a conversation, by user id.
+async fn conversation_member_ids(state: &AppState, conversation_id: Uuid) -> Vec<Uuid> {
+    sqlx::query("SELECT user_id FROM conversation_members WHERE conversation_id = ?")
+        .bind(conversation_id.to_string())
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| {
+            row.try_get::<String, _>("user_id")
+                .ok()
+                .and_then(|s| Uuid::parse_str(&s).ok())
+        })
+        .collect()
+}
+
+async fn start_dm(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Json(body): Json<StartDmRequest>,
+) -> Result<(StatusCode, Json<Conversation>)> {
+    if body.user_id == user.id {
+        return Err(AppError::BadRequest(
+            "cannot start a DM with yourself".into(),
+        ));
+    }
+    let other_row = sqlx::query("SELECT id, email, username, created_at FROM users WHERE id = ?")
+        .bind(body.user_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let other = row_to_user(&other_row)?;
+
+    // A DM requires a shared server: that is how the two users know each
+    // other. Without one, the conversation is refused.
+    if !share_a_server(&state, user.id, other.id).await? {
+        return Err(AppError::Forbidden);
+    }
+
+    // Opening a DM with the same person again reuses the conversation.
+    let (id, created_at) = match existing_dm(&state, user.id, other.id).await? {
+        Some(found) => found,
+        None => {
+            let id = Uuid::new_v4();
+            let now = now_ms();
+            sqlx::query("INSERT INTO conversations (id, kind, created_at) VALUES (?, 'dm', ?)")
+                .bind(id.to_string())
+                .bind(now)
+                .execute(&state.db)
+                .await?;
+            for member in [user.id, other.id] {
+                sqlx::query(
+                    "INSERT INTO conversation_members (conversation_id, user_id, joined_at) VALUES (?, ?, ?)",
+                )
+                .bind(id.to_string())
+                .bind(member.to_string())
+                .bind(now)
+                .execute(&state.db)
+                .await?;
+            }
+            (id, now)
+        }
+    };
+
+    Ok((
+        StatusCode::OK,
+        Json(Conversation {
+            id,
+            kind: "dm".into(),
+            recipient: other,
+            created_at,
+        }),
+    ))
+}
+
+async fn list_conversations(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<Json<Vec<Conversation>>> {
+    // For a DM (exactly two members) the "other" member is the recipient.
+    let rows = sqlx::query(
+        "SELECT c.id AS conversation_id, c.kind, c.created_at,
+                u.id AS user_id, u.email, u.username, u.created_at AS user_created_at
+         FROM conversations c
+         JOIN conversation_members me ON me.conversation_id = c.id AND me.user_id = ?
+         JOIN conversation_members other ON other.conversation_id = c.id AND other.user_id <> ?
+         JOIN users u ON u.id = other.user_id
+         WHERE c.kind = 'dm'
+         ORDER BY c.created_at",
+    )
+    .bind(user.id.to_string())
+    .bind(user.id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let mut conversations = Vec::with_capacity(rows.len());
+    for row in &rows {
+        conversations.push(Conversation {
+            id: uuid_of(row, "conversation_id")?,
+            kind: row.try_get("kind").map_err(AppError::Internal)?,
+            recipient: User {
+                id: uuid_of(row, "user_id")?,
+                email: row.try_get("email").map_err(AppError::Internal)?,
+                username: row.try_get("username").map_err(AppError::Internal)?,
+                created_at: row.try_get("user_created_at").map_err(AppError::Internal)?,
+            },
+            created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+        });
+    }
+    Ok(Json(conversations))
+}
+
+/// The columns every conversation-message query selects.
+const CONVERSATION_MESSAGE_SELECT: &str =
+    "SELECT m.id, m.conversation_id, m.sender_id, m.content, m.created_at,
+               u.username AS sender_name
+        FROM dm_messages m
+        JOIN users u ON u.id = m.sender_id";
+
+fn row_to_conversation_message(row: &sqlx::sqlite::SqliteRow) -> Result<ConversationMessage> {
+    Ok(ConversationMessage {
+        id: row.try_get("id").map_err(AppError::Internal)?,
+        conversation_id: uuid_of(row, "conversation_id")?,
+        sender_id: uuid_of(row, "sender_id")?,
+        sender_name: row.try_get("sender_name").map_err(AppError::Internal)?,
+        content: row.try_get("content").map_err(AppError::Internal)?,
+        created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+    })
+}
+
+async fn list_conversation_messages(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Query(query): Query<MessagesQuery>,
+) -> Result<Json<ConversationMessagesResponse>> {
+    let conversation_id = parse_uuid(&id)?;
+    require_conversation_member(&state, conversation_id, user.id).await?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+
+    // Catch-up mode: everything newer than `since`, oldest first.
+    if let Some(since) = query.since {
+        let rows = sqlx::query(&format!(
+            "{CONVERSATION_MESSAGE_SELECT}
+             WHERE m.conversation_id = ? AND m.id > ?
+             ORDER BY m.id ASC LIMIT ?",
+        ))
+        .bind(conversation_id.to_string())
+        .bind(since)
+        .bind(limit)
+        .fetch_all(&state.db)
+        .await?;
+        let messages = rows
+            .iter()
+            .map(row_to_conversation_message)
+            .collect::<Result<_>>()?;
+        return Ok(Json(ConversationMessagesResponse {
+            messages,
+            has_more: false,
+        }));
+    }
+
+    let rows = if let Some(before) = query.before {
+        sqlx::query(&format!(
+            "{CONVERSATION_MESSAGE_SELECT}
+             WHERE m.conversation_id = ? AND m.id < ?
+             ORDER BY m.id DESC LIMIT ?",
+        ))
+        .bind(conversation_id.to_string())
+        .bind(before)
+        .bind(limit + 1)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query(&format!(
+            "{CONVERSATION_MESSAGE_SELECT}
+             WHERE m.conversation_id = ?
+             ORDER BY m.id DESC LIMIT ?",
+        ))
+        .bind(conversation_id.to_string())
+        .bind(limit + 1)
+        .fetch_all(&state.db)
+        .await?
+    };
+
+    let has_more = rows.len() as i64 > limit;
+    let mut messages: Vec<ConversationMessage> = rows
+        .iter()
+        .take(limit as usize)
+        .map(row_to_conversation_message)
+        .collect::<Result<_>>()?;
+    messages.reverse(); // oldest first
+    Ok(Json(ConversationMessagesResponse { messages, has_more }))
+}
+
+async fn send_conversation_message(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<SendMessageRequest>,
+) -> Result<(StatusCode, Json<ConversationMessage>)> {
+    let conversation_id = parse_uuid(&id)?;
+    require_conversation_member(&state, conversation_id, user.id).await?;
+
+    let content = body.content.trim();
+    if content.is_empty() || content.len() > MAX_MESSAGE_LEN {
+        return Err(AppError::BadRequest(format!(
+            "message must be 1-{} characters",
+            MAX_MESSAGE_LEN
+        )));
+    }
+
+    let now = now_ms();
+    let result = sqlx::query(
+        "INSERT INTO dm_messages (conversation_id, sender_id, content, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(conversation_id.to_string())
+    .bind(user.id.to_string())
+    .bind(content)
+    .bind(now)
+    .execute(&state.db)
+    .await?;
+
+    let message = ConversationMessage {
+        id: result.last_insert_rowid(),
+        conversation_id,
+        sender_id: user.id,
+        sender_name: user.username.clone(),
+        content: content.to_string(),
+        created_at: now,
+    };
+
+    // Live delivery to every connected socket of both participants.
+    let members = conversation_member_ids(&state, conversation_id).await;
+    for member in members {
+        state
+            .hub
+            .send_to_user(
+                member,
+                carbonis_protocol::ServerEvent::DmMessageCreated {
+                    conversation_id,
+                    message: message.clone(),
+                },
+            )
+            .await;
+    }
+
+    Ok((StatusCode::CREATED, Json(message)))
 }
 
 // ---------------------------------------------------------------------------
