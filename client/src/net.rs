@@ -7,13 +7,14 @@
 
 use carbonis_protocol::{
     invite_code_from_input, Attachment, AuthResponse, Channel, ChannelFollow, ChannelKind,
-    CreateChannelRequest, CreateEventRequest, CreateForumPostRequest, CreateRoleRequest,
-    CreateServerRequest, ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, Invite,
-    InvokeCommandRequest, LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest,
-    Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
-    SetInterestRequest, SetMemberRolesRequest, SlashCommand, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
-    VerificationLevel, VoiceTokenResponse, WelcomeScreen,
+    Conversation, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
+    CreateEventRequest, CreateForumPostRequest, CreateRoleRequest, CreateServerRequest, ErrorBody,
+    FollowChannelRequest, ForumPost, ForumPostsResponse, Invite, InvokeCommandRequest,
+    LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent,
+    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
+    SetMemberRolesRequest, SlashCommand, StartDmRequest, TimeoutMemberRequest, UpdateEventRequest,
+    UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel,
+    VoiceTokenResponse, WelcomeScreen,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -259,6 +260,20 @@ pub enum Command {
         server_id: Uuid,
         channel_id: Uuid,
     },
+    /// Start (or reuse) the direct-message conversation with `user_id` and
+    /// open it (ticket #47).
+    StartDm {
+        user_id: Uuid,
+    },
+    /// Load the message history of a conversation, newest page first.
+    OpenConversation {
+        conversation_id: Uuid,
+    },
+    /// Send a message in a conversation (DM or group chat).
+    SendDmMessage {
+        conversation_id: Uuid,
+        content: String,
+    },
 }
 
 /// Background -> UI.
@@ -333,6 +348,17 @@ pub enum Event {
         channel_id: Uuid,
         url: String,
         token: String,
+    },
+    /// The direct-message conversation with another member was started (or
+    /// reused); the UI should open it (ticket #47).
+    DmOpened(Conversation),
+    /// A page of a conversation's messages, oldest first. `prepend` means
+    /// older history (pagination); otherwise it is the latest page or a
+    /// catch-up after a reconnect (ticket #47).
+    ConversationMessages {
+        conversation_id: Uuid,
+        messages: Vec<ConversationMessage>,
+        prepend: bool,
     },
     /// A file upload finished; the attachment is ready to be attached to a
     /// message (ticket #21).
@@ -412,6 +438,10 @@ struct State {
     current_channel: Option<Uuid>,
     /// Highest message id seen in the current channel, for catch-up.
     last_message_id: i64,
+    /// The conversation currently open in the UI, if any (ticket #47).
+    current_conversation: Option<Uuid>,
+    /// Highest message id seen in the current conversation, for catch-up.
+    last_dm_message_id: i64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,6 +461,8 @@ async fn background(
         current_server: None,
         current_channel: None,
         last_message_id: 0,
+        current_conversation: None,
+        last_dm_message_id: 0,
     };
 
     // Events coming from the WebSocket reader task.
@@ -459,6 +491,16 @@ async fn background(
                         {
                             catch_up(&state, server_id, channel_id, &evt_tx, &ctx).await;
                         }
+                        // And in the open conversation, if any (ticket #47).
+                        if let Some(conversation_id) = state.current_conversation {
+                            catch_up_conversation(
+                                &state,
+                                conversation_id,
+                                &evt_tx,
+                                &ctx,
+                            )
+                            .await;
+                        }
                     }
                     WsEvent::Event(event) => {
                         // Keep the catch-up watermark fresh from live events too.
@@ -467,6 +509,17 @@ async fn background(
                                 && message.id > state.last_message_id
                             {
                                 state.last_message_id = message.id;
+                            }
+                        }
+                        if let ServerEvent::DmMessageCreated {
+                            conversation_id,
+                            message,
+                        } = &*event
+                        {
+                            if Some(*conversation_id) == state.current_conversation
+                                && message.id > state.last_dm_message_id
+                            {
+                                state.last_dm_message_id = message.id;
                             }
                         }
                         send(Event::Live(*event));
@@ -1474,6 +1527,84 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::StartDm { user_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = StartDmRequest { user_id };
+            match post_json::<_, Conversation>(
+                &state.http,
+                &state.base_url,
+                "/api/conversations/dm",
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(conversation) => {
+                    // The conversation is now the one being caught up on.
+                    state.current_conversation = Some(conversation.id);
+                    state.last_dm_message_id = 0;
+                    send(Event::DmOpened(conversation));
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::OpenConversation { conversation_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            state.current_conversation = Some(conversation_id);
+            state.last_dm_message_id = 0;
+            let path = format!("/api/conversations/{conversation_id}/messages?limit=50");
+            match get_json::<ConversationMessagesResponse>(
+                &state.http,
+                &state.base_url,
+                &path,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(page) => {
+                    if let Some(last) = page.messages.last() {
+                        state.last_dm_message_id = last.id;
+                    }
+                    send(Event::ConversationMessages {
+                        conversation_id,
+                        messages: page.messages,
+                        prepend: false,
+                    });
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SendDmMessage {
+            conversation_id,
+            content,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = SendMessageRequest {
+                content,
+                reply_to: None,
+                attachment_ids: Vec::new(),
+            };
+            let path = format!("/api/conversations/{conversation_id}/messages");
+            // The message comes back over the WebSocket; we only surface errors.
+            match post_json::<_, ConversationMessage>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
+            }
+        }
     }
 }
 
@@ -1532,6 +1663,36 @@ async fn catch_up(
                 channel_id,
                 messages: page.messages,
                 has_more: false,
+                prepend: false,
+            });
+        }
+    }
+}
+
+/// Fetch the conversation messages missed while the socket was down, like
+/// [`catch_up`] does for channels (ticket #47).
+async fn catch_up_conversation(
+    state: &State,
+    conversation_id: Uuid,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    ctx: &egui::Context,
+) {
+    let Some(token) = state.token.clone() else {
+        return;
+    };
+    let path = format!(
+        "/api/conversations/{conversation_id}/messages?since={}&limit=100",
+        state.last_dm_message_id
+    );
+    if let Ok(page) =
+        get_json::<ConversationMessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+            .await
+    {
+        if !page.messages.is_empty() {
+            ctx.request_repaint();
+            let _ = evt_tx.send(Event::ConversationMessages {
+                conversation_id,
+                messages: page.messages,
                 prepend: false,
             });
         }
