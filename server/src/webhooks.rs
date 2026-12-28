@@ -309,6 +309,11 @@ async fn webhook_post(
             routes::MAX_MESSAGE_LEN
         )));
     }
+
+    // AutoMod filters (ticket #13): a webhook post is a way to speak in the
+    // server, so it goes through the same filters as a normal message.
+    crate::automod::check_message(&state, server_id, author_id, content).await?;
+
     let display_name = match body.username.as_deref().map(str::trim) {
         Some(name) if !name.is_empty() => {
             if name.len() > MAX_WEBHOOK_NAME_LEN {
