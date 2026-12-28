@@ -129,6 +129,9 @@ pub(crate) async fn copy_to_follows(
             reply_to: None,
             reactions: Vec::new(),
             via_webhook: false,
+            // The copy is a text snapshot in another channel; the source
+            // message's files stay in their own channel and are not duplicated.
+            attachments: Vec::new(),
             forwarded_from: Some(ForwardedSource {
                 server_id: source_server_id,
                 server_name: source_server_name.clone(),

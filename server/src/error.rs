@@ -24,6 +24,9 @@ pub enum AppError {
     NotFound,
     #[error("rate limit exceeded")]
     TooManyRequests,
+    /// The uploaded file is larger than the server's configured limit.
+    #[error("file too large: {0}")]
+    PayloadTooLarge(String),
     #[error("internal error")]
     Internal(#[from] sqlx::Error),
 }
@@ -38,6 +41,7 @@ impl AppError {
             AppError::Conflict(_) => StatusCode::CONFLICT,
             AppError::NotFound => StatusCode::NOT_FOUND,
             AppError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+            AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
