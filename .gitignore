@@ -7,3 +7,4 @@ uploads/
 # deployment secrets and local backups
 .env
 backups/
+dist/
