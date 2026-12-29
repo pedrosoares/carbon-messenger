@@ -382,6 +382,9 @@ pub enum Command {
     StartDm {
         user_id: Uuid,
     },
+    /// Load the caller's direct-message conversations for the sidebar list
+    /// (ticket #48).
+    LoadConversations,
     /// Load the message history of a conversation, newest page first.
     OpenConversation {
         conversation_id: Uuid,
@@ -537,6 +540,8 @@ pub enum Event {
     /// The direct-message conversation with another member was started (or
     /// reused); the UI should open it (ticket #47).
     DmOpened(Conversation),
+    /// The caller's conversations, for the direct-messages list (ticket #48).
+    Conversations(Vec<Conversation>),
     /// A page of a conversation's messages, oldest first. `prepend` means
     /// older history (pagination); otherwise it is the latest page or a
     /// catch-up after a reconnect (ticket #47).
@@ -2177,6 +2182,22 @@ async fn handle_command(
                     state.last_dm_message_id = 0;
                     send(Event::DmOpened(conversation));
                 }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadConversations => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match get_json::<Vec<Conversation>>(
+                &state.http,
+                &state.base_url,
+                "/api/conversations",
+                Some(&token),
+            )
+            .await
+            {
+                Ok(list) => send(Event::Conversations(list)),
                 Err(e) => send(Event::Error(e)),
             }
         }

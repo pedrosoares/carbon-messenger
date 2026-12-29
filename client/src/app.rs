@@ -381,6 +381,8 @@ pub struct App {
     dm_messages: Vec<ConversationMessage>,
     /// The text in the conversation composer.
     dm_input: String,
+    /// The caller's conversations, for the direct-messages list (ticket #48).
+    conversations: Vec<Conversation>,
 
     // file attachments (ticket #21)
     /// Files uploaded to the current channel that are waiting to be sent with
@@ -653,6 +655,7 @@ impl App {
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
             open_conversation: None,
+            conversations: Vec::new(),
             dm_messages: Vec::new(),
             dm_input: String::new(),
             pending_attachments: Vec::new(),
@@ -754,6 +757,7 @@ impl App {
                 self.session.server_url = server_url;
                 self.session.save();
                 self.net.send(Command::RefreshServers);
+                self.net.send(Command::LoadConversations);
             }
             Event::AuthFailed(msg) => {
                 // Stored session no longer valid: back to sign-in.
@@ -1041,6 +1045,11 @@ impl App {
                 self.net.send(Command::OpenConversation {
                     conversation_id: conversation.id,
                 });
+                // A new DM belongs in the list too (ticket #48).
+                self.net.send(Command::LoadConversations);
+            }
+            Event::Conversations(list) => {
+                self.conversations = list;
             }
             Event::ConversationMessages {
                 conversation_id,
@@ -1108,6 +1117,8 @@ impl App {
                 self.ws_connected = true;
                 // Catch up on posts created while disconnected.
                 self.load_posts();
+                // And on direct messages (ticket #48).
+                self.net.send(Command::LoadConversations);
             }
             Event::WsDisconnected => self.ws_connected = false,
             Event::InviteCreated(invite) => {
@@ -1502,6 +1513,11 @@ impl App {
                 conversation_id,
                 message,
             } => {
+                // A conversation we do not list yet (a first message from
+                // someone): reload the list so it shows up (ticket #48).
+                if !self.conversations.iter().any(|c| c.id == conversation_id) {
+                    self.net.send(Command::LoadConversations);
+                }
                 if self
                     .open_conversation
                     .as_ref()
@@ -3590,6 +3606,33 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+
+                // Direct messages (ticket #48). Shown whatever server is open,
+                // or none at all.
+                ui.add_space(10.0);
+                ui.label(RichText::new("DIRECT MESSAGES").small().weak());
+                let conversations = self.conversations.clone();
+                let open_id = self.open_conversation.as_ref().map(|c| c.id);
+                for conversation in &conversations {
+                    let title = match (&conversation.recipient, &conversation.name) {
+                        (Some(user), _) => user.username.clone(),
+                        (None, Some(name)) => name.clone(),
+                        (None, None) => "Group".to_string(),
+                    };
+                    if dm_row(ui, &title, Some(conversation.id) == open_id) {
+                        self.open_conversation = Some(conversation.clone());
+                        self.dm_messages.clear();
+                        self.dm_input = String::new();
+                        self.net.send(Command::OpenConversation {
+                            conversation_id: conversation.id,
+                        });
+                    }
+                }
+                if conversations.is_empty() {
+                    ui.label(RichText::new("No direct messages yet.").small().weak());
+                }
+                ui.separator();
+
                 // Server header
                 if let Some(server) = &self.current_server {
                     ui.add_space(10.0);
@@ -7152,6 +7195,37 @@ fn avatar_circle(ui: &mut Ui, name: &str, size: f32, fill: Color32, text: Color3
         FontId::new(size * 0.4, egui::FontFamily::Proportional),
         text,
     );
+}
+
+/// A clickable direct-message row across the sidebar (ticket #48). Returns
+/// true when clicked.
+fn dm_row(ui: &mut Ui, title: &str, selected: bool) -> bool {
+    let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    let fill = if selected {
+        colors.control
+    } else if response.hovered() {
+        colors.surface
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let text_color = if selected {
+        colors.on_surface
+    } else {
+        colors.on_surface_muted
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(15.0, egui::FontFamily::Proportional),
+        text_color,
+    );
+    response.clicked()
 }
 
 /// A clickable channel row. Returns true when clicked.
