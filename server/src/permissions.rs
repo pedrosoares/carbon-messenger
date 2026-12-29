@@ -56,6 +56,8 @@ pub enum Action {
     PostAnnouncement,
     /// Create, edit and delete the server's AutoMod message filters.
     ManageAutoMod,
+    /// View the server's audit log of moderation actions.
+    ViewAuditLog,
     /// Connect to a voice channel.
     Connect,
     /// Speak in a voice channel (publish audio).
@@ -78,6 +80,7 @@ impl Action {
             Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
             Action::PostAnnouncement => Permissions::POST_ANNOUNCEMENTS,
             Action::ManageAutoMod => Permissions::MANAGE_AUTOMOD,
+            Action::ViewAuditLog => Permissions::VIEW_AUDIT_LOG,
             Action::Connect => Permissions::CONNECT,
             Action::Speak => Permissions::SPEAK,
         }

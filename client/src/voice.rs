@@ -18,7 +18,7 @@ use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use livekit::webrtc::stats::RtcStats;
 use livekit::PlatformAudio;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// How often the audio levels are read to decide who is speaking.
 const LEVEL_POLL: Duration = Duration::from_millis(150);
@@ -95,6 +95,64 @@ pub enum VoiceCommand {
     },
 }
 
+/// The push-to-talk state, shared between the settings UI, the global-hotkey
+/// listener and the voice task (ticket #26).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PttState {
+    /// Push-to-talk mode is on: the microphone is only sent while the bound
+    /// key is held.
+    pub enabled: bool,
+    /// The bound key is currently held down.
+    pub pressed: bool,
+}
+
+/// The handle the settings UI and the global-hotkey listener hold. Cloning is
+/// cheap; it is a sender for the shared [`PttState`].
+#[derive(Clone)]
+pub struct PttControl {
+    tx: watch::Sender<PttState>,
+}
+
+impl PttControl {
+    pub fn new() -> Self {
+        Self {
+            tx: watch::channel(PttState::default()).0,
+        }
+    }
+
+    /// Turns push-to-talk mode on or off. Turning it off also releases the
+    /// key, so the microphone cannot stay muted-open by a stuck press.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.tx.send_modify(|s| {
+            s.enabled = enabled;
+            if !enabled {
+                s.pressed = false;
+            }
+        });
+    }
+
+    /// Records that the bound key is held (or released).
+    pub fn set_pressed(&self, pressed: bool) {
+        self.tx.send_modify(|s| s.pressed = pressed);
+    }
+
+    /// A snapshot of the current state.
+    pub fn state(&self) -> PttState {
+        *self.tx.borrow()
+    }
+
+    /// A receiver for the voice task to follow changes.
+    pub fn subscribe(&self) -> watch::Receiver<PttState> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for PttControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The handle the UI holds. Cloning is cheap; the task lives for the app's
 /// lifetime.
 #[derive(Clone)]
@@ -109,11 +167,11 @@ impl VoiceManager {
     /// `ctx` is used to wake the UI whenever the voice state changes, so the
     /// panel updates without the user moving or clicking (as `net::spawn`
     /// does for chat events).
-    pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context) -> Self {
+    pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context, ptt: PttControl) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(VoiceState::default()));
         let task_state = Arc::clone(&state);
-        handle.spawn(async move { run(&mut rx, task_state, ctx).await });
+        handle.spawn(async move { run(&mut rx, task_state, ctx, ptt).await });
         Self { tx, state }
     }
 
@@ -179,6 +237,7 @@ async fn run(
     rx: &mut mpsc::UnboundedReceiver<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
     ctx: egui::Context,
+    ptt: PttControl,
 ) {
     let mut session: Option<Session> = None;
     // Mute/deafen flags survive a reconnect so the user's choice is kept.
@@ -186,6 +245,9 @@ async fn run(
     let mut deafened = false;
     // Per-participant receive volumes, loaded once so they survive restarts.
     let mut volumes = crate::config::VoiceVolumes::load().volumes;
+    // Push-to-talk changes arrive on their own channel; the microphone follows
+    // them while connected.
+    let mut ptt_rx = ptt.subscribe();
 
     loop {
         match session.as_mut() {
@@ -231,7 +293,7 @@ async fn run(
                                 ctx.request_repaint();
                                 // Re-apply the user's flags to the fresh room.
                                 if let Some(sess) = session.as_mut() {
-                                    apply_mute(&sess.room, muted);
+                                    apply_mute(sess, muted, *ptt_rx.borrow());
                                     apply_deafen(&sess.room, deafened);
                                     refresh_participants(sess, &state);
                                     ctx.request_repaint();
@@ -331,6 +393,12 @@ async fn run(
                             ctx.request_repaint();
                         }
                     }
+                    // Push-to-talk: the microphone follows the held key.
+                    _ = ptt_rx.changed() => {
+                        let ptt = *ptt_rx.borrow_and_update();
+                        apply_mute(sess, muted, ptt);
+                        ctx.request_repaint();
+                    }
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else { break };
                         match cmd {
@@ -344,7 +412,7 @@ async fn run(
                             }
                             VoiceCommand::SetMuted(m) => {
                                 muted = m;
-                                apply_mute(&sess.room, m);
+                                apply_mute(sess, m, *ptt_rx.borrow());
                                 state.lock().unwrap().muted = m;
                             }
                             VoiceCommand::SetDeafened(d) => {
@@ -443,12 +511,16 @@ async fn connect(
     })
 }
 
-/// Mutes or unmutes the local microphone track.
-fn apply_mute(room: &Room, muted: bool) {
-    let local = room.local_participant();
+/// Applies the effective local mute to the microphone track.
+///
+/// The microphone is muted when the user muted manually, or when push-to-talk
+/// is on and the bound key is not held (ticket #26).
+fn apply_mute(sess: &mut Session, manual_muted: bool, ptt: PttState) {
+    let mute = manual_muted || (ptt.enabled && !ptt.pressed);
+    let local = sess.room.local_participant();
     for publication in local.track_publications().values() {
         if publication.kind() == TrackKind::Audio {
-            if muted {
+            if mute {
                 publication.mute();
             } else {
                 publication.unmute();
@@ -841,5 +913,82 @@ fn mix_into(data: &mut [f32], state: &Arc<Mutex<MixerState>>) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a mixer state with one queue per track: `(sid, owner, samples)`.
+    fn state_with(
+        tracks: &[(&str, &str, Vec<f32>)],
+        gains: &[(&str, f32)],
+    ) -> Arc<Mutex<MixerState>> {
+        let mut queues = HashMap::new();
+        let mut owners = HashMap::new();
+        for (sid, owner, samples) in tracks {
+            owners.insert(sid.to_string(), owner.to_string());
+            queues.insert(sid.to_string(), samples.iter().copied().collect());
+        }
+        let gains = gains.iter().map(|(id, g)| (id.to_string(), *g)).collect();
+        Arc::new(Mutex::new(MixerState {
+            queues,
+            owners,
+            gains,
+        }))
+    }
+
+    #[test]
+    fn mix_scales_each_track_by_its_own_gain() {
+        // Two participants: alice at 50%, bob at 200%. Each track contributes
+        // one sample per output slot, so both slots hear alice + bob.
+        let state = state_with(
+            &[
+                ("sid-a", "alice", vec![1.0, 1.0]),
+                ("sid-b", "bob", vec![1.0, 1.0]),
+            ],
+            &[("alice", 0.5), ("bob", 2.0)],
+        );
+        let mut out = [0.0f32; 2];
+        mix_into(&mut out, &state);
+        assert!((out[0] - 2.5).abs() < 1e-6, "got {}", out[0]);
+        assert!((out[1] - 2.5).abs() < 1e-6, "got {}", out[1]);
+    }
+
+    #[test]
+    fn mix_silences_a_track_turned_down_to_zero() {
+        // Alice is turned down to silence: only bob's track is heard.
+        let state = state_with(
+            &[
+                ("sid-a", "alice", vec![1.0, 1.0]),
+                ("sid-b", "bob", vec![1.0, 1.0]),
+            ],
+            &[("alice", 0.0), ("bob", 1.0)],
+        );
+        let mut out = [0.0f32; 2];
+        mix_into(&mut out, &state);
+        assert!((out[0] - 1.0).abs() < 1e-6, "got {}", out[0]);
+        assert!((out[1] - 1.0).abs() < 1e-6, "got {}", out[1]);
+    }
+
+    #[test]
+    fn mix_uses_default_gain_for_unknown_owner() {
+        // A track whose participant has no stored volume plays at the default.
+        let state = state_with(&[("sid-a", "alice", vec![0.25])], &[]);
+        let mut out = [0.0f32; 1];
+        mix_into(&mut out, &state);
+        assert!((out[0] - 0.25).abs() < 1e-6, "got {}", out[0]);
+    }
+
+    #[test]
+    fn mix_does_not_repeat_samples_when_a_track_runs_dry() {
+        // One sample in the queue, two output slots: the second slot is
+        // silence, not a repeat of the first sample.
+        let state = state_with(&[("sid-a", "alice", vec![1.0])], &[]);
+        let mut out = [0.0f32; 2];
+        mix_into(&mut out, &state);
+        assert!((out[0] - 1.0).abs() < 1e-6, "got {}", out[0]);
+        assert_eq!(out[1], 0.0, "got {}", out[1]);
     }
 }

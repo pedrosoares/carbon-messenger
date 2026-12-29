@@ -15,6 +15,14 @@ pub struct Session {
     pub token: Option<String>,
     /// The signed-in user, kept so the UI can show it before the first fetch.
     pub user: Option<User>,
+    /// Push-to-talk mode: the microphone is only sent while the bound key is
+    /// held. `#[serde(default)]` keeps older session files loadable.
+    #[serde(default)]
+    pub voice_ptt_enabled: bool,
+    /// The push-to-talk key as a hotkey string, e.g. `control+KeyB`. Empty
+    /// means no key is bound yet.
+    #[serde(default)]
+    pub voice_ptt_key: String,
 }
 
 impl Session {
@@ -52,6 +60,8 @@ impl Session {
             server_url: "http://localhost:8080".to_string(),
             token: None,
             user: None,
+            voice_ptt_enabled: false,
+            voice_ptt_key: String::new(),
         }
     }
 }
@@ -86,5 +96,34 @@ impl VoiceVolumes {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_volumes_round_trip_through_json() {
+        // The chosen volumes must survive a restart: whatever `save` writes
+        // is exactly what `load` reads back.
+        let mut volumes = HashMap::new();
+        volumes.insert("alice".to_string(), 0.5f32);
+        volumes.insert("bob".to_string(), 0.0f32);
+        volumes.insert("carol".to_string(), 2.0f32);
+        let json = serde_json::to_string(&VoiceVolumes {
+            volumes: volumes.clone(),
+        })
+        .unwrap();
+        let back: VoiceVolumes = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.volumes, volumes);
+    }
+
+    #[test]
+    fn voice_volumes_default_is_empty() {
+        // A fresh install (or an unreadable file) starts with no stored
+        // volumes, so every participant plays at the default.
+        let loaded = VoiceVolumes::default();
+        assert!(loaded.volumes.is_empty());
     }
 }

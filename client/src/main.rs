@@ -5,6 +5,7 @@
 mod app;
 mod config;
 mod net;
+mod ptt;
 mod slash;
 mod voice;
 
