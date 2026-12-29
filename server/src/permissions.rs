@@ -76,6 +76,8 @@ pub enum Action {
     /// Manage a stage channel: invite speakers, move them back to the
     /// audience, and start or end the stage with a topic (ticket #11).
     ManageStage,
+    /// Share a screen or game into a voice channel (streaming).
+    Stream,
 }
 
 impl Action {
@@ -98,6 +100,7 @@ impl Action {
             Action::Connect => Permissions::CONNECT,
             Action::Speak => Permissions::SPEAK,
             Action::ManageStage => Permissions::MANAGE_STAGE,
+            Action::Stream => Permissions::STREAM,
         }
     }
 }

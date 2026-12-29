@@ -867,6 +867,7 @@ dependencies = [
  "uuid",
  "webrtc-sys",
  "wry",
+ "x11rb",
 ]
 
 [[package]]

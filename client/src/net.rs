@@ -530,6 +530,7 @@ pub enum Event {
         url: String,
         token: String,
         can_publish: bool,
+        can_stream: bool,
     },
     /// The live state of a stage channel (ticket #11): speakers, raised
     /// hands and topic. Sent after loading and after every change.
@@ -2070,6 +2071,7 @@ async fn handle_command(
                     url: resp.url,
                     token: resp.token,
                     can_publish: resp.can_publish,
+                    can_stream: resp.can_stream,
                 }),
                 Err(e) => send(Event::Error(e)),
             }

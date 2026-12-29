@@ -278,7 +278,7 @@ impl Permissions {
     pub const PRIORITY_SPEAKER: Self = Self(1u64 << 12);
     /// Turn on the camera (video; enforced by a later ticket).
     pub const VIDEO: Self = Self(1u64 << 13);
-    /// Share a screen or game (streaming; enforced by a later ticket).
+    /// Share a screen or game into a voice channel (streaming, ticket #29).
     pub const STREAM: Self = Self(1u64 << 14);
     /// Create, edit and cancel the server's scheduled events.
     pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
@@ -1024,6 +1024,12 @@ pub struct VoiceTokenResponse {
     /// microphone when this is false: the media server would reject the
     /// publish and fail the whole connection.
     pub can_publish: bool,
+    /// Whether the token allows streaming a screen or game (video and its
+    /// audio). The server sets this from the member's Stream permission and,
+    /// in a stage channel, from whether they are a speaker. The client must
+    /// not publish a stream when this is false.
+    #[serde(default)]
+    pub can_stream: bool,
 }
 
 /// The body for creating an incoming webhook.

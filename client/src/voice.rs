@@ -13,14 +13,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use livekit::options::{VideoCodec, VideoEncoding};
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::stats::RtcStats;
+use livekit::webrtc::video_source::RtcVideoSource;
 use livekit::PlatformAudio;
 use tokio::sync::{mpsc, watch};
 use webrtc_sys::apm::ffi::create_apm;
+
+use crate::stream::{self, CaptureHandle, FrameSlot};
 
 /// How often the audio levels are read to decide who is speaking.
 const LEVEL_POLL: Duration = Duration::from_millis(150);
@@ -34,11 +38,24 @@ const SPEAKING_HOLD: Duration = Duration::from_millis(500);
 /// What the UI shows for one participant in a voice channel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoiceParticipant {
+    /// The participant's identity on the media server (their Carbonis user id).
+    pub identity: String,
     pub name: String,
     pub speaking: bool,
     /// True when the participant's microphone is muted on the server side.
     pub muted: bool,
     pub is_self: bool,
+    /// True while the participant shares a game or screen (ticket #29).
+    pub streaming: bool,
+}
+
+/// What the local user is streaming (ticket #29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// The title of the window being streamed.
+    pub title: String,
+    /// The frame rate the stream is sent at.
+    pub fps: u32,
 }
 
 /// Connection state of the voice channel.
@@ -64,6 +81,14 @@ pub struct VoiceState {
     pub participants: Vec<VoiceParticipant>,
     /// The last error, shown to the user until the next successful join.
     pub error: Option<String>,
+    /// Whether the token allows streaming in this channel (ticket #29).
+    pub can_stream: bool,
+    /// The stream the local user is sending, if any.
+    pub streaming: Option<StreamInfo>,
+    /// The identity of the participant whose stream is being watched, if any.
+    pub watching: Option<String>,
+    /// The last streaming error, shown until the next stream starts.
+    pub stream_error: Option<String>,
 }
 
 impl VoiceState {
@@ -75,6 +100,7 @@ impl VoiceState {
         self.status = VoiceStatus::Connecting;
         self.error = None;
         self.participants.clear();
+        self.clear_streams();
     }
 
     /// The panel state after a successful (re)join: the new channel, with the
@@ -93,6 +119,16 @@ impl VoiceState {
         self.channel_id = None;
         self.participants.clear();
         self.error = Some(format!("Could not connect: {err}"));
+        self.clear_streams();
+    }
+
+    /// Forgets the streaming state of the channel being left: nothing is
+    /// streamed or watched once the room is gone (ticket #29).
+    fn clear_streams(&mut self) {
+        self.can_stream = false;
+        self.streaming = None;
+        self.watching = None;
+        self.stream_error = None;
     }
 }
 
@@ -111,8 +147,22 @@ pub enum VoiceCommand {
         /// Whether microphone noise suppression should be applied.
         noise_suppression: bool,
         can_publish: bool,
+        /// Whether the server allows streaming a game in this channel.
+        can_stream: bool,
     },
     Leave,
+    /// Share the window with this id as a screen share at `fps` (ticket #29).
+    StartStream {
+        window_id: u32,
+        title: String,
+        fps: u32,
+    },
+    StopStream,
+    /// Watch the stream of the participant with this identity.
+    Watch {
+        identity: String,
+    },
+    StopWatching,
     SetMuted(bool),
     SetDeafened(bool),
     /// Turn client-side microphone noise suppression on or off. Applied to
@@ -184,6 +234,8 @@ impl Default for PttControl {
 pub struct VoiceManager {
     tx: mpsc::UnboundedSender<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
+    /// The newest frame of the stream being watched (ticket #29).
+    frames: FrameSlot,
 }
 
 impl VoiceManager {
@@ -195,9 +247,11 @@ impl VoiceManager {
     pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context, ptt: PttControl) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(VoiceState::default()));
+        let frames: FrameSlot = Arc::new(Mutex::new(None));
         let task_state = Arc::clone(&state);
-        handle.spawn(async move { run(&mut rx, task_state, ctx, ptt).await });
-        Self { tx, state }
+        let task_frames = Arc::clone(&frames);
+        handle.spawn(async move { run(&mut rx, task_state, task_frames, ctx, ptt).await });
+        Self { tx, state, frames }
     }
 
     /// A snapshot of the current voice state.
@@ -205,6 +259,17 @@ impl VoiceManager {
         self.state.lock().unwrap().clone()
     }
 
+    /// The newest frame of the stream being watched, with its sequence number
+    /// (it changes with every frame). `None` when nothing is being watched.
+    pub fn watched_frame(&self) -> Option<(u64, Arc<egui::ColorImage>)> {
+        self.frames
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|f| (f.seq, Arc::clone(&f.image)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn join(
         &self,
         url: String,
@@ -213,6 +278,7 @@ impl VoiceManager {
         channel_id: uuid::Uuid,
         noise_suppression: bool,
         can_publish: bool,
+        can_stream: bool,
     ) {
         let _ = self.tx.send(VoiceCommand::Join {
             url,
@@ -221,7 +287,30 @@ impl VoiceManager {
             channel_id,
             noise_suppression,
             can_publish,
+            can_stream,
         });
+    }
+
+    /// Starts sharing a window as a screen share (ticket #29).
+    pub fn start_stream(&self, window_id: u32, title: String, fps: u32) {
+        let _ = self.tx.send(VoiceCommand::StartStream {
+            window_id,
+            title,
+            fps,
+        });
+    }
+
+    pub fn stop_stream(&self) {
+        let _ = self.tx.send(VoiceCommand::StopStream);
+    }
+
+    /// Starts watching the stream of the participant with this identity.
+    pub fn watch(&self, identity: String) {
+        let _ = self.tx.send(VoiceCommand::Watch { identity });
+    }
+
+    pub fn stop_watching(&self) {
+        let _ = self.tx.send(VoiceCommand::StopWatching);
     }
 
     pub fn leave(&self) {
@@ -264,6 +353,33 @@ struct Session {
     level_poll: tokio::time::Interval,
     /// When each participant's audio was last above [`SPEAKING_LEVEL`].
     last_loud: HashMap<ParticipantIdentity, Instant>,
+    /// The screen share this user is sending, if any (ticket #29).
+    stream: Option<OutgoingStream>,
+    /// The stream this user is watching, if any (ticket #29).
+    watch: Option<WatchTask>,
+}
+
+/// A screen share this user publishes: its track, and the capture that feeds it.
+struct OutgoingStream {
+    sid: TrackSid,
+    /// Stops the window capture when the stream ends.
+    _capture: CaptureHandle,
+}
+
+/// The task decoding someone else's stream for the UI (ticket #29).
+struct WatchTask {
+    identity: String,
+    task: tokio::task::JoinHandle<()>,
+    frames: FrameSlot,
+}
+
+impl Drop for WatchTask {
+    /// Stops decoding and clears the picture, so the panel stops showing a
+    /// stream that is no longer watched.
+    fn drop(&mut self) {
+        self.task.abort();
+        *self.frames.lock().unwrap() = None;
+    }
 }
 
 /// Keeps the client-side microphone capture alive. Dropping it stops the cpal
@@ -311,6 +427,7 @@ async fn do_join<C, Fut>(
     ptt: PttState,
     noise_suppression: bool,
     can_publish: bool,
+    can_stream: bool,
     state: &Arc<Mutex<VoiceState>>,
     ctx: &egui::Context,
     url: String,
@@ -334,6 +451,7 @@ async fn do_join<C, Fut>(
                 let mut s = state.lock().unwrap();
                 s.finish_join(channel_id, muted, deafened);
                 s.noise_suppression = noise_suppression;
+                s.can_stream = can_stream;
             }
             ctx.request_repaint();
             // Re-apply the user's flags to the fresh room.
@@ -355,6 +473,7 @@ async fn do_join<C, Fut>(
 async fn run(
     rx: &mut mpsc::UnboundedReceiver<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
+    frames: FrameSlot,
     ctx: egui::Context,
     ptt: PttControl,
 ) {
@@ -382,6 +501,7 @@ async fn run(
                         channel_id,
                         noise_suppression: ns,
                         can_publish,
+                        can_stream,
                     } => {
                         // Copy the PTT state out first: the borrow guard must
                         // not live across the await below.
@@ -393,6 +513,7 @@ async fn run(
                             ptt,
                             ns,
                             can_publish,
+                            can_stream,
                             &state,
                             &ctx,
                             url,
@@ -403,7 +524,12 @@ async fn run(
                         )
                         .await;
                     }
-                    VoiceCommand::Leave => {}
+                    // Not in a room: nothing to stop, nothing to share.
+                    VoiceCommand::Leave
+                    | VoiceCommand::StartStream { .. }
+                    | VoiceCommand::StopStream
+                    | VoiceCommand::Watch { .. }
+                    | VoiceCommand::StopWatching => {}
                     VoiceCommand::SetMuted(m) => muted = m,
                     VoiceCommand::SetDeafened(d) => deafened = d,
                     VoiceCommand::SetNoiseSuppression(ns) => {
@@ -443,6 +569,7 @@ async fn run(
                                 s.status = VoiceStatus::Disconnected;
                                 s.channel_id = None;
                                 s.participants.clear();
+                                s.clear_streams();
                             }
                             _ => {}
                         }
@@ -453,6 +580,7 @@ async fn run(
                         if refresh_participants(sess, &state) {
                             ctx.request_repaint();
                         }
+                        check_streams(sess, &state).await;
                     }
                     // Push-to-talk: the microphone follows the held key.
                     _ = ptt_rx.changed() => {
@@ -470,6 +598,20 @@ async fn run(
                                 s.status = VoiceStatus::Disconnected;
                                 s.channel_id = None;
                                 s.participants.clear();
+                                s.clear_streams();
+                            }
+                            VoiceCommand::StartStream { window_id, title, fps } => {
+                                start_stream(sess, &state, window_id, title, fps).await;
+                            }
+                            VoiceCommand::StopStream => {
+                                stop_stream(sess, &state).await;
+                            }
+                            VoiceCommand::Watch { identity } => {
+                                start_watch(sess, &state, &frames, &ctx, identity);
+                            }
+                            VoiceCommand::StopWatching => {
+                                sess.watch = None;
+                                state.lock().unwrap().watching = None;
                             }
                             VoiceCommand::SetMuted(m) => {
                                 muted = m;
@@ -496,6 +638,7 @@ async fn run(
                                 channel_id,
                                 noise_suppression: ns,
                                 can_publish,
+                                can_stream,
                             } => {
                                 // Rejoin: switching to another voice channel
                                 // with one click (ticket #52), or moving
@@ -517,6 +660,7 @@ async fn run(
                                     ptt,
                                     ns,
                                     can_publish,
+                                    can_stream,
                                     &state,
                                     &ctx,
                                     url,
@@ -615,6 +759,8 @@ async fn connect(
         ns_flag,
         level_poll: tokio::time::interval(LEVEL_POLL),
         last_loud: HashMap::new(),
+        stream: None,
+        watch: None,
     })
 }
 
@@ -923,6 +1069,151 @@ fn is_loud(stats: &[RtcStats]) -> bool {
     })
 }
 
+/// Starts sharing a window as a screen share (ticket #29). The server must
+/// have granted streaming in this channel; a failure is shown in the panel.
+async fn start_stream(
+    sess: &mut Session,
+    state: &Arc<Mutex<VoiceState>>,
+    window_id: u32,
+    title: String,
+    fps: u32,
+) {
+    if sess.stream.is_some() {
+        return;
+    }
+    if !state.lock().unwrap().can_stream {
+        state.lock().unwrap().stream_error =
+            Some("You are not allowed to stream in this channel.".into());
+        return;
+    }
+    // Only owned handles cross the await: the session itself is not Sync.
+    let local = sess.room.local_participant();
+    match share_window(local, window_id, fps).await {
+        Ok(outgoing) => {
+            sess.stream = Some(outgoing);
+            let mut s = state.lock().unwrap();
+            s.streaming = Some(StreamInfo { title, fps });
+            s.stream_error = None;
+        }
+        Err(err) => {
+            state.lock().unwrap().stream_error = Some(err);
+        }
+    }
+}
+
+/// Captures the window and publishes it as a screen share. The stream carries
+/// video only: game audio is not captured (see [`stream::GAME_AUDIO_UNAVAILABLE`]).
+async fn share_window(
+    local: LocalParticipant,
+    window_id: u32,
+    fps: u32,
+) -> Result<OutgoingStream, String> {
+    let (source, capture) = stream::start_capture(window_id, fps)?;
+    let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
+    let options = TrackPublishOptions {
+        source: TrackSource::Screenshare,
+        video_codec: VideoCodec::VP8,
+        video_encoding: Some(VideoEncoding {
+            max_bitrate: stream::max_bitrate(fps),
+            max_framerate: f64::from(fps),
+        }),
+        simulcast: false,
+        ..Default::default()
+    };
+    let publication = local
+        .publish_track(LocalTrack::Video(track), options)
+        .await
+        .map_err(|e| format!("could not share the stream: {e}"))?;
+    Ok(OutgoingStream {
+        sid: publication.sid(),
+        _capture: capture,
+    })
+}
+
+/// Stops the local screen share, if one is running.
+async fn stop_stream(sess: &mut Session, state: &Arc<Mutex<VoiceState>>) {
+    if let Some(outgoing) = sess.stream.take() {
+        let _ = sess
+            .room
+            .local_participant()
+            .unpublish_track(&outgoing.sid)
+            .await;
+    }
+    state.lock().unwrap().streaming = None;
+}
+
+/// Whether the participant with this identity currently shares a screen.
+fn is_streaming(sess: &Session, identity: &str) -> bool {
+    sess.room.remote_participants().into_values().any(|remote| {
+        remote.identity().to_string() == identity
+            && remote
+                .track_publications()
+                .into_values()
+                .any(|p| p.source() == TrackSource::Screenshare)
+    })
+}
+
+/// Starts watching someone's stream (ticket #29). One stream is watched at a
+/// time: the previous one stops.
+fn start_watch(
+    sess: &mut Session,
+    state: &Arc<Mutex<VoiceState>>,
+    frames: &FrameSlot,
+    ctx: &egui::Context,
+    identity: String,
+) {
+    sess.watch = None;
+    let mut video = None;
+    for remote in sess.room.remote_participants().into_values() {
+        if remote.identity().to_string() != identity {
+            continue;
+        }
+        for publication in remote.track_publications().into_values() {
+            if publication.source() != TrackSource::Screenshare {
+                continue;
+            }
+            if let Some(RemoteTrack::Video(track)) = publication.track() {
+                video = Some(track);
+            }
+        }
+    }
+    let Some(track) = video else {
+        state.lock().unwrap().stream_error = Some("That stream is not live yet.".into());
+        return;
+    };
+    let task = tokio::spawn(stream::show_stream(
+        track.rtc_track(),
+        Arc::clone(frames),
+        ctx.clone(),
+    ));
+    sess.watch = Some(WatchTask {
+        identity: identity.clone(),
+        task,
+        frames: Arc::clone(frames),
+    });
+    let mut s = state.lock().unwrap();
+    s.watching = Some(identity);
+    s.stream_error = None;
+}
+
+/// Runs on each poll: ends our stream when its capture stopped, and stops
+/// watching a stream that has ended (ticket #29).
+async fn check_streams(sess: &mut Session, state: &Arc<Mutex<VoiceState>>) {
+    let capture_error = sess.stream.as_ref().and_then(|s| s._capture.error());
+    if let Some(error) = capture_error {
+        stop_stream(sess, state).await;
+        state.lock().unwrap().stream_error = Some(format!("Streaming stopped: {error}"));
+    }
+    let ended = sess
+        .watch
+        .as_ref()
+        .is_some_and(|w| w.task.is_finished() || !is_streaming(sess, &w.identity));
+    if ended {
+        sess.watch = None;
+        state.lock().unwrap().watching = None;
+    }
+}
+
 /// Rebuilds the participant list the UI shows. Returns whether it changed.
 fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool {
     let mut participants = Vec::new();
@@ -938,10 +1229,12 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
         .values()
         .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
     participants.push(VoiceParticipant {
+        identity: local.identity().to_string(),
         name: local.name(),
         speaking: !local_muted && (local.is_speaking() || loud(local.identity())),
         muted: local_muted,
         is_self: true,
+        streaming: sess.stream.is_some(),
     });
 
     for remote in sess.room.remote_participants().values() {
@@ -950,10 +1243,15 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
             .values()
             .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
         participants.push(VoiceParticipant {
+            identity: remote.identity().to_string(),
             name: remote.name(),
             speaking: !muted && (remote.is_speaking() || loud(remote.identity())),
             muted,
             is_self: false,
+            streaming: remote
+                .track_publications()
+                .values()
+                .any(|p| p.source() == TrackSource::Screenshare),
         });
     }
 
@@ -976,10 +1274,12 @@ mod tests {
 
     fn remote(name: &str) -> VoiceParticipant {
         VoiceParticipant {
+            identity: format!("id-{name}"),
             name: name.to_string(),
             speaking: false,
             muted: false,
             is_self: false,
+            streaming: false,
         }
     }
 
@@ -1008,6 +1308,7 @@ mod tests {
             PttState::default(),
             true,
             true,
+            false,
             &state,
             &ctx,
             "wss://new.example".to_string(),
