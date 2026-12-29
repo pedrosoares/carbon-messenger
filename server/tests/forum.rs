@@ -202,6 +202,25 @@ async fn create_post(
         .unwrap()
 }
 
+/// Post a reply inside a forum post (ticket #58).
+async fn create_reply(
+    server: &TestServer,
+    token: &str,
+    replies_path: &str,
+    content: &str,
+) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(server.url(replies_path))
+        .bearer_auth(token)
+        .json(&CreateForumPostRequest {
+            title: String::new(),
+            content: content.into(),
+        })
+        .send()
+        .await
+        .unwrap()
+}
+
 async fn get(server: &TestServer, token: &str, path: &str) -> reqwest::Response {
     reqwest::Client::new()
         .get(server.url(path))
@@ -250,12 +269,15 @@ async fn setup(name: &str) -> Forum {
 }
 
 /// Deny `permission` to @everyone on one channel. There is no API for channel
-/// overrides yet, so it is written to the database.
+/// overrides yet, so it is written to the database. Calling it twice for the
+/// same channel adds the second permission to the same override row.
 async fn deny(forum: &Forum, permission: Permissions) {
     let db = open_db(&forum.db_path).await.unwrap();
     sqlx::query(
         "INSERT INTO channel_role_overrides (channel_id, role_id, allow, deny)
-         SELECT ?, id, 0, ? FROM roles WHERE server_id = ? AND managed = 1",
+         SELECT ?, id, 0, ? FROM roles WHERE server_id = ? AND managed = 1
+         ON CONFLICT(channel_id, role_id) DO UPDATE
+         SET deny = channel_role_overrides.deny | excluded.deny",
     )
     .bind(forum.channel.id.to_string())
     .bind(permission.bits() as i64)
@@ -480,5 +502,217 @@ async fn messages_webhooks_and_follows_cannot_target_a_forum() {
     let posts = format!("/api/servers/{}/channels/{}/posts", f.server_id, text.id);
     let resp = create_post(&f.server, owner, &posts, "title", "text").await;
     assert_eq!(resp.status(), 400);
+    f.server.stop().await;
+}
+
+/// Replies inside a post (ticket #58): listed oldest first, delivered live,
+/// kept across a restart, and belonging to their post alone.
+#[tokio::test]
+async fn replies_are_listed_oldest_first_delivered_live_and_kept() {
+    let f = setup("replies").await;
+    let post: ForumPost = create_post(&f.server, &f.owner.token, &f.posts, "Bug", "text")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let replies = format!("{}/{}/messages", f.posts, post.id);
+    let mut ws = connect(&f.server, &f.guest.token).await;
+
+    let resp = create_reply(&f.server, &f.guest.token, &replies, "first reply").await;
+    assert_eq!(resp.status(), 204);
+    // The reply arrives live for the other member without reconnecting.
+    match next_event(&mut ws).await {
+        ServerEvent::PostReplyCreated {
+            server_id,
+            channel_id,
+            post_id,
+            message,
+        } => {
+            assert_eq!(server_id, f.server_id);
+            assert_eq!(channel_id, f.channel.id);
+            assert_eq!(post_id, post.id);
+            assert_eq!(message.content, "first reply");
+            assert_eq!(message.author_id, f.guest.user.id);
+        }
+        other => panic!("expected a reply event, got {other:?}"),
+    }
+    create_reply(&f.server, &f.owner.token, &replies, "second reply").await;
+
+    // The post's own text is the first message of the discussion, then the
+    // replies, oldest first.
+    let page: MessagesResponse = get(&f.server, &f.guest.token, &replies)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 3);
+    assert_eq!(page.messages[0].id, post.message_id);
+    assert_eq!(page.messages[0].content, "text");
+    assert_eq!(page.messages[1].content, "first reply");
+    assert_eq!(page.messages[2].content, "second reply");
+
+    // A reply belongs to its post alone: another post sees none of them.
+    let other: ForumPost = create_post(&f.server, &f.owner.token, &f.posts, "Other", "text")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let other_page: MessagesResponse = get(
+        &f.server,
+        &f.guest.token,
+        &format!("{}/{}/messages", f.posts, other.id),
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(other_page.messages.len(), 1);
+    assert_eq!(other_page.messages[0].id, other.message_id);
+
+    // Still there, oldest first, after a restart.
+    f.server.stop().await;
+    let server = TestServer::start(&f.db_path).await;
+    let page: MessagesResponse = get(&server, &f.guest.token, &replies)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 3);
+    assert_eq!(page.messages[0].id, post.message_id);
+    assert_eq!(page.messages[1].content, "first reply");
+    assert_eq!(page.messages[2].content, "second reply");
+    server.stop().await;
+}
+
+/// Replies are refused like any other message: no View Channel means no
+/// replies at all, and no Post Message, a timeout, AutoMod or an invalid
+/// body means no reply, including by direct API call.
+#[tokio::test]
+async fn replies_are_refused_without_permission_or_against_the_rules() {
+    let f = setup("reply-refuse").await;
+    let post: ForumPost = create_post(&f.server, &f.owner.token, &f.posts, "Bug", "text")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let replies = format!("{}/{}/messages", f.posts, post.id);
+
+    // A timed-out member cannot reply, even with every permission. This runs
+    // before the denials below so the timeout is the specific cause.
+    let timed = register(&f.server, "timed@example.com", "password123").await;
+    invite_and_join(&f.server, &f.owner.token, &timed.token, f.server_id).await;
+    let resp = reqwest::Client::new()
+        .post(f.server.url(&format!(
+            "/api/servers/{}/members/{}/timeout",
+            f.server_id, timed.user.id
+        )))
+        .bearer_auth(&f.owner.token)
+        .json(&TimeoutMemberRequest {
+            duration_secs: 600,
+            reason: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    assert_eq!(
+        create_reply(&f.server, &timed.token, &replies, "hi")
+            .await
+            .status(),
+        403
+    );
+
+    // Without View Channel: nothing is read, posted or received.
+    deny(&f, Permissions::VIEW_CHANNEL).await;
+    let mut ws = connect(&f.server, &f.guest.token).await;
+    assert_eq!(get(&f.server, &f.guest.token, &replies).await.status(), 403);
+    assert_eq!(
+        create_reply(&f.server, &f.guest.token, &replies, "hi")
+            .await
+            .status(),
+        403
+    );
+    // A later event the guest may see arrives first: the reply was not sent.
+    create_channel(
+        &f.server,
+        &f.owner.token,
+        f.server_id,
+        "after",
+        ChannelKind::Text,
+    )
+    .await;
+    assert!(matches!(
+        next_event(&mut ws).await,
+        ServerEvent::ChannelCreated { .. }
+    ));
+
+    // Without Post Message.
+    let other = register(&f.server, "other@example.com", "password123").await;
+    invite_and_join(&f.server, &f.owner.token, &other.token, f.server_id).await;
+    deny(&f, Permissions::POST_MESSAGE).await;
+    assert_eq!(
+        create_reply(&f.server, &other.token, &replies, "hi")
+            .await
+            .status(),
+        403
+    );
+
+    // Invalid bodies and AutoMod are refused for a member who may post.
+    let long = "a".repeat(2001);
+    for content in [" ", long.as_str()] {
+        assert_eq!(
+            create_reply(&f.server, &f.owner.token, &replies, content)
+                .await
+                .status(),
+            400
+        );
+    }
+    let resp = reqwest::Client::new()
+        .post(
+            f.server
+                .url(&format!("/api/servers/{}/automod", f.server_id)),
+        )
+        .bearer_auth(&f.owner.token)
+        .json(&CreateAutoModRuleRequest {
+            kind: carbonis_protocol::AutoModRuleKind::BlockedWord,
+            pattern: Some("badword".into()),
+            max_messages: None,
+            window_secs: None,
+            exempt_role_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    assert_eq!(
+        create_reply(&f.server, &f.owner.token, &replies, "a badword here")
+            .await
+            .status(),
+        403
+    );
+
+    // A post of another channel cannot be replied through.
+    let text = create_channel(
+        &f.server,
+        &f.owner.token,
+        f.server_id,
+        "chat",
+        ChannelKind::Text,
+    )
+    .await;
+    assert_eq!(
+        create_reply(
+            &f.server,
+            &f.owner.token,
+            &format!(
+                "/api/servers/{}/channels/{}/posts/{}/messages",
+                f.server_id, text.id, post.id
+            ),
+            "hi"
+        )
+        .await
+        .status(),
+        400
+    );
     f.server.stop().await;
 }

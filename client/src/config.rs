@@ -15,6 +15,10 @@ pub struct Session {
     pub token: Option<String>,
     /// The signed-in user, kept so the UI can show it before the first fetch.
     pub user: Option<User>,
+    /// Whether microphone noise suppression is applied before audio is sent.
+    /// Kept client-side so it works with any media backend. Defaults to on.
+    #[serde(default = "default_noise_suppression")]
+    pub noise_suppression: bool,
     /// Push-to-talk mode: the microphone is only sent while the bound key is
     /// held. `#[serde(default)]` keeps older session files loadable.
     #[serde(default)]
@@ -60,6 +64,7 @@ impl Session {
             server_url: "http://localhost:8080".to_string(),
             token: None,
             user: None,
+            noise_suppression: default_noise_suppression(),
             voice_ptt_enabled: false,
             voice_ptt_key: String::new(),
         }
@@ -99,6 +104,10 @@ impl VoiceVolumes {
     }
 }
 
+fn default_noise_suppression() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +134,32 @@ mod tests {
         // volumes, so every participant plays at the default.
         let loaded = VoiceVolumes::default();
         assert!(loaded.volumes.is_empty());
+    }
+
+    /// A session file written by an older client has no noise suppression
+    /// field; loading it must not fail and must keep the default (on).
+    #[test]
+    fn older_session_file_defaults_noise_suppression_on() {
+        let json = r#"{"server_url":"http://localhost:8080","token":null,"user":null}"#;
+        let session: Session = serde_json::from_str(json).unwrap();
+        assert!(session.noise_suppression);
+    }
+
+    /// The setting survives a restart: what is saved is what loads back.
+    #[test]
+    fn noise_suppression_round_trips() {
+        for enabled in [true, false] {
+            let session = Session {
+                server_url: "http://localhost:8080".to_string(),
+                token: Some("t".to_string()),
+                user: None,
+                noise_suppression: enabled,
+                voice_ptt_enabled: false,
+                voice_ptt_key: String::new(),
+            };
+            let json = serde_json::to_string(&session).unwrap();
+            let loaded: Session = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.noise_suppression, enabled);
+        }
     }
 }
