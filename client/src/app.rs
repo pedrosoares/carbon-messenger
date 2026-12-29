@@ -544,6 +544,8 @@ impl App {
         }
 
         let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone(), ptt.clone());
+        // Show the persisted noise suppression choice before the first join.
+        voice.init_noise_suppression(session.noise_suppression);
         let (net, evt_rx) = net::spawn(cc.egui_ctx.clone(), session.clone(), handle);
 
         // If we have a stored token, start on the main screen and validate it
@@ -864,7 +866,14 @@ impl App {
                     .as_ref()
                     .map(|u| u.username.clone())
                     .unwrap_or_default();
-                self.voice.join(url, token, name, channel_id, can_publish);
+                self.voice.join(
+                    url,
+                    token,
+                    name,
+                    channel_id,
+                    self.session.noise_suppression,
+                    can_publish,
+                );
             }
             // The live state of a stage channel changed (ticket #11). Update
             // the panel, and if the local user's speaker status changed while
@@ -1796,6 +1805,8 @@ impl App {
                         .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
                 );
             }
+            // The setting can be changed before joining as well; it is kept.
+            self.ui_noise_suppression(ui, state.noise_suppression);
             return;
         };
         let channel_name = self
@@ -1862,6 +1873,11 @@ impl App {
             {
                 self.voice.set_deafened(!state.deafened);
             }
+            // Noise suppression is applied to the user's microphone before it
+            // is sent, so listeners hear the difference right away. The choice
+            // is kept between restarts.
+            let enabled = state.noise_suppression;
+            self.ui_noise_suppression(ui, enabled);
         });
         if ui.small_button("Disconnect").clicked() {
             self.voice.leave();
@@ -2072,6 +2088,27 @@ impl App {
             if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
                 hotkeys.clear();
             }
+        }
+    }
+
+    /// The noise suppression toggle. It is applied to the user's microphone
+    /// before the audio is sent, so listeners hear the difference immediately,
+    /// and the choice is kept between restarts.
+    fn ui_noise_suppression(&mut self, ui: &mut Ui, enabled: bool) {
+        let label = if enabled {
+            "Noise suppression: on"
+        } else {
+            "Noise suppression: off"
+        };
+        if ui
+            .small_button(label)
+            .on_hover_text("Reduce background noise on your microphone")
+            .clicked()
+        {
+            let next = !enabled;
+            self.voice.set_noise_suppression(next);
+            self.session.noise_suppression = next;
+            self.session.save();
         }
     }
 
