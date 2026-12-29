@@ -57,6 +57,36 @@ pub struct VoiceState {
     pub error: Option<String>,
 }
 
+impl VoiceState {
+    /// The panel state while a (re)join is in progress: the previous error is
+    /// cleared, the old channel's participants are gone (a switch to another
+    /// channel must not keep showing them), and the status shows the
+    /// connection attempt.
+    fn begin_join(&mut self) {
+        self.status = VoiceStatus::Connecting;
+        self.error = None;
+        self.participants.clear();
+    }
+
+    /// The panel state after a successful (re)join: the new channel, with the
+    /// user's mute and deafen choices kept across the switch (ticket #52).
+    fn finish_join(&mut self, channel_id: uuid::Uuid, muted: bool, deafened: bool) {
+        self.status = VoiceStatus::Connected;
+        self.channel_id = Some(channel_id);
+        self.muted = muted;
+        self.deafened = deafened;
+    }
+
+    /// The panel state after a failed (re)join: disconnected, with the old
+    /// channel and its participants gone and the error shown (ticket #52).
+    fn fail_join(&mut self, err: String) {
+        self.status = VoiceStatus::Disconnected;
+        self.channel_id = None;
+        self.participants.clear();
+        self.error = Some(format!("Could not connect: {err}"));
+    }
+}
+
 /// Commands from the UI to the voice task.
 pub enum VoiceCommand {
     /// Connect to a voice channel with a token the server issued after
@@ -211,8 +241,15 @@ struct Session {
 /// asks for a new token and rejoins, so the media server enforces the new
 /// publish permission. Re-applying the mute/deafen flags keeps the user's
 /// choice across the reconnect.
+///
+/// `connect` is the step that reaches the media server with the fresh token.
+/// It is a parameter so the rejoin logic (ticket #52: a join while connected
+/// must connect to the new channel, not be thrown away) can be tested without
+/// a media server; production passes [`connect`]. The credentials are owned
+/// strings so the future does not borrow them, which keeps the bound
+/// higher-ranked over the caller's lifetimes.
 #[allow(clippy::too_many_arguments)]
-async fn do_join(
+async fn do_join<C, Fut>(
     session: &mut Option<Session>,
     muted: bool,
     deafened: bool,
@@ -220,15 +257,18 @@ async fn do_join(
     can_publish: bool,
     state: &Arc<Mutex<VoiceState>>,
     ctx: &egui::Context,
-    url: &str,
-    token: &str,
-    display_name: &str,
+    url: String,
+    token: String,
+    display_name: String,
     channel_id: uuid::Uuid,
-) {
+    connect: C,
+) where
+    C: FnOnce(String, String, String, bool) -> Fut,
+    Fut: std::future::Future<Output = Result<Session, String>>,
+{
     {
         let mut s = state.lock().unwrap();
-        s.status = VoiceStatus::Connecting;
-        s.error = None;
+        s.begin_join();
     }
     ctx.request_repaint();
     match connect(url, token, display_name, can_publish).await {
@@ -236,10 +276,7 @@ async fn do_join(
             *session = Some(sess);
             {
                 let mut s = state.lock().unwrap();
-                s.status = VoiceStatus::Connected;
-                s.channel_id = Some(channel_id);
-                s.muted = muted;
-                s.deafened = deafened;
+                s.finish_join(channel_id, muted, deafened);
             }
             ctx.request_repaint();
             // Re-apply the user's flags to the fresh room.
@@ -252,10 +289,7 @@ async fn do_join(
         }
         Err(err) => {
             let mut s = state.lock().unwrap();
-            s.status = VoiceStatus::Disconnected;
-            s.channel_id = None;
-            s.participants.clear();
-            s.error = Some(format!("Could not connect: {err}"));
+            s.fail_join(err);
         }
     }
     ctx.request_repaint();
@@ -302,10 +336,11 @@ async fn run(
                             can_publish,
                             &state,
                             &ctx,
-                            &url,
-                            &token,
-                            &display_name,
+                            url,
+                            token,
+                            display_name,
                             channel_id,
+                            connect,
                         )
                         .await;
                     }
@@ -390,11 +425,14 @@ async fn run(
                                 channel_id,
                                 can_publish,
                             } => {
-                                // Rejoin (e.g. moved between speaker and
-                                // audience in a stage channel): leave the old
-                                // room, then connect with the fresh token the
-                                // server just issued, so the media server
-                                // enforces the new publish permission.
+                                // Rejoin: switching to another voice channel
+                                // with one click (ticket #52), or moving
+                                // between speaker and audience in a stage
+                                // channel. Leave the old room, then connect
+                                // with the fresh token the server just issued,
+                                // so the media server enforces the new publish
+                                // permission. The join is not thrown away: one
+                                // click moves the user to the new channel.
                                 let _ = sess.room.close().await;
                                 session = None;
                                 // Copy the PTT state out first: the borrow
@@ -408,10 +446,11 @@ async fn run(
                                     can_publish,
                                     &state,
                                     &ctx,
-                                    &url,
-                                    &token,
-                                    &display_name,
+                                    url,
+                                    token,
+                                    display_name,
                                     channel_id,
+                                    connect,
                                 )
                                 .await;
                             }
@@ -442,9 +481,9 @@ async fn run(
 /// the publish and fail the entire connection. Such members connect without
 /// publishing anything and simply listen.
 async fn connect(
-    url: &str,
-    token: &str,
-    _display_name: &str,
+    url: String,
+    token: String,
+    _display_name: String,
     can_publish: bool,
 ) -> Result<Session, String> {
     let audio = PlatformAudio::new().map_err(|e| format!("audio device: {e}"))?;
@@ -461,7 +500,7 @@ async fn connect(
         options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
     }
 
-    let (room, events) = Room::connect(url, token, options)
+    let (room, events) = Room::connect(&url, &token, options)
         .await
         .map_err(|e| format!("{e}"))?;
 
@@ -612,4 +651,99 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
     }
     state.participants = participants;
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote(name: &str) -> VoiceParticipant {
+        VoiceParticipant {
+            name: name.to_string(),
+            speaking: false,
+            muted: false,
+            is_self: false,
+        }
+    }
+
+    /// Regression test for ticket #52: a join while already connected must
+    /// connect to the new channel with that command's url and token — the old
+    /// code threw the join away, so a second click was needed. When the new
+    /// connection fails, the user ends up disconnected: the old channel and
+    /// its participants are gone from the panel and the error is shown.
+    #[tokio::test]
+    async fn rejoin_uses_the_new_channel_and_resets_state_on_failure() {
+        let old_channel = uuid::Uuid::new_v4();
+        let new_channel = uuid::Uuid::new_v4();
+        let state = Arc::new(Mutex::new(VoiceState {
+            status: VoiceStatus::Connected,
+            channel_id: Some(old_channel),
+            participants: vec![remote("someone in the old channel")],
+            ..Default::default()
+        }));
+        let ctx = egui::Context::default();
+        let mut session = None;
+        let mut attempted: Option<(String, String)> = None;
+        do_join(
+            &mut session,
+            false,
+            false,
+            PttState::default(),
+            true,
+            &state,
+            &ctx,
+            "wss://new.example".to_string(),
+            "token-for-the-new-channel".to_string(),
+            "me".to_string(),
+            new_channel,
+            |url, token, _display_name, _can_publish| {
+                attempted = Some((url, token));
+                // The old channel's state is reset before the new connection
+                // is attempted: no stale participants, no stale error.
+                let s = state.lock().unwrap();
+                assert_eq!(s.status, VoiceStatus::Connecting);
+                assert!(s.participants.is_empty());
+                assert!(s.error.is_none());
+                std::future::ready(Err("media server refused".to_string()))
+            },
+        )
+        .await;
+
+        // The join was not thrown away: the new channel's credentials were used.
+        assert_eq!(
+            attempted,
+            Some((
+                "wss://new.example".to_string(),
+                "token-for-the-new-channel".to_string()
+            ))
+        );
+        // The failed rejoin leaves the user disconnected, with the old channel
+        // gone and the error shown.
+        let s = state.lock().unwrap();
+        assert_eq!(s.status, VoiceStatus::Disconnected);
+        assert_eq!(s.channel_id, None);
+        assert!(s.participants.is_empty());
+        assert!(s.error.as_deref().unwrap().contains("media server refused"));
+    }
+
+    /// A successful rejoin shows the new channel and keeps the mute and
+    /// deafen choices made in the old one (ticket #52).
+    #[test]
+    fn rejoin_shows_the_new_channel_and_keeps_mute_and_deafen() {
+        let old_channel = uuid::Uuid::new_v4();
+        let new_channel = uuid::Uuid::new_v4();
+        let mut state = VoiceState {
+            status: VoiceStatus::Connected,
+            channel_id: Some(old_channel),
+            muted: true,
+            deafened: true,
+            participants: vec![remote("someone in the old channel")],
+            ..Default::default()
+        };
+        state.finish_join(new_channel, true, true);
+        assert_eq!(state.status, VoiceStatus::Connected);
+        assert_eq!(state.channel_id, Some(new_channel));
+        assert!(state.muted);
+        assert!(state.deafened);
+    }
 }
