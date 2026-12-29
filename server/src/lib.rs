@@ -9,6 +9,7 @@ pub mod commands;
 pub mod error;
 pub mod events;
 pub mod forum;
+pub mod github;
 pub mod onboarding;
 pub mod permissions;
 pub mod routes;
