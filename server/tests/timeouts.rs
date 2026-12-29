@@ -277,7 +277,10 @@ async fn moderator_times_out_member_who_cannot_post() {
             fx.server_id, fx.carol.user.id
         )))
         .bearer_auth(&fx.bob.token)
-        .json(&TimeoutMemberRequest { duration_secs: 60 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 60,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
@@ -344,7 +347,10 @@ async fn timed_out_member_sees_until_when() {
             fx.server_id, fx.carol.user.id
         )))
         .bearer_auth(&fx.bob.token)
-        .json(&TimeoutMemberRequest { duration_secs: 120 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 120,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
@@ -403,7 +409,10 @@ async fn timeout_blocks_reactions_and_removal_restores_posting() {
             fx.server_id, fx.carol.user.id
         )))
         .bearer_auth(&fx.bob.token)
-        .json(&TimeoutMemberRequest { duration_secs: 300 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 300,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
@@ -463,7 +472,10 @@ async fn timeout_expires_and_restores_posting() {
             fx.server_id, fx.carol.user.id
         )))
         .bearer_auth(&fx.bob.token)
-        .json(&TimeoutMemberRequest { duration_secs: 1 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 1,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
@@ -499,7 +511,10 @@ async fn member_without_permission_cannot_time_out() {
             fx.server_id, fx.bob.user.id
         )))
         .bearer_auth(&fx.carol.token)
-        .json(&TimeoutMemberRequest { duration_secs: 60 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 60,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
@@ -557,7 +572,10 @@ async fn member_ranked_lower_cannot_time_out() {
             srv.id, carol.user.id
         )))
         .bearer_auth(&bob.token)
-        .json(&TimeoutMemberRequest { duration_secs: 60 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 60,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
@@ -579,7 +597,10 @@ async fn cannot_time_out_the_owner() {
             fx.server_id, fx.alice.user.id
         )))
         .bearer_auth(&fx.bob.token)
-        .json(&TimeoutMemberRequest { duration_secs: 60 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 60,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
@@ -605,7 +626,10 @@ async fn invalid_duration_is_rejected() {
             fx.server_id, fx.carol.user.id
         )))
         .bearer_auth(&fx.bob.token)
-        .json(&TimeoutMemberRequest { duration_secs: 0 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 0,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();
@@ -620,6 +644,7 @@ async fn invalid_duration_is_rejected() {
         .bearer_auth(&fx.bob.token)
         .json(&TimeoutMemberRequest {
             duration_secs: 29 * 24 * 60 * 60,
+            reason: None,
         })
         .send()
         .await
@@ -645,7 +670,10 @@ async fn timeout_requires_authentication() {
             "/api/servers/{}/members/{}/timeout",
             fx.server_id, fx.carol.user.id
         )))
-        .json(&TimeoutMemberRequest { duration_secs: 60 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 60,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();

@@ -368,7 +368,10 @@ async fn timed_out_member_cannot_get_voice_token() {
             srv.id, bob.user.id
         )))
         .bearer_auth(&alice.token)
-        .json(&TimeoutMemberRequest { duration_secs: 60 })
+        .json(&TimeoutMemberRequest {
+            duration_secs: 60,
+            reason: None,
+        })
         .send()
         .await
         .unwrap();

@@ -5,13 +5,13 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, ChannelOverride,
-    Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite, InvokeCommandRequest,
-    Member, Message, OverrideState, Permissions, ReplyReference, Role, ScheduledEvent, SearchHit,
-    SearchPlace, Server, ServerDetail, ServerEvent, SlashCommand, Thread, UpdateEventRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen, WelcomeSuggestion,
-    CHANNEL_PERMISSION_BITS, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE,
-    PERMISSION_BITS,
+    invite_code_from_input, Attachment, AuditLogEntry, Channel, ChannelFollow, ChannelKind,
+    ChannelOverride, Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite,
+    InvokeCommandRequest, Member, Message, ModerationAction, OverrideState, Permissions,
+    ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
+    ServerEvent, SlashCommand, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
+    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -461,6 +461,16 @@ pub struct App {
     timeout_target: Option<Uuid>,
     /// The duration picked in the timeout dialog, in seconds.
     timeout_duration_secs: i64,
+    /// The member whose timeout is about to be ended early.
+    end_timeout_target: Option<Uuid>,
+    /// The reason typed in either timeout dialog, for the audit log.
+    moderation_reason: String,
+
+    // moderation: audit log
+    /// The loaded entries of the current server's audit log, newest first.
+    audit_entries: Vec<AuditLogEntry>,
+    /// Whether the server has entries older than those loaded.
+    audit_has_more: bool,
 
     // status
     ws_connected: bool,
@@ -569,6 +579,10 @@ impl App {
             confirm_delete_role: None,
             timeout_target: None,
             timeout_duration_secs: DEFAULT_TIMEOUT_SECS,
+            end_timeout_target: None,
+            moderation_reason: String::new(),
+            audit_entries: Vec::new(),
+            audit_has_more: false,
             ws_connected: false,
             toasts: Toasts::default(),
         }
@@ -642,6 +656,24 @@ impl App {
                         }
                     }
                 }
+            }
+            Event::AuditLog {
+                server_id,
+                before,
+                page,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) != Some(server_id) {
+                    return; // stale
+                }
+                match before {
+                    None => self.audit_entries = page.entries,
+                    // Only extend the list the page was asked for.
+                    Some(before) if self.audit_entries.last().map(|e| e.id) == Some(before) => {
+                        self.audit_entries.extend(page.entries);
+                    }
+                    Some(_) => return,
+                }
+                self.audit_has_more = page.has_more;
             }
             // The stored overrides of the channel whose settings are open
             // (ticket #43): build or refresh the editor.
@@ -900,6 +932,19 @@ impl App {
     }
 
     fn handle_live(&mut self, event: ServerEvent) {
+        // A moderation action adds to the audit log: refresh it when shown.
+        if let ServerEvent::MemberTimedOut { server_id, .. }
+        | ServerEvent::MemberTimeoutRemoved { server_id, .. }
+        | ServerEvent::MemberBanned { server_id, .. }
+        | ServerEvent::MemberUnbanned { server_id, .. } = &event
+        {
+            if self.view == MainView::Settings
+                && self.current_server.as_ref().map(|s| s.id) == Some(*server_id)
+                && self.can_view_audit_log()
+            {
+                self.load_audit_log(None);
+            }
+        }
         match event {
             ServerEvent::MessageCreated {
                 server_id,
@@ -1713,6 +1758,19 @@ impl App {
         self.my_permissions().implies(Permissions::MANAGE_SERVER)
     }
 
+    fn can_view_audit_log(&self) -> bool {
+        self.my_permissions().implies(Permissions::VIEW_AUDIT_LOG)
+    }
+
+    fn load_audit_log(&self, before: Option<i64>) {
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadAuditLog {
+                server_id: server.id,
+                before,
+            });
+        }
+    }
+
     /// Whether the caller may time out `member`.
     ///
     /// Mirrors the server's rule: the caller needs the timeout permission and
@@ -1947,6 +2005,11 @@ impl App {
             } else {
                 String::new()
             };
+        }
+        self.audit_entries.clear();
+        self.audit_has_more = false;
+        if self.can_view_audit_log() {
+            self.load_audit_log(None);
         }
     }
 
@@ -2634,10 +2697,12 @@ impl App {
                     }
                 }
 
-                // Server settings (verification level). Only shown when the caller
-                // holds MANAGE_SERVER, so the screen never offers an action the
-                // server would refuse.
-                if self.current_server.is_some() && self.can_manage_server() {
+                // Server settings (verification level and audit log). Only shown
+                // when the caller may use one of them, so the screen never offers
+                // something the server would refuse.
+                if self.current_server.is_some()
+                    && (self.can_manage_server() || self.can_view_audit_log())
+                {
                     ui.add_space(12.0);
                     ui.separator();
                     ui.add_space(6.0);
@@ -2797,15 +2862,9 @@ impl App {
 
         // Apply the moderation action chosen above.
         if let Some((user_id, timed_out)) = action {
+            self.moderation_reason.clear();
             if timed_out {
-                self.net.send(Command::RemoveTimeout {
-                    server_id: self
-                        .current_server
-                        .as_ref()
-                        .map(|s| s.id)
-                        .unwrap_or_default(),
-                    user_id,
-                });
+                self.end_timeout_target = Some(user_id);
             } else {
                 self.timeout_target = Some(user_id);
                 self.timeout_duration_secs = DEFAULT_TIMEOUT_SECS;
@@ -4083,17 +4142,18 @@ impl App {
 
     // -- server settings --------------------------------------------------
 
-    /// The server-settings screen: the verification level new members must
-    /// meet before they may post. Only the owner (or a member holding
-    /// MANAGE_SERVER) may change it, and the screen gates that so the 403 the
-    /// server returns stays out of the interface.
+    /// The server-settings screen: the verification level (owner or
+    /// MANAGE_SERVER) and the audit log (View Audit Log). Each section is
+    /// gated so the 403 the server returns stays out of the interface.
     fn ui_server_settings(&mut self, ui: &mut Ui) {
         let Some(server) = self.current_server.clone() else {
             self.back_to_chat();
             return;
         };
-        // The caller may have lost MANAGE_SERVER through a live change.
-        if !self.can_manage_server() {
+        // The caller may have lost their permissions through a live change.
+        let can_manage = self.can_manage_server();
+        let can_audit = self.can_view_audit_log();
+        if !can_manage && !can_audit {
             self.back_to_chat();
             return;
         }
@@ -4111,11 +4171,21 @@ impl App {
         ui.add_space(6.0);
 
         scroll_area(ui.ctx()).show(ui, |ui| {
-            self.ui_verification_settings(ui, &server);
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(6.0);
-            self.ui_welcome_settings(ui, &server);
+            if can_manage {
+                self.ui_verification_settings(ui, &server);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(6.0);
+                self.ui_welcome_settings(ui, &server);
+            }
+            if can_audit {
+                if can_manage {
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                self.ui_audit_log(ui);
+            }
         });
     }
 
@@ -4200,6 +4270,46 @@ impl App {
                     duration_secs,
                 });
                 self.toasts.add(Toast::new("Verification level updated."));
+            }
+        }
+    }
+
+    /// The moderation actions taken on the server, newest first.
+    fn ui_audit_log(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Audit log").heading().size(16.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Refresh")).clicked() {
+                self.load_audit_log(None);
+            }
+        });
+        if self.audit_entries.is_empty() {
+            ui.label(RichText::new("No moderation actions recorded.").weak());
+        }
+        for entry in &self.audit_entries {
+            ui.add_space(6.0);
+            let action = match entry.action {
+                ModerationAction::Timeout => "timed out",
+                ModerationAction::TimeoutRemoval => "ended the timeout of",
+                ModerationAction::Ban => "banned",
+                ModerationAction::Unban => "unbanned",
+            };
+            let line = format!("{} {action} {}", entry.actor_name, entry.target_name);
+            ui.add(egui::Label::new(RichText::new(line)).wrap());
+            ui.label(
+                RichText::new(format_local_time(entry.created_at))
+                    .small()
+                    .weak(),
+            );
+            if let Some(reason) = &entry.reason {
+                let reason = RichText::new(format!("Reason: {reason}")).small();
+                ui.add(egui::Label::new(reason).wrap());
+            }
+        }
+        if self.audit_has_more {
+            ui.add_space(6.0);
+            if ui.add(Button::text("Load older entries")).clicked() {
+                self.load_audit_log(self.audit_entries.last().map(|e| e.id));
             }
         }
     }
@@ -4772,6 +4882,8 @@ impl App {
                             .small()
                             .weak(),
                     );
+                    ui.add_space(8.0);
+                    reason_field(ui, &mut self.moderation_reason);
                 });
             // Only close on an answer: `chosen` is `None` on every frame the
             // dialog is simply still open.
@@ -4783,11 +4895,40 @@ impl App {
                         server_id: server.id,
                         user_id: target,
                         duration_secs: self.timeout_duration_secs,
+                        reason: typed_reason(&self.moderation_reason),
                     });
                 }
                 self.timeout_target = None;
             } else if !open {
                 self.timeout_target = None;
+            }
+        }
+
+        // Ending a timeout early.
+        if let Some(target) = self.end_timeout_target {
+            let name = self
+                .members
+                .iter()
+                .find(|m| m.user_id == target)
+                .map(|m| m.username.clone())
+                .unwrap_or_else(|| "this member".into());
+            let mut open = true;
+            let chosen = Dialog::new(&mut open, format!("End the timeout of {name}"))
+                .message("They can post, react and speak again at once.")
+                .action("End timeout", ())
+                .cancel("Never mind")
+                .show_with(ui, |ui| reason_field(ui, &mut self.moderation_reason));
+            if chosen.is_some() {
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::RemoveTimeout {
+                        server_id: server.id,
+                        user_id: target,
+                        reason: typed_reason(&self.moderation_reason),
+                    });
+                }
+                self.end_timeout_target = None;
+            } else if !open {
+                self.end_timeout_target = None;
             }
         }
 
@@ -5522,6 +5663,16 @@ fn initials(name: &str) -> String {
         out.push('?');
     }
     out
+}
+
+/// The optional reason field of the moderation dialogs.
+fn reason_field(ui: &mut Ui, reason: &mut String) {
+    ui.add(TextField::new(reason, "Reason").hint("optional, shown in the audit log"));
+}
+
+/// The reason as sent to the server: none when the field was left blank.
+fn typed_reason(reason: &str) -> Option<String> {
+    Some(reason.trim().to_string()).filter(|r| !r.is_empty())
 }
 
 /// Format a duration in seconds the way the timeout dialog shows it.
