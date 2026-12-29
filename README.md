@@ -103,8 +103,9 @@ is needed (NFR-4).
 
 ```sh
 cp .env.example .env
-# fill in the LiveKit key/secret pair; generate one with:
-docker compose run --rm livekit generate-keys
+# Generate a LiveKit key/secret pair and paste it into .env:
+openssl rand -hex 8    # API key
+openssl rand -hex 16   # API secret (32 characters)
 
 docker compose up -d --build
 ```

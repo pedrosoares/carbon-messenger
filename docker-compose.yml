@@ -28,9 +28,13 @@ services:
       # (see README "TLS").
       CARBONIS_VOICE_URL: ${CARBONIS_VOICE_URL:-ws://localhost:7880}
       # Shared with the livekit service below; both come from .env, so no
-      # secret is stored in this file or baked into an image.
-      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set LIVEKIT_API_KEY in .env (see .env.example)}
-      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set LIVEKIT_API_SECRET in .env (see .env.example)}
+      # secret is stored in this file or baked into an image. The ":-"
+      # defaults let compose interpolate before the keys exist (e.g. for
+      # `docker compose config`); with an empty pair the livekit service
+      # rejects every token at runtime — generate the pair first (README
+      # "Quick start").
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
       RUST_LOG: ${RUST_LOG:-carbonis_server=info}
     ports:
       # HTTP API + WebSocket. In production put a TLS reverse proxy in front
@@ -50,7 +54,7 @@ services:
       # environment variables inside its config file, so the keys are passed
       # this way instead of in deploy/livekit.yaml. The format must be
       # "key: secret", space included.
-      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-}: ${LIVEKIT_API_SECRET:-}"
     volumes:
       - ./deploy/livekit.yaml:/etc/livekit/livekit.yaml:ro
     ports:
