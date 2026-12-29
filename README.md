@@ -67,6 +67,10 @@ Configuration (environment variables):
 | ----------------- | --------------- | -------------------------------- |
 | `CARBONIS_LISTEN` | `0.0.0.0:8080`  | Address the server binds to      |
 | `CARBONIS_DB`     | `carbonis.db`   | Path to the SQLite database file |
+| `CARBONIS_STORAGE_DIR` | `uploads` | Directory for uploaded files |
+| `CARBONIS_MAX_UPLOAD_BYTES` | `10485760` | Upload size limit |
+| `CARBONIS_VOICE_URL` | `ws://localhost:7880` | URL clients use to reach the voice media server |
+| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | — | Voice token signing key pair |
 
 Example:
 
@@ -87,6 +91,103 @@ On the sign-in screen, point **Server address** at your server (for example
 `http://localhost:8080`), then register or sign in. The session (server URL +
 token) is stored in the per-user config directory, so restarting the app keeps
 you signed in.
+
+## Self-hosted deployment
+
+The server, its SQLite database and the uploaded files run as containers on
+any Linux host with Docker and Docker Compose. Voice and video run on a
+self-hosted LiveKit media server, also a container — no third-party account
+is needed (NFR-4).
+
+### Quick start
+
+```sh
+cp .env.example .env
+# Generate a LiveKit key/secret pair and paste it into .env:
+openssl rand -hex 8    # API key
+openssl rand -hex 16   # API secret (32 characters)
+
+docker compose up -d --build
+```
+
+This starts two services:
+
+- **carbonis** — the HTTP API and WebSocket server, on port 8080.
+- **livekit** — the self-hosted voice/video media server, on ports 7880
+  (signaling), 7881 (ICE/TCP) and 50800/udp (media).
+
+All persistent state lives in the `carbonis-data` volume: the SQLite database
+(`/data/carbonis.db`) and the uploaded files (`/data/uploads`). The volume
+survives restarting and upgrading the containers; the server applies pending
+database migrations on start, so upgrading is just:
+
+```sh
+git pull
+docker compose up -d --build
+```
+
+Point the desktop client at the host with **Server address**
+`http://<host>:8080` and it can sign up, chat and join voice channels.
+
+### Configuration
+
+Everything is configured with environment variables; there are no secrets in
+the repository or baked into the images. `.env` (gitignored) feeds the compose
+file; the server itself reads the variables in the table under **Run → Server**
+above. The compose file maps the defaults to the container paths
+(`CARBONIS_DB=/data/carbonis.db`, `CARBONIS_STORAGE_DIR=/data/uploads`) and
+passes the LiveKit pair to both services from `.env`. The compose file also
+accepts `CARBONIS_PORT`, `LIVEKIT_WS_PORT`, `LIVEKIT_TCP_PORT` and
+`LIVEKIT_UDP_PORT` to change the published host ports.
+
+### Voice and video backends (NFR-4)
+
+The server picks the voice media backend from configuration only — no code
+changes and no client rebuilds are needed to switch:
+
+- **Self-hosted LiveKit** (default, bundled in the compose stack): the client
+  connects to `CARBONIS_VOICE_URL` with a token the server signs with
+  `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`. Needs no third-party account.
+- **Cloudflare Realtime**: set `CARBONIS_VOICE_URL` to the Cloudflare
+  endpoint and the Cloudflare credentials instead (see ticket #10 for the
+  Cloudflare backend). Clients keep talking to the URL they were given.
+
+### TLS
+
+The server speaks plain HTTP; terminate TLS in a reverse proxy in front of it
+(Caddy, nginx, Traefik, ...). Two things to keep in sync:
+
+1. Proxy `http://<host>:8080` (or the `CARBONIS_PORT` you publish) and serve
+   it as `https://chat.example.com`. Clients then use `https://chat.example.com`
+   as the server address.
+2. Serve the LiveKit signaling port (7880) through the same proxy as
+   `wss://voice.example.com`, and set `CARBONIS_VOICE_URL=wss://voice.example.com`
+   so clients get the secure URL in their voice tokens. WebSocket upgrade
+   headers must be forwarded (both Caddy and nginx do this for a plain
+   reverse-proxy entry).
+
+For a LAN-only install without TLS, leave the defaults and use
+`http://<host>:8080` / `ws://<host>:7880`.
+
+### Backup and restore
+
+`scripts/backup.sh` takes a consistent snapshot of the database (SQLite online
+backup, safe while the server runs) and of the uploaded files:
+
+```sh
+./scripts/backup.sh            # writes ./backups/carbonis-<stamp>.db and uploads-<stamp>.tgz
+```
+
+Copies are also kept in the `carbonis-data` volume under `/data/backups`.
+
+To restore (the server is stopped while the files are replaced):
+
+```sh
+./scripts/restore.sh backups/carbonis-<stamp>.db backups/uploads-<stamp>.tgz
+```
+
+Pass only the `.db` file to restore just the database. After a restore, logins,
+messages and attachments from the backup are back exactly as they were.
 
 ## Developer API (bots)
 
@@ -328,6 +429,25 @@ webhooks and announcement follows cannot target a forum.
 | GET | `/api/servers/{id}/channels/{channel_id}/posts/{post_id}` | Read one post |
 
 `server/tests/forum.rs` covers them.
+
+## Moderation audit log
+
+Every timeout, early timeout removal, ban and unban is recorded with who did
+it, to whom, when and the reason if one was given. The owner and roles holding
+**View Audit Log** read it under Server Settings. Moderating permissions alone
+do not grant it.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/servers/{id}/audit-log` | The newest 50 entries; `?before=<entry id>` for older ones |
+
+The timeout request takes an optional `"reason"` (up to 512 characters). Ending
+a timeout, banning and unbanning take the same as an optional JSON body,
+`{"reason": "..."}`.
+
+New moderation features add their entries with `audit::record` in
+`server/src/audit.rs`, inside the transaction of the action.
+`server/tests/audit.rs` covers the log.
 
 ## Welcome screen
 

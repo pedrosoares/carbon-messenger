@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use livekit::prelude::*;
 use livekit::webrtc::stats::RtcStats;
 use livekit::PlatformAudio;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// How often the audio levels are read to decide who is speaking.
 const LEVEL_POLL: Duration = Duration::from_millis(150);
@@ -60,16 +60,78 @@ pub struct VoiceState {
 /// Commands from the UI to the voice task.
 pub enum VoiceCommand {
     /// Connect to a voice channel with a token the server issued after
-    /// checking join permission.
+    /// checking join permission. `can_publish` comes from the server's token
+    /// response: when false (a stage audience member) the microphone is not
+    /// published at all, because the media server would reject the publish
+    /// and fail the whole connection.
     Join {
         url: String,
         token: String,
         display_name: String,
         channel_id: uuid::Uuid,
+        can_publish: bool,
     },
     Leave,
     SetMuted(bool),
     SetDeafened(bool),
+}
+
+/// The push-to-talk state, shared between the settings UI, the global-hotkey
+/// listener and the voice task (ticket #26).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PttState {
+    /// Push-to-talk mode is on: the microphone is only sent while the bound
+    /// key is held.
+    pub enabled: bool,
+    /// The bound key is currently held down.
+    pub pressed: bool,
+}
+
+/// The handle the settings UI and the global-hotkey listener hold. Cloning is
+/// cheap; it is a sender for the shared [`PttState`].
+#[derive(Clone)]
+pub struct PttControl {
+    tx: watch::Sender<PttState>,
+}
+
+impl PttControl {
+    pub fn new() -> Self {
+        Self {
+            tx: watch::channel(PttState::default()).0,
+        }
+    }
+
+    /// Turns push-to-talk mode on or off. Turning it off also releases the
+    /// key, so the microphone cannot stay muted-open by a stuck press.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.tx.send_modify(|s| {
+            s.enabled = enabled;
+            if !enabled {
+                s.pressed = false;
+            }
+        });
+    }
+
+    /// Records that the bound key is held (or released).
+    pub fn set_pressed(&self, pressed: bool) {
+        self.tx.send_modify(|s| s.pressed = pressed);
+    }
+
+    /// A snapshot of the current state.
+    pub fn state(&self) -> PttState {
+        *self.tx.borrow()
+    }
+
+    /// A receiver for the voice task to follow changes.
+    pub fn subscribe(&self) -> watch::Receiver<PttState> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for PttControl {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The handle the UI holds. Cloning is cheap; the task lives for the app's
@@ -86,11 +148,11 @@ impl VoiceManager {
     /// `ctx` is used to wake the UI whenever the voice state changes, so the
     /// panel updates without the user moving or clicking (as `net::spawn`
     /// does for chat events).
-    pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context) -> Self {
+    pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context, ptt: PttControl) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(VoiceState::default()));
         let task_state = Arc::clone(&state);
-        handle.spawn(async move { run(&mut rx, task_state, ctx).await });
+        handle.spawn(async move { run(&mut rx, task_state, ctx, ptt).await });
         Self { tx, state }
     }
 
@@ -99,12 +161,20 @@ impl VoiceManager {
         self.state.lock().unwrap().clone()
     }
 
-    pub fn join(&self, url: String, token: String, display_name: String, channel_id: uuid::Uuid) {
+    pub fn join(
+        &self,
+        url: String,
+        token: String,
+        display_name: String,
+        channel_id: uuid::Uuid,
+        can_publish: bool,
+    ) {
         let _ = self.tx.send(VoiceCommand::Join {
             url,
             token,
             display_name,
             channel_id,
+            can_publish,
         });
     }
 
@@ -146,6 +216,8 @@ async fn do_join(
     session: &mut Option<Session>,
     muted: bool,
     deafened: bool,
+    ptt: PttState,
+    can_publish: bool,
     state: &Arc<Mutex<VoiceState>>,
     ctx: &egui::Context,
     url: &str,
@@ -159,7 +231,7 @@ async fn do_join(
         s.error = None;
     }
     ctx.request_repaint();
-    match connect(url, token, display_name).await {
+    match connect(url, token, display_name, can_publish).await {
         Ok(sess) => {
             *session = Some(sess);
             {
@@ -172,7 +244,7 @@ async fn do_join(
             ctx.request_repaint();
             // Re-apply the user's flags to the fresh room.
             if let Some(sess) = session.as_mut() {
-                apply_mute(&sess.room, muted);
+                apply_mute(sess, muted, ptt);
                 apply_deafen(&sess.room, deafened);
                 refresh_participants(sess, state);
                 ctx.request_repaint();
@@ -193,11 +265,15 @@ async fn run(
     rx: &mut mpsc::UnboundedReceiver<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
     ctx: egui::Context,
+    ptt: PttControl,
 ) {
     let mut session: Option<Session> = None;
     // Mute/deafen flags survive a reconnect so the user's choice is kept.
     let mut muted = false;
     let mut deafened = false;
+    // Push-to-talk changes arrive on their own channel; the microphone follows
+    // them while connected.
+    let mut ptt_rx = ptt.subscribe();
 
     loop {
         match session.as_mut() {
@@ -213,11 +289,17 @@ async fn run(
                         token,
                         display_name,
                         channel_id,
+                        can_publish,
                     } => {
+                        // Copy the PTT state out first: the borrow guard must
+                        // not live across the await below.
+                        let ptt = *ptt_rx.borrow();
                         do_join(
                             &mut session,
                             muted,
                             deafened,
+                            ptt,
+                            can_publish,
                             &state,
                             &ctx,
                             &url,
@@ -274,6 +356,12 @@ async fn run(
                             ctx.request_repaint();
                         }
                     }
+                    // Push-to-talk: the microphone follows the held key.
+                    _ = ptt_rx.changed() => {
+                        let ptt = *ptt_rx.borrow_and_update();
+                        apply_mute(sess, muted, ptt);
+                        ctx.request_repaint();
+                    }
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else { break };
                         match cmd {
@@ -287,7 +375,7 @@ async fn run(
                             }
                             VoiceCommand::SetMuted(m) => {
                                 muted = m;
-                                apply_mute(&sess.room, m);
+                                apply_mute(sess, m, *ptt_rx.borrow());
                                 state.lock().unwrap().muted = m;
                             }
                             VoiceCommand::SetDeafened(d) => {
@@ -300,6 +388,7 @@ async fn run(
                                 token,
                                 display_name,
                                 channel_id,
+                                can_publish,
                             } => {
                                 // Rejoin (e.g. moved between speaker and
                                 // audience in a stage channel): leave the old
@@ -308,10 +397,15 @@ async fn run(
                                 // enforces the new publish permission.
                                 let _ = sess.room.close().await;
                                 session = None;
+                                // Copy the PTT state out first: the borrow
+                                // guard must not live across the await below.
+                                let ptt = *ptt_rx.borrow();
                                 do_join(
                                     &mut session,
                                     muted,
                                     deafened,
+                                    ptt,
+                                    can_publish,
                                     &state,
                                     &ctx,
                                     &url,
@@ -335,23 +429,37 @@ async fn run(
     }
 }
 
-/// Connects to the media server and publishes the microphone.
+/// Connects to the media server, publishing the microphone only when the
+/// token allows it.
 ///
 /// The display name travels in the token's `name` claim, which the media
 /// server applies at join; no metadata update is needed (and the token does
 /// not grant one).
-async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session, String> {
+///
+/// `can_publish` is the server's verdict on whether this member may send
+/// audio (ticket #11): a stage audience member holds a listen-only token,
+/// and publishing the microphone with it would make the media server reject
+/// the publish and fail the entire connection. Such members connect without
+/// publishing anything and simply listen.
+async fn connect(
+    url: &str,
+    token: &str,
+    _display_name: &str,
+    can_publish: bool,
+) -> Result<Session, String> {
     let audio = PlatformAudio::new().map_err(|e| format!("audio device: {e}"))?;
-    let mic = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
 
     let mut options = RoomOptions::default();
-    // The media server only detects active speakers on tracks marked as a
-    // microphone; without the source nobody is ever shown as speaking.
-    let publish = TrackPublishOptions {
-        source: TrackSource::Microphone,
-        ..Default::default()
-    };
-    options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
+    if can_publish {
+        let mic = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
+        // The media server only detects active speakers on tracks marked as a
+        // microphone; without the source nobody is ever shown as speaking.
+        let publish = TrackPublishOptions {
+            source: TrackSource::Microphone,
+            ..Default::default()
+        };
+        options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
+    }
 
     let (room, events) = Room::connect(url, token, options)
         .await
@@ -366,12 +474,16 @@ async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session,
     })
 }
 
-/// Mutes or unmutes the local microphone track.
-fn apply_mute(room: &Room, muted: bool) {
-    let local = room.local_participant();
+/// Applies the effective local mute to the microphone track.
+///
+/// The microphone is muted when the user muted manually, or when push-to-talk
+/// is on and the bound key is not held (ticket #26).
+fn apply_mute(sess: &mut Session, manual_muted: bool, ptt: PttState) {
+    let mute = manual_muted || (ptt.enabled && !ptt.pressed);
+    let local = sess.room.local_participant();
     for publication in local.track_publications().values() {
         if publication.kind() == TrackKind::Audio {
-            if muted {
+            if mute {
                 publication.mute();
             } else {
                 publication.unmute();
