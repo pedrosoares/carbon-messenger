@@ -22,8 +22,9 @@ use uuid::Uuid;
 
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
+use crate::ptt::{self, PttHotkeys};
 use crate::slash;
-use crate::voice::{VoiceManager, VoiceStatus};
+use crate::voice::{PttControl, VoiceManager, VoiceStatus};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -475,6 +476,20 @@ pub struct App {
     // status
     ws_connected: bool,
     toasts: Toasts<()>,
+
+    // push-to-talk (ticket #26)
+    /// The push-to-talk state shared with the voice task and the global-hotkey
+    /// listener.
+    ptt: PttControl,
+    /// The system-wide hotkey registration, when the platform allows it.
+    ptt_hotkeys: Option<PttHotkeys>,
+    /// Why the global hotkey could not be registered, shown in the voice
+    /// settings dialog.
+    ptt_error: Option<String>,
+    /// The voice settings dialog is open.
+    voice_settings_open: bool,
+    /// The dialog is waiting for the next key press to bind.
+    ptt_capturing: bool,
 }
 
 impl App {
@@ -487,7 +502,39 @@ impl App {
 
         let session = Session::load();
         let server_url = session.server_url.clone();
-        let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone());
+
+        // Push-to-talk (ticket #26): restore the stored mode and key, then
+        // register the key system-wide so it works while the app is not
+        // focused. On Wayland the registration fails; the UI says so.
+        let ptt = PttControl::new();
+        ptt.set_enabled(session.voice_ptt_enabled);
+        let mut ptt_hotkeys = None;
+        let mut ptt_error = None;
+        match PttHotkeys::new() {
+            Ok(mut hotkeys) => {
+                ptt::spawn_event_loop(ptt.clone(), hotkeys.current_id());
+                if !session.voice_ptt_key.is_empty() {
+                    match session
+                        .voice_ptt_key
+                        .parse::<global_hotkey::hotkey::HotKey>()
+                    {
+                        Ok(hotkey) => {
+                            if let Err(e) = hotkeys.set_key(hotkey) {
+                                ptt_error = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            ptt_error =
+                                Some("The stored push-to-talk key is not valid.".to_string());
+                        }
+                    }
+                }
+                ptt_hotkeys = Some(hotkeys);
+            }
+            Err(e) => ptt_error = Some(e),
+        }
+
+        let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone(), ptt.clone());
         let (net, evt_rx) = net::spawn(cc.egui_ctx.clone(), session.clone(), handle);
 
         // If we have a stored token, start on the main screen and validate it
@@ -585,6 +632,11 @@ impl App {
             audit_has_more: false,
             ws_connected: false,
             toasts: Toasts::default(),
+            ptt,
+            ptt_hotkeys,
+            ptt_error,
+            voice_settings_open: false,
+            ptt_capturing: false,
         }
     }
 
@@ -1652,6 +1704,213 @@ impl App {
         if ui.small_button("Disconnect").clicked() {
             self.voice.leave();
         }
+
+        // Push-to-talk hint (ticket #26): tell the user the key is live while
+        // the mode is on, so they know the microphone is gated by the key.
+        if self.ptt.state().enabled {
+            let key_label = if self.session.voice_ptt_key.is_empty() {
+                "no key bound".to_string()
+            } else {
+                ptt::format_hotkey(&self.session.voice_ptt_key)
+            };
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Push-to-talk: hold {key_label} to talk"))
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    /// Handles push-to-talk input (ticket #26).
+    ///
+    /// Two jobs:
+    /// - While the voice settings dialog is capturing a key, bind the next key
+    ///   press to it.
+    /// - When the system does not allow global hotkeys (Wayland), fall back to
+    ///   watching the app's own key events, so push-to-talk still works while
+    ///   the window is focused.
+    fn handle_ptt_input(&mut self, ctx: &egui::Context) {
+        // Collect this frame's key events once.
+        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        if self.ptt_capturing {
+            for event in &events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if *key == egui::Key::Escape {
+                        // Escape cancels the capture.
+                        self.ptt_capturing = false;
+                        return;
+                    }
+                    if ptt::is_modifier_key(*key) {
+                        // A bare modifier cannot be the key; wait for a real
+                        // key press (its modifiers are picked up below).
+                        continue;
+                    }
+                    let Some(code) = ptt::egui_key_to_code(*key) else {
+                        self.toasts
+                            .add(Toast::new("That key cannot be used for push-to-talk."));
+                        continue;
+                    };
+                    let hotkey =
+                        global_hotkey::hotkey::HotKey::new(ptt::egui_modifiers(*modifiers), code);
+                    // Register system-wide when the platform allows it.
+                    let mut registered = true;
+                    if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
+                        match hotkeys.set_key(hotkey) {
+                            Ok(()) => self.ptt_error = None,
+                            Err(e) => {
+                                self.ptt_error = Some(e);
+                                registered = false;
+                            }
+                        }
+                    }
+                    if registered {
+                        self.session.voice_ptt_key = hotkey.to_string();
+                        self.session.save();
+                    }
+                    self.ptt_capturing = false;
+                    return;
+                }
+            }
+            return;
+        }
+
+        // Fallback for platforms without global hotkeys (Wayland): watch the
+        // app's own key events while push-to-talk is on.
+        if self.ptt_hotkeys.is_some() || !self.ptt.state().enabled {
+            return;
+        }
+        let Ok(bound) = self
+            .session
+            .voice_ptt_key
+            .parse::<global_hotkey::hotkey::HotKey>()
+        else {
+            return;
+        };
+        for event in &events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+            {
+                let physical = physical_key.unwrap_or(*key);
+                if ptt::egui_key_to_code(physical) == Some(bound.key)
+                    && ptt::egui_modifiers(*modifiers).unwrap_or_default() == bound.mods
+                {
+                    self.ptt.set_pressed(*pressed);
+                }
+            }
+        }
+    }
+
+    /// The voice settings dialog (ticket #26): push-to-talk mode and its key.
+    fn ui_voice_settings(&mut self, ui: &mut Ui) {
+        let mut open = self.voice_settings_open;
+        let mut set_enabled = None;
+        let mut start_capture = false;
+        let mut clear_key = false;
+        let answer = Dialog::new(&mut open, "Voice settings")
+            .action("Done", ())
+            .show_with(ui, |ui| {
+                ui.add_space(4.0);
+
+                // Push-to-talk mode toggle.
+                let mut enabled = self.session.voice_ptt_enabled;
+                if ui
+                    .add(Checkbox::new(
+                        &mut enabled,
+                        "Push-to-talk (send my microphone only while the key is held)",
+                    ))
+                    .changed()
+                {
+                    set_enabled = Some(enabled);
+                }
+
+                ui.add_space(8.0);
+
+                // The bound key.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Push-to-talk key:").strong());
+                    let key_label = if self.session.voice_ptt_key.is_empty() {
+                        "Not set".to_string()
+                    } else {
+                        ptt::format_hotkey(&self.session.voice_ptt_key)
+                    };
+                    ui.label(RichText::new(key_label).monospace());
+                    let capture_label = if self.ptt_capturing {
+                        "Press a key… (Esc cancels)"
+                    } else {
+                        "Change key"
+                    };
+                    if ui.add(Button::tonal(capture_label)).clicked() {
+                        start_capture = true;
+                    }
+                    if !self.session.voice_ptt_key.is_empty()
+                        && ui
+                            .add(Button::text("Clear"))
+                            .on_hover_text("Remove the push-to-talk key")
+                            .clicked()
+                    {
+                        clear_key = true;
+                    }
+                });
+
+                // Platform note: global hotkeys may not be available under
+                // some Wayland compositors. Say so where that is the case.
+                if self.ptt_hotkeys.is_none() {
+                    ui.add_space(8.0);
+                    let note = if ptt::is_wayland() {
+                        "This session runs under Wayland, which does not allow global hotkeys. \
+                         Push-to-talk only works while the Carbonis window is focused."
+                    } else {
+                        "The system does not allow global hotkeys here, so push-to-talk only \
+                         works while the Carbonis window is focused."
+                    };
+                    ui.colored_label(Color32::from_rgb(0xF2, 0xB8, 0xB5), note);
+                } else if let Some(err) = &self.ptt_error {
+                    ui.add_space(8.0);
+                    ui.colored_label(Color32::from_rgb(0xF2, 0xB8, 0xB5), err);
+                }
+            });
+        if answer.is_some() || !open {
+            self.voice_settings_open = false;
+            self.ptt_capturing = false;
+        }
+
+        if let Some(enabled) = set_enabled {
+            self.session.voice_ptt_enabled = enabled;
+            self.session.save();
+            self.ptt.set_enabled(enabled);
+            // With no key bound, turning the mode on would mute the
+            // microphone forever; say so.
+            if enabled && self.session.voice_ptt_key.is_empty() {
+                self.toasts.add(Toast::new(
+                    "Set a push-to-talk key below, or your microphone stays muted.",
+                ));
+            }
+        }
+        if start_capture {
+            self.ptt_capturing = true;
+        }
+        if clear_key {
+            self.session.voice_ptt_key.clear();
+            self.session.save();
+            if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
+                hotkeys.clear();
+            }
+        }
     }
 
     /// Open the follow dialog for the announcement channel currently open,
@@ -2360,6 +2619,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.handle_ptt_input(ui.ctx());
 
         // When a timeout expires while the app sits idle, repaint at that
         // moment so the notices and the member list marker clear without any
@@ -2726,8 +2986,16 @@ impl App {
                 avatar_circle(ui, &user.username, 28.0, BRAND, BRAND_ON);
                 ui.label(RichText::new(&user.username).strong());
             }
-            // Push the sign-out button to the right edge.
-            ui.add_space((ui.available_width() - 40.0).max(0.0));
+            // Push the buttons to the right edge.
+            ui.add_space((ui.available_width() - 80.0).max(0.0));
+            // Voice settings (ticket #26): push-to-talk mode and its key.
+            if ui
+                .add(IconButton::new(icon::SETTINGS, "Voice settings"))
+                .on_hover_text("Voice settings")
+                .clicked()
+            {
+                self.voice_settings_open = true;
+            }
             if ui.add(IconButton::new(icon::LOGOUT, "Sign out")).clicked() {
                 self.net.send(Command::Logout);
             }
@@ -4746,6 +5014,11 @@ impl App {
 
     fn ui_dialogs(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+
+        // Voice settings (ticket #26): push-to-talk mode and its key.
+        if self.voice_settings_open {
+            self.ui_voice_settings(ui);
+        }
 
         // The welcome screen of a server just joined.
         if let Some(screen) = self.welcome.clone().filter(|w| w.show) {

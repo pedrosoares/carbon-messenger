@@ -14,6 +14,14 @@ pub struct Session {
     pub token: Option<String>,
     /// The signed-in user, kept so the UI can show it before the first fetch.
     pub user: Option<User>,
+    /// Push-to-talk mode: the microphone is only sent while the bound key is
+    /// held. `#[serde(default)]` keeps older session files loadable.
+    #[serde(default)]
+    pub voice_ptt_enabled: bool,
+    /// The push-to-talk key as a hotkey string, e.g. `control+KeyB`. Empty
+    /// means no key is bound yet.
+    #[serde(default)]
+    pub voice_ptt_key: String,
 }
 
 impl Session {
@@ -51,6 +59,8 @@ impl Session {
             server_url: "http://localhost:8080".to_string(),
             token: None,
             user: None,
+            voice_ptt_enabled: false,
+            voice_ptt_key: String::new(),
         }
     }
 }

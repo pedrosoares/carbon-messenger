@@ -27,6 +27,7 @@ livekit = "0.15"
 # an image decoder so image attachments can be previewed inline.
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+global-hotkey = "0.11.0"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
