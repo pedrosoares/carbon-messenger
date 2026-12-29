@@ -149,6 +149,20 @@ pub enum Command {
         title: String,
         content: String,
     },
+    /// The replies of one forum post, oldest first (ticket #58).
+    LoadPostReplies {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
+    },
+    /// Post a reply inside a forum post (ticket #58). The reply arrives live
+    /// through the socket, so a successful send needs no event.
+    SendPostReply {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
+        content: String,
+    },
     /// The threads of a channel, newest activity first (ticket #20).
     LoadThreads {
         server_id: Uuid,
@@ -403,6 +417,11 @@ pub enum Event {
     },
     /// The caller's new post was stored.
     PostCreated(ForumPost),
+    /// The replies of one forum post, oldest first (ticket #58).
+    PostReplies {
+        post_id: Uuid,
+        messages: Vec<Message>,
+    },
     /// The caller's new post was refused; the draft is kept.
     PostFailed(String),
     /// The threads of a channel, newest activity first (ticket #20).
@@ -966,6 +985,58 @@ async fn handle_command(
             {
                 Ok(post) => send(Event::PostCreated(post)),
                 Err(e) => send(Event::PostFailed(e)),
+            }
+        }
+        Command::LoadPostReplies {
+            server_id,
+            channel_id,
+            post_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path =
+                format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::PostReplies {
+                    post_id,
+                    messages: page.messages,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SendPostReply {
+            server_id,
+            channel_id,
+            post_id,
+            content,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // The title is only meaningful for a new post; a reply carries
+            // just its text.
+            let body = CreateForumPostRequest {
+                title: String::new(),
+                content,
+            };
+            let path =
+                format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
+            match post_json::<_, serde::de::IgnoredAny>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                // The reply itself arrives over the WebSocket, so a successful
+                // send needs no event.
+                Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
             }
         }
         Command::LoadThreads {
