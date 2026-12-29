@@ -1,0 +1,21 @@
+# LiveKit server configuration for the Carbonis compose stack.
+#
+# The API key/secret pair is deliberately NOT in this file: LiveKit does not
+# expand environment variables inside the config, so docker-compose.yml
+# passes the keys through the LIVEKIT_KEYS environment variable instead.
+#
+# If the host is behind NAT and clients still cannot connect for media, set
+# node_ip below to the host's public (or LAN) address.
+
+port: 7880
+log_level: info
+
+rtc:
+  # Single UDP port for media; TCP 7881 is the fallback.
+  udp_port: 50800
+  tcp_port: 7881
+  # Advertise the host's public IP so clients outside the LAN can send
+  # media. On a LAN-only install, comment this out and set node_ip to the
+  # host's LAN address instead.
+  use_external_ip: true
+  # node_ip: 203.0.113.10

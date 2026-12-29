@@ -3,3 +3,13 @@
 *.db
 *.db-shm
 *.db-wal
+
+# Local build shim for machines without the ALSA development headers.
+/.cargo/
+uploads/
+# deployment secrets and local backups
+.env
+backups/
+# WiX toolset local extension cache
+.wix/
+dist/

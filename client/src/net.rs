@@ -6,14 +6,15 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, AuthResponse, Channel, ChannelFollow, ChannelKind,
-    CompleteOnboardingRequest, Conversation, ConversationMessage, ConversationMessagesResponse,
-    CreateChannelRequest, CreateEventRequest, CreateForumPostRequest,
+    invite_code_from_input, Attachment, AuditLogResponse, AuthResponse, Channel, ChannelFollow,
+    ChannelKind, ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
+    ConversationMessagesResponse, CreateChannelRequest, CreateEventRequest, CreateForumPostRequest,
     CreateOnboardingQuestionRequest, CreateRoleRequest, CreateServerRequest, CreateThreadRequest,
     ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, Invite, InvokeCommandRequest,
-    LoginRequest, Message, MessagesResponse, OnboardingStatus, Permissions, RegisterRequest, Role,
-    ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
-    SetInterestRequest, SetMemberRolesRequest, SlashCommand, StartDmRequest, Thread,
+    LoginRequest, Message, MessagesResponse, ModerationRequest, OnboardingStatus, Permissions,
+    RegisterRequest, Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail,
+    ServerEvent, SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest,
+    SlashCommand, StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread,
     ThreadsResponse, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
     UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse,
     WelcomeScreen,
@@ -47,6 +48,11 @@ pub enum Command {
     Logout,
     RefreshServers,
     OpenServer {
+        server_id: Uuid,
+    },
+    /// Re-fetch a server's detail (channel list) without disturbing the open
+    /// channel, e.g. after overrides or roles changed (ticket #44).
+    RefreshServerDetail {
         server_id: Uuid,
     },
     SelectChannel {
@@ -144,6 +150,20 @@ pub enum Command {
         title: String,
         content: String,
     },
+    /// The replies of one forum post, oldest first (ticket #58).
+    LoadPostReplies {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
+    },
+    /// Post a reply inside a forum post (ticket #58). The reply arrives live
+    /// through the socket, so a successful send needs no event.
+    SendPostReply {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
+        content: String,
+    },
     /// The threads of a channel, newest activity first (ticket #20).
     LoadThreads {
         server_id: Uuid,
@@ -199,16 +219,35 @@ pub enum Command {
         user_id: Uuid,
         role_ids: Vec<Uuid>,
     },
+    /// Load the per-channel permission overrides of one channel (ticket #43).
+    LoadChannelOverrides {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Replace the per-channel permission overrides of one channel (ticket #43).
+    SaveChannelOverrides {
+        server_id: Uuid,
+        channel_id: Uuid,
+        overrides: Vec<ChannelOverride>,
+    },
     /// Time out a member for `duration_secs`.
     TimeoutMember {
         server_id: Uuid,
         user_id: Uuid,
         duration_secs: i64,
+        reason: Option<String>,
     },
     /// End a member's timeout early.
     RemoveTimeout {
         server_id: Uuid,
         user_id: Uuid,
+        reason: Option<String>,
+    },
+    /// Load a page of the audit log: the newest, or the entries before
+    /// `before`.
+    LoadAuditLog {
+        server_id: Uuid,
+        before: Option<i64>,
     },
     /// Fetch the server's welcome screen as the caller sees it.
     LoadWelcome {
@@ -309,6 +348,35 @@ pub enum Command {
         server_id: Uuid,
         channel_id: Uuid,
     },
+    /// Load the live state of a stage channel (ticket #11).
+    LoadStage {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Raise or lower the caller's hand in a stage channel (ticket #11).
+    SetStageHand {
+        server_id: Uuid,
+        channel_id: Uuid,
+        raised: bool,
+    },
+    /// Invite a member on stage or move them back to the audience (ticket #11).
+    SetStageSpeaker {
+        server_id: Uuid,
+        channel_id: Uuid,
+        user_id: Uuid,
+        speak: bool,
+    },
+    /// Start the stage with a topic (ticket #11).
+    StartStage {
+        server_id: Uuid,
+        channel_id: Uuid,
+        topic: String,
+    },
+    /// End the stage (ticket #11).
+    EndStage {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
     /// Start (or reuse) the direct-message conversation with `user_id` and
     /// open it (ticket #47).
     StartDm {
@@ -328,6 +396,13 @@ pub enum Command {
 /// Background -> UI.
 #[derive(Debug)]
 pub enum Event {
+    /// A page of a server's audit log; `before` is the cursor it was asked
+    /// with.
+    AuditLog {
+        server_id: Uuid,
+        before: Option<i64>,
+        page: AuditLogResponse,
+    },
     Welcome(WelcomeScreen),
     WelcomeSaved(WelcomeScreen),
     Authenticated {
@@ -338,6 +413,9 @@ pub enum Event {
     AuthFailed(String),
     Servers(Vec<Server>),
     ServerDetail(ServerDetail),
+    /// A re-fetch of the open server's detail (ticket #44): the channel list
+    /// may have changed because overrides or roles changed.
+    ServerDetailRefreshed(ServerDetail),
     /// A page of the current channel. `prepend` means older history
     /// (pagination); otherwise it is the latest page or a catch-up.
     Messages {
@@ -365,6 +443,11 @@ pub enum Event {
     },
     /// The caller's new post was stored.
     PostCreated(ForumPost),
+    /// The replies of one forum post, oldest first (ticket #58).
+    PostReplies {
+        post_id: Uuid,
+        messages: Vec<Message>,
+    },
     /// The caller's new post was refused; the draft is kept.
     PostFailed(String),
     /// The threads of a channel, newest activity first (ticket #20).
@@ -383,6 +466,11 @@ pub enum Event {
     InviteCreated(Invite),
     /// The server's roles, ordered by position.
     Roles(Vec<Role>),
+    /// The per-channel permission overrides of one channel (ticket #43).
+    ChannelOverrides {
+        channel_id: Uuid,
+        overrides: Vec<ChannelOverride>,
+    },
     /// The server's upcoming events, soonest first.
     Events(Vec<ScheduledEvent>),
     /// The server's onboarding questions and whether the caller completed them.
@@ -390,10 +478,6 @@ pub enum Event {
         server_id: Uuid,
         status: OnboardingStatus,
     },
-    /// A fresh server detail used to refresh channels, members and roles
-    /// without disturbing the open conversation (e.g. after onboarding
-    /// granted roles).
-    ServerDetailRefreshed(ServerDetail),
     /// Message search results, newest first (ticket #6).
     SearchResults(Vec<SearchHit>),
     /// A window of messages centred on a target, for jumping to a search
@@ -412,11 +496,17 @@ pub enum Event {
         channels: Vec<Channel>,
     },
     /// A voice access token for the requested channel, ready to connect.
+    /// `can_publish` says whether the token allows publishing audio; a stage
+    /// audience member gets false and connects listen-only (ticket #11).
     VoiceTokenReady {
         channel_id: Uuid,
         url: String,
         token: String,
+        can_publish: bool,
     },
+    /// The live state of a stage channel (ticket #11): speakers, raised
+    /// hands and topic. Sent after loading and after every change.
+    Stage(StageState),
     /// The direct-message conversation with another member was started (or
     /// reused); the UI should open it (ticket #47).
     DmOpened(Conversation),
@@ -429,8 +519,10 @@ pub enum Event {
         prepend: bool,
     },
     /// A file upload finished; the attachment is ready to be attached to a
-    /// message (ticket #21).
-    AttachmentUploaded(Attachment),
+    /// message in `channel_id` (ticket #21). The channel id lets the UI drop
+    /// the result when the user has since switched channels, so a file picked
+    /// in one channel never rides into another channel's composer.
+    AttachmentUploaded(Uuid, Attachment),
     /// An attachment's image was downloaded and decoded to RGBA, ready to be
     /// shown as an inline preview (ticket #21).
     AttachmentImage {
@@ -726,6 +818,20 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::RefreshServerDetail { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // Re-fetch the server's channel list without disturbing the open
+            // channel (ticket #44): the UI decides what to do if the open
+            // channel is no longer visible.
+            let path = format!("/api/servers/{server_id}");
+            match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(detail) => send(Event::ServerDetailRefreshed(detail)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
         Command::SelectChannel {
             server_id,
             channel_id,
@@ -844,7 +950,7 @@ async fn handle_command(
                 return;
             };
             match upload_attachment_file(state, server_id, channel_id, &path, &token).await {
-                Ok(attachment) => send(Event::AttachmentUploaded(attachment)),
+                Ok(attachment) => send(Event::AttachmentUploaded(channel_id, attachment)),
                 Err(e) => send(Event::Error(e)),
             }
         }
@@ -910,6 +1016,58 @@ async fn handle_command(
             {
                 Ok(post) => send(Event::PostCreated(post)),
                 Err(e) => send(Event::PostFailed(e)),
+            }
+        }
+        Command::LoadPostReplies {
+            server_id,
+            channel_id,
+            post_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path =
+                format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::PostReplies {
+                    post_id,
+                    messages: page.messages,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SendPostReply {
+            server_id,
+            channel_id,
+            post_id,
+            content,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // The title is only meaningful for a new post; a reply carries
+            // just its text.
+            let body = CreateForumPostRequest {
+                title: String::new(),
+                content,
+            };
+            let path =
+                format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
+            match post_json::<_, serde::de::IgnoredAny>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                // The reply itself arrives over the WebSocket, so a successful
+                // send needs no event.
+                Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
             }
         }
         Command::LoadThreads {
@@ -1348,17 +1506,81 @@ async fn handle_command(
         }
 
         // -------------------------------------------------------------------
+        // channel role overrides (ticket #43)
+        // -------------------------------------------------------------------
+        Command::LoadChannelOverrides {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/overrides");
+            match get_json::<Vec<ChannelOverride>>(
+                &state.http,
+                &state.base_url,
+                &path,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(overrides) => send(Event::ChannelOverrides {
+                    channel_id,
+                    overrides,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SaveChannelOverrides {
+            server_id,
+            channel_id,
+            overrides,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = SetChannelOverridesRequest { overrides };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/overrides");
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // editor shows what is actually stored.
+                    let path = format!("/api/servers/{server_id}/channels/{channel_id}/overrides");
+                    if let Ok(overrides) = get_json::<Vec<ChannelOverride>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::ChannelOverrides {
+                            channel_id,
+                            overrides,
+                        });
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+
+        // -------------------------------------------------------------------
         // moderation: timeouts
         // -------------------------------------------------------------------
         Command::TimeoutMember {
             server_id,
             user_id,
             duration_secs,
+            reason,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = TimeoutMemberRequest { duration_secs };
+            let body = TimeoutMemberRequest {
+                duration_secs,
+                reason,
+            };
             let path = format!("/api/servers/{server_id}/members/{user_id}/timeout");
             // The new expiry reaches everyone over the WebSocket, so the
             // member list updates itself; only errors need surfacing here.
@@ -1374,13 +1596,44 @@ async fn handle_command(
                 send(Event::Error(e));
             }
         }
-        Command::RemoveTimeout { server_id, user_id } => {
+        Command::RemoveTimeout {
+            server_id,
+            user_id,
+            reason,
+        } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
+            let body = ModerationRequest { reason };
             let path = format!("/api/servers/{server_id}/members/{user_id}/timeout");
-            if let Err(e) = delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+            if let Err(e) = request_json::<_, serde_json::Value>(
+                reqwest::Method::DELETE,
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
                 send(Event::Error(e));
+            }
+        }
+        Command::LoadAuditLog { server_id, before } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let mut path = format!("/api/servers/{server_id}/audit-log");
+            if let Some(before) = before {
+                path.push_str(&format!("?before={before}"));
+            }
+            match get_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(page) => send(Event::AuditLog {
+                    server_id,
+                    before,
+                    page,
+                }),
+                Err(e) => send(Event::Error(e)),
             }
         }
 
@@ -1777,7 +2030,91 @@ async fn handle_command(
                     channel_id,
                     url: resp.url,
                     token: resp.token,
+                    can_publish: resp.can_publish,
                 }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadStage {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage");
+            match get_json::<StageState>(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(stage) => send(Event::Stage(stage)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SetStageHand {
+            server_id,
+            channel_id,
+            raised,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage/hand");
+            let body = serde_json::json!({ "raised": raised });
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => reload_stage(state, evt_tx, ctx, server_id, channel_id).await,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SetStageSpeaker {
+            server_id,
+            channel_id,
+            user_id,
+            speak,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage/speakers");
+            let body = StageSpeakerRequest { user_id, speak };
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => reload_stage(state, evt_tx, ctx, server_id, channel_id).await,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::StartStage {
+            server_id,
+            channel_id,
+            topic,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage/start");
+            let body = StageStartRequest { topic };
+            match post_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => reload_stage(state, evt_tx, ctx, server_id, channel_id).await,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::EndStage {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage/end");
+            match post_json::<_, ()>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(()) => reload_stage(state, evt_tx, ctx, server_id, channel_id).await,
                 Err(e) => send(Event::Error(e)),
             }
         }
@@ -2052,6 +2389,27 @@ fn rewrite_scheme(url: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 // tiny REST helpers
 // ---------------------------------------------------------------------------
+
+/// Re-fetch the live state of a stage channel after a change and push it to
+/// the UI, so the panel updates even if the WebSocket broadcast is delayed.
+async fn reload_stage(
+    state: &State,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    ctx: &egui::Context,
+    server_id: Uuid,
+    channel_id: Uuid,
+) {
+    let Some(token) = state.token.clone() else {
+        return;
+    };
+    let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage");
+    if let Ok(stage) =
+        get_json::<StageState>(&state.http, &state.base_url, &path, Some(&token)).await
+    {
+        ctx.request_repaint();
+        let _ = evt_tx.send(Event::Stage(stage));
+    }
+}
 
 async fn get_json<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,

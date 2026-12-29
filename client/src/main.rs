@@ -5,6 +5,7 @@
 mod app;
 mod config;
 mod net;
+mod ptt;
 mod slash;
 mod voice;
 
@@ -23,11 +24,25 @@ fn main() -> eframe::Result {
     let runtime = tokio::runtime::Runtime::new().expect("create tokio runtime");
     let handle = runtime.handle().clone();
 
+    // Window/menu icon: the same asset the Linux package installs into the
+    // desktop menu, embedded so the binary carries it on every platform.
+    let icon = {
+        let img = image::load_from_memory(include_bytes!("../icons/carbonis-128.png"))
+            .expect("decode window icon")
+            .to_rgba8();
+        egui::IconData {
+            rgba: img.as_raw().clone(),
+            width: img.width(),
+            height: img.height(),
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([820.0, 540.0])
-            .with_title("Carbonis"),
+            .with_title("Carbonis")
+            .with_icon(icon),
         ..Default::default()
     };
 

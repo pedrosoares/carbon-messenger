@@ -23,10 +23,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 livekit = "0.15"
+# Client-side microphone noise suppression (ticket #25): the WebRTC audio
+# processing module, already built as a transitive dependency of livekit.
+webrtc-sys = "0.4.2"
 # File attachments (ticket #21): a native file picker for the attach button and
 # an image decoder so image attachments can be previewed inline.
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+cpal = "0.18.2"
+global-hotkey = "0.11.0"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
