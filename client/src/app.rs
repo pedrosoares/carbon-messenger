@@ -8,9 +8,9 @@ use carbonis_protocol::{
     invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, Conversation,
     ConversationMessage, CreateEventRequest, ForumPost, Invite, InvokeCommandRequest, Member,
     Message, Permissions, ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server,
-    ServerDetail, ServerEvent, SlashCommand, UpdateEventRequest, UpdateWelcomeRequest, User,
-    VerificationLevel, WelcomeScreen, WelcomeSuggestion, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS,
-    MAX_WELCOME_LINE, PERMISSION_BITS,
+    ServerDetail, ServerEvent, SlashCommand, Thread, UpdateEventRequest, UpdateWelcomeRequest,
+    User, VerificationLevel, WelcomeScreen, WelcomeSuggestion, INVITE_LINK_PREFIX,
+    MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -337,6 +337,22 @@ pub struct App {
     /// A search jump into a forum: the post to open once the list arrives.
     pending_post_message: Option<i64>,
 
+    // threads (ticket #20)
+    /// The current channel's threads, newest activity first.
+    threads: Vec<Thread>,
+    /// Whether the channel's thread list panel is open.
+    show_threads: bool,
+    /// The thread being read; while it is set the thread view replaces the
+    /// channel view.
+    open_thread: Option<Thread>,
+    /// The messages of [`Self::open_thread`], oldest first.
+    thread_messages: Vec<Message>,
+    /// The text in the thread composer.
+    thread_input: String,
+    /// The message a new thread is being started from, with the title draft:
+    /// (message id, title).
+    new_thread: Option<(i64, String)>,
+
     // role management
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
@@ -469,6 +485,14 @@ impl App {
             post_draft: None,
             posting: false,
             pending_post_message: None,
+
+            // threads (ticket #20)
+            threads: Vec::new(),
+            show_threads: false,
+            open_thread: None,
+            thread_messages: Vec::new(),
+            thread_input: String::new(),
+            new_thread: None,
             view: MainView::Chat,
             role_editor: None,
             settings_level: VerificationLevel::None,
@@ -615,6 +639,24 @@ impl App {
             Event::PostFailed(msg) => {
                 self.posting = false;
                 self.toasts.add(Toast::new(msg));
+            }
+            Event::Threads {
+                channel_id,
+                threads,
+            } => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale
+                }
+                self.threads = threads;
+            }
+            Event::ThreadMessages {
+                thread_id,
+                messages,
+            } => {
+                if self.open_thread.as_ref().map(|t| t.id) != Some(thread_id) {
+                    return; // stale
+                }
+                self.thread_messages = messages;
             }
             Event::Follows(follows) => {
                 self.follows = follows;
@@ -806,6 +848,63 @@ impl App {
                     && self.current_channel.as_ref().map(|c| c.id) == Some(post.channel_id)
                 {
                     self.add_post(post);
+                }
+            }
+            // A new thread appears in the channel's thread list live
+            // (ticket #20).
+            ServerEvent::ThreadCreated {
+                server_id,
+                channel_id,
+                thread,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                    && !self.threads.iter().any(|t| t.id == thread.id)
+                {
+                    self.threads.push(thread);
+                    self.threads.sort_by_key(|t| {
+                        (
+                            std::cmp::Reverse(t.last_message_at),
+                            std::cmp::Reverse(t.id),
+                        )
+                    });
+                }
+            }
+            // A thread message arrives live: show it in the open thread, and
+            // keep the thread list's counters in step (ticket #20).
+            ServerEvent::ThreadMessageCreated {
+                server_id,
+                channel_id,
+                thread_id,
+                message,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                {
+                    let created_at = message.created_at;
+                    let is_open = self.open_thread.as_ref().map(|t| t.id) == Some(thread_id);
+                    if is_open && !self.thread_messages.iter().any(|m| m.id == message.id) {
+                        self.thread_messages.push(message);
+                    }
+                    // Keep the open thread's own header counters in step too.
+                    if is_open {
+                        if let Some(thread) = self.open_thread.as_mut() {
+                            thread.reply_count += 1;
+                            thread.last_message_at = created_at;
+                        }
+                    }
+                    if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thread.reply_count += 1;
+                        thread.last_message_at = created_at;
+                    }
+                    // Keep the thread list ordered by newest activity, so the
+                    // thread that just received a message moves to the top.
+                    self.threads.sort_by_key(|t| {
+                        (
+                            std::cmp::Reverse(t.last_message_at),
+                            std::cmp::Reverse(t.id),
+                        )
+                    });
                 }
             }
             ServerEvent::ChannelCreated { server_id, channel } => {
@@ -1193,6 +1292,68 @@ impl App {
         self.pending_post_message = None;
     }
 
+    /// Forget the current channel's threads (ticket #20).
+    fn clear_threads(&mut self) {
+        self.threads.clear();
+        self.show_threads = false;
+        self.open_thread = None;
+        self.thread_messages.clear();
+        self.thread_input.clear();
+        self.new_thread = None;
+    }
+
+    /// Ask the server for the current channel's thread list (ticket #20).
+    fn load_threads(&mut self) {
+        if let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) {
+            self.net.send(Command::LoadThreads {
+                server_id: server.id,
+                channel_id: channel.id,
+            });
+        }
+    }
+
+    /// Open a thread: switch the message view to it and load its messages
+    /// (ticket #20).
+    fn open_thread(&mut self, thread: Thread) {
+        self.open_thread = Some(thread);
+        self.thread_messages.clear();
+        self.thread_input.clear();
+        self.show_threads = false;
+        self.load_thread_messages();
+    }
+
+    /// Leave the open thread and go back to the channel view (ticket #20).
+    fn close_thread(&mut self) {
+        self.open_thread = None;
+        self.thread_messages.clear();
+        self.thread_input.clear();
+        self.load_threads();
+    }
+
+    fn load_thread_messages(&mut self) {
+        if let Some(thread) = &self.open_thread {
+            self.net.send(Command::LoadThreadMessages {
+                thread_id: thread.id,
+            });
+        }
+    }
+
+    /// Send the thread composer's text (ticket #20). The message comes back
+    /// over the WebSocket like every other message.
+    fn send_thread_message(&mut self) {
+        let content = self.thread_input.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        if let Some(thread) = &self.open_thread {
+            self.net.send(Command::SendThreadMessage {
+                thread_id: thread.id,
+                content,
+            });
+            self.thread_input.clear();
+        }
+    }
+
     fn append_messages(&mut self, mut messages: Vec<Message>) {
         messages.sort_by_key(|m| m.id);
         let last = self.messages.last().map(|m| m.id).unwrap_or(0);
@@ -1256,6 +1417,8 @@ impl App {
         self.open_conversation = None;
         self.dm_messages.clear();
         self.dm_input = String::new();
+        // Threads belong to the channel they were started in (ticket #20).
+        self.clear_threads();
         if let Some(server) = &self.current_server {
             self.net.send(Command::SelectChannel {
                 server_id: server.id,
@@ -1263,6 +1426,7 @@ impl App {
             });
         }
         self.load_posts();
+        self.load_threads();
     }
 
     /// Ask the server for a voice access token and connect to the media
@@ -2523,7 +2687,7 @@ impl App {
         ui.add_space(6.0);
         let mut open_follows = false;
         ui.horizontal(|ui| {
-            if let Some(channel) = &self.current_channel {
+            if let Some(channel) = self.current_channel.clone() {
                 ui.label(
                     RichText::new(format!("{} {}", channel_marker(channel.kind), channel.name))
                         .heading()
@@ -2538,6 +2702,24 @@ impl App {
                         self.net.send(Command::CreateInvite {
                             server_id: server.id,
                         });
+                    }
+                }
+                // Threads started from this channel's messages (ticket #20).
+                // Voice channels have no message timeline to thread from.
+                let is_voice = channel.kind == ChannelKind::Voice;
+                if !is_voice
+                    && ui
+                        .add(Button::tonal(if self.show_threads {
+                            "Hide threads"
+                        } else {
+                            "Threads"
+                        }))
+                        .on_hover_text("Threads started from a message")
+                        .clicked()
+                {
+                    self.show_threads = !self.show_threads;
+                    if self.show_threads {
+                        self.load_threads();
                     }
                 }
                 // An announcement channel can be followed into other servers'
@@ -2609,6 +2791,17 @@ impl App {
             .is_some_and(|c| c.kind == ChannelKind::Forum)
         {
             self.ui_forum(ui);
+            return;
+        }
+
+        // A thread replaces the channel view while it is open, and the
+        // channel's thread list replaces it while it is shown (ticket #20).
+        if self.open_thread.is_some() {
+            self.ui_thread(ui);
+            return;
+        }
+        if self.show_threads {
+            self.ui_thread_list(ui);
             return;
         }
 
@@ -2736,7 +2929,7 @@ impl App {
             let messages = self.messages.clone();
             let me = self.user.as_ref().map(|u| u.id);
             for message in &messages {
-                self.ui_message(ui, message, me);
+                self.ui_message(ui, message, me, false);
             }
             // A search jump: scroll to the target message once it is rendered,
             // then stop so the user can scroll away freely.
@@ -3021,7 +3214,7 @@ impl App {
         }
     }
 
-    fn ui_message(&mut self, ui: &mut Ui, message: &Message, me: Option<Uuid>) {
+    fn ui_message(&mut self, ui: &mut Ui, message: &Message, me: Option<Uuid>, in_thread: bool) {
         let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
         let response = ui.horizontal_top(|ui| {
             avatar_circle(
@@ -3163,6 +3356,12 @@ impl App {
                     excerpt: Some(quote_excerpt(&message.content)),
                 });
             }
+            // Thread affordance: starts a thread from this message (ticket
+            // #20). Only channel messages can be threaded from, so the button
+            // is hidden inside a thread view.
+            if !in_thread && ui.add(egui::Button::new("Thread").small()).clicked() {
+                self.new_thread = Some((message.id, String::new()));
+            }
         });
         // Remember where this message was drawn so a reply quote can jump to it.
         self.message_rects
@@ -3174,6 +3373,133 @@ impl App {
                 .rect_filled(response.response.rect, 6.0, HIGHLIGHT);
         }
         ui.add_space(8.0);
+    }
+
+    /// The channel's thread list (ticket #20): every thread started from a
+    /// message in this channel, newest activity first. Clicking one opens it.
+    fn ui_thread_list(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui.add(Button::text("← Back to messages")).clicked() {
+                self.show_threads = false;
+            }
+            ui.label(RichText::new("Threads").heading().size(16.0));
+        });
+        ui.separator();
+
+        let mut open = None;
+        scroll_area(ui.ctx())
+            .id_salt("thread_list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.threads.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No threads yet. Start one from a message with the Thread button.",
+                        )
+                        .weak(),
+                    );
+                }
+                for thread in &self.threads {
+                    let row = egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(&thread.title).strong().size(16.0))
+                                .selectable(false)
+                                .truncate(),
+                        );
+                        ui.add(egui::Label::new(
+                            RichText::new(format!(
+                                "{} replies · started by {} · {}",
+                                thread.reply_count,
+                                thread.created_by_name,
+                                format_time(thread.last_message_at)
+                            ))
+                            .small()
+                            .weak(),
+                        ));
+                    });
+                    if row
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open = Some(thread.clone());
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some(thread) = open {
+            self.open_thread(thread);
+        }
+    }
+
+    /// The open thread (ticket #20): its messages only, with a composer. The
+    /// message it was started from is quoted at the top when it is still in
+    /// the channel's loaded history.
+    fn ui_thread(&mut self, ui: &mut Ui) {
+        let Some(thread) = self.open_thread.clone() else {
+            return;
+        };
+
+        // The composer is pinned to the bottom, like the channel view.
+        egui::Panel::bottom("thread_input")
+            .exact_size(64.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
+                    let response = ui.add(
+                        TextField::new(&mut self.thread_input, "")
+                            .hint(format!("Message thread “{}”", thread.title)),
+                    );
+                    let entered = response.lost_focus() && ctx_input_enter(ui);
+                    if entered {
+                        response.request_focus();
+                    }
+                    if entered || send_clicked {
+                        self.send_thread_message();
+                    }
+                });
+            });
+
+        scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.add(Button::text("← Back to messages")).clicked() {
+                    self.close_thread();
+                }
+                ui.label(
+                    RichText::new(format!("Thread: {}", thread.title))
+                        .heading()
+                        .size(16.0),
+                );
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Started by {} · {} replies",
+                    thread.created_by_name, thread.reply_count
+                ))
+                .small()
+                .weak(),
+            );
+            ui.separator();
+
+            // The message the thread was started from, quoted at the top.
+            let me = self.user.as_ref().map(|u| u.id);
+            if let Some(parent) = self
+                .messages
+                .iter()
+                .find(|m| m.id == thread.parent_message_id)
+                .cloned()
+            {
+                self.ui_message(ui, &parent, me, true);
+            }
+
+            let messages = self.thread_messages.clone();
+            for message in &messages {
+                self.ui_message(ui, message, me, true);
+            }
+        });
     }
 
     // -- role management --------------------------------------------------
@@ -4278,6 +4604,50 @@ impl App {
         } else if !channel {
             // Closed without creating: the next dialog starts on text again.
             self.create_channel_kind = ChannelKind::Text;
+        }
+
+        // Start a thread from a message (ticket #20): the title of the new
+        // thread. The parent message is the one whose Thread button was
+        // pressed.
+        if let Some((parent_message_id, title)) = self.new_thread.clone() {
+            let mut open = true;
+            let mut title = title;
+            let chosen = Dialog::new(&mut open, "Start a thread")
+                .action("Start thread", ())
+                .cancel("Cancel")
+                .show_with(ui, |ui| {
+                    ui.label(
+                        RichText::new("The thread will hold replies to this message.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(TextField::new(&mut title, "Thread title").hint("plan the next move"));
+                });
+            if open {
+                // The dialog is still open: keep the draft.
+                if let Some((_, draft)) = self.new_thread.as_mut() {
+                    *draft = title;
+                }
+            } else {
+                // Closed: create on the action button, discard on cancel.
+                if chosen.is_some() {
+                    let title = title.trim().to_string();
+                    if !title.is_empty() {
+                        if let (Some(server), Some(channel)) =
+                            (&self.current_server, &self.current_channel)
+                        {
+                            self.net.send(Command::CreateThread {
+                                server_id: server.id,
+                                channel_id: channel.id,
+                                parent_message_id,
+                                title,
+                            });
+                        }
+                    }
+                }
+                self.new_thread = None;
+            }
         }
 
         // Follow an announcement channel: pick the server and channel the new
