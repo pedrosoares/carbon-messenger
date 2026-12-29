@@ -1188,6 +1188,11 @@ impl App {
             ServerEvent::RoleDeleted { server_id, role_id } => {
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
                     self.roles.retain(|r| r.id != role_id);
+                    // A stale id here would be sent back with the member's
+                    // next role assignment, which the server refuses.
+                    for member in &mut self.members {
+                        member.role_ids.retain(|id| *id != role_id);
+                    }
                     if self
                         .role_editor
                         .as_ref()
@@ -5812,19 +5817,15 @@ impl App {
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| "this role".to_string());
             let mut open = true;
-            let mut confirmed = false;
-            Dialog::new(&mut open, "Delete role")
+            let confirmed = Dialog::new(&mut open, "Delete role")
                 .message(format!(
                     "Delete \"{role_name}\"? Members will lose it, and the change reaches \
                      them without reconnecting."
                 ))
                 .action("Delete", ())
                 .cancel("Keep")
-                .show_with(ui, |ui| {
-                    if ui.add(Button::filled("Delete role")).clicked() {
-                        confirmed = true;
-                    }
-                });
+                .show(ui)
+                .is_some();
             if confirmed {
                 self.confirm_delete_role = None;
                 if let Some(server) = &self.current_server {
