@@ -14,11 +14,11 @@ use carbonis_protocol::{
     Conversation, ConversationMember, ConversationMessage, ConversationMessagesResponse,
     CreateChannelRequest, CreateEventRequest, CreateGroupRequest, CreateRoleRequest,
     CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
-    ModerationAction, ModerationRequest, OverrideState, Permissions, Reaction, RegisterRequest,
-    ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server, ServerDetail,
-    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, StageSpeakerRequest,
-    StageStartRequest, StageState, StartDmRequest, TimeoutMemberRequest, UpdateEventRequest,
-    UpdateRoleRequest, User, VoiceTokenResponse,
+    ModerationAction, ModerationRequest, MoveRoleRequest, OverrideState, Permissions, Reaction,
+    RegisterRequest, ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server,
+    ServerDetail, SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest,
+    StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, User, VoiceTokenResponse,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -122,6 +122,7 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/roles/{role_id}",
             patch(update_role).delete(delete_role),
         )
+        .route("/api/servers/{id}/roles/{role_id}/move", post(move_role))
         .route(
             "/api/servers/{id}/members/{user_id}/roles",
             put(set_member_roles),
@@ -1637,6 +1638,106 @@ async fn update_role(
     )
     .await;
     Ok(Json(role))
+}
+
+/// Move a role one step up or down the list, atomically.
+///
+/// The list is ordered the way clients show it: non-managed roles by position
+/// (highest first) then name, and the managed `@everyone` role last. The
+/// moved role swaps places with its neighbour, and the positions are then
+/// renumbered from the first changed slot downwards so that every role sits
+/// strictly above the one below it. That also resolves two roles sharing a
+/// position. Only roles from that slot down change; the rest keep their
+/// values. Returns the whole list in its new order.
+async fn move_role(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, role_id)): Path<(String, String)>,
+    Json(body): Json<MoveRoleRequest>,
+) -> Result<Json<Vec<Role>>> {
+    let server_id = parse_uuid(&id)?;
+    let role_id = parse_uuid(&role_id)?;
+    let actor = permissions::require_manage_roles(&state, user.id, server_id).await?;
+    let moved = permissions::require_can_manage_role(&state, &actor, server_id, role_id).await?;
+    if moved.managed {
+        return Err(AppError::BadRequest(
+            "the @everyone role cannot be moved".into(),
+        ));
+    }
+
+    let mut tx = state.db.begin().await?;
+    let rows = sqlx::query(
+        "SELECT id, server_id, name, position, permissions, managed, created_at
+         FROM roles WHERE server_id = ?
+         ORDER BY managed ASC, position DESC, name ASC",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut ordered: Vec<Role> = rows.iter().map(permissions::role_from_row).collect();
+
+    let index = ordered
+        .iter()
+        .position(|r| r.id == role_id)
+        .ok_or(AppError::NotFound)?;
+    let neighbour = if body.up {
+        index.checked_sub(1)
+    } else {
+        Some(index + 1)
+    }
+    .filter(|&n| n < ordered.len() && !ordered[n].managed)
+    .ok_or_else(|| {
+        AppError::BadRequest(format!(
+            "\"{}\" is already at the {} of the list",
+            moved.name,
+            if body.up { "top" } else { "bottom" }
+        ))
+    })?;
+
+    ordered.swap(index, neighbour);
+    let start = index.min(neighbour);
+    let mut prev = start.checked_sub(1).map(|i| ordered[i].position);
+    let mut changed: Vec<Role> = Vec::new();
+    for role in ordered[start..].iter_mut() {
+        let old = role.position;
+        let new = match prev {
+            Some(above) if old >= above => above.checked_sub(1).ok_or_else(|| {
+                AppError::BadRequest("there is no room left for this position".into())
+            })?,
+            _ => old,
+        };
+        if new != old {
+            if !actor.is_owner && (old >= actor.highest_position || new >= actor.highest_position) {
+                return Err(AppError::Denied(format!(
+                    "you cannot move \"{}\": it would change \"{}\", which is not below your own highest role",
+                    moved.name, role.name
+                )));
+            }
+            role.position = new;
+            changed.push(role.clone());
+        }
+        prev = Some(role.position);
+    }
+
+    for role in &changed {
+        sqlx::query("UPDATE roles SET position = ? WHERE id = ? AND server_id = ?")
+            .bind(role.position)
+            .bind(role.id.to_string())
+            .bind(server_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    for role in changed {
+        broadcast_role(
+            &state,
+            server_id,
+            carbonis_protocol::ServerEvent::RoleUpdated { server_id, role },
+        )
+        .await;
+    }
+    Ok(Json(ordered))
 }
 
 async fn delete_role(

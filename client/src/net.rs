@@ -12,12 +12,13 @@ use carbonis_protocol::{
     CreateEventRequest, CreateForumPostRequest, CreateOnboardingQuestionRequest, CreateRoleRequest,
     CreateServerRequest, CreateThreadRequest, ErrorBody, FollowChannelRequest, ForumPost,
     ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse,
-    ModerationRequest, OnboardingStatus, Permissions, RegisterRequest, Role, RunningActivity,
-    ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
-    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, SlashCommand,
-    StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse, WelcomeScreen,
+    ModerationRequest, MoveRoleRequest, OnboardingStatus, Permissions, RegisterRequest, Role,
+    RunningActivity, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail,
+    ServerEvent, SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest,
+    SlashCommand, StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread,
+    ThreadsResponse, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
+    UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse,
+    WelcomeScreen,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
@@ -208,6 +209,12 @@ pub enum Command {
         name: String,
         permissions: u64,
         position: i64,
+    },
+    /// Move a role one step up (`true`) or down (`false`) the list.
+    MoveRole {
+        server_id: Uuid,
+        role_id: Uuid,
+        up: bool,
     },
     DeleteRole {
         server_id: Uuid,
@@ -1467,6 +1474,29 @@ async fn handle_command(
                         send(Event::Roles(roles));
                     }
                 }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::MoveRole {
+            server_id,
+            role_id,
+            up,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = MoveRoleRequest { up };
+            let path = format!("/api/servers/{server_id}/roles/{role_id}/move");
+            match post_json::<_, Vec<Role>>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(roles) => send(Event::Roles(roles)),
                 Err(e) => send(Event::Error(e)),
             }
         }

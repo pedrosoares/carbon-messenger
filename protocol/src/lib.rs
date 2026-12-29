@@ -666,6 +666,14 @@ pub struct UpdateRoleRequest {
     pub position: Option<i64>,
 }
 
+/// The body for moving a role one step in the role list.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoveRoleRequest {
+    /// `true` moves the role one step up (towards the top of the list), `false`
+    /// one step down.
+    pub up: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetMemberRolesRequest {
     /// The roles to assign to the member, replacing all of its current ones.
