@@ -137,32 +137,16 @@ async fn create_post(
     let post = fetch_post(&state, channel_id, id).await?;
 
     // Live delivery, only to members who may view the channel.
-    let mut viewers = Vec::new();
-    for member in permissions::member_ids(&state, server_id).await {
-        if permissions::check(
-            &state,
-            member,
-            Action::ViewChannel,
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel_id,
+        ServerEvent::ForumPostCreated {
             server_id,
-            Some(channel_id),
-        )
-        .await
-        .is_ok()
-        {
-            viewers.push(member);
-        }
-    }
-    state
-        .hub
-        .send_to_server(
-            server_id,
-            &viewers,
-            ServerEvent::ForumPostCreated {
-                server_id,
-                post: post.clone(),
-            },
-        )
-        .await;
+            post: post.clone(),
+        },
+    )
+    .await;
 
     Ok((StatusCode::CREATED, Json(post)))
 }

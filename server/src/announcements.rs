@@ -140,21 +140,19 @@ pub(crate) async fn copy_to_follows(
             }),
         };
 
-        // Live fan-out to the target server's members, exactly like an
-        // ordinary message: the hub only delivers to members' sockets.
-        let members = permissions::member_ids(state, target_server_id).await;
-        state
-            .hub
-            .send_to_server(
-                target_server_id,
-                &members,
-                ServerEvent::MessageCreated {
-                    server_id: target_server_id,
-                    channel_id: target_channel_id,
-                    message: copy,
-                },
-            )
-            .await;
+        // Live fan-out to the target channel's viewers, exactly like an
+        // ordinary message.
+        permissions::send_to_channel(
+            state,
+            target_server_id,
+            target_channel_id,
+            ServerEvent::MessageCreated {
+                server_id: target_server_id,
+                channel_id: target_channel_id,
+                message: copy,
+            },
+        )
+        .await;
     }
     Ok(())
 }

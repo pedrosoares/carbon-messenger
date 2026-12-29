@@ -112,6 +112,10 @@
   //   .participants    [ { user_id, username } ]
   //   .send(payload)   relay a message to the other participants
   //   .onMessage(cb)   register a callback for incoming messages
+  //
+  // Incoming messages are either
+  //   { type: "participants", participants: [...] }
+  //   { type: "message", from: <username>, payload: <what .send received> }
   function send(payload) {
     if (window.carbonis && window.carbonis.send) {
       window.carbonis.send(payload);
@@ -127,12 +131,15 @@
   if (window.carbonis && window.carbonis.onMessage) {
     window.carbonis.onMessage((msg) => {
       if (!msg) return;
-      if (msg.type === "stroke" && msg.from && msg.to) {
-        drawSegment(msg.from, msg.to, msg.color || "#ffffff");
-      } else if (msg.type === "clear") {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-      } else if (msg.type === "participants") {
+      if (msg.type === "participants") {
         setParticipants(msg.participants);
+      } else if (msg.type === "message") {
+        const p = msg.payload;
+        if (p && p.type === "stroke" && p.from && p.to) {
+          drawSegment(p.from, p.to, p.color || "#ffffff");
+        } else if (p && p.type === "clear") {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
       }
     });
     if (window.carbonis.self) {

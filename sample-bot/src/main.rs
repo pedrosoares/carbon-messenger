@@ -13,11 +13,19 @@
 //!   cargo run -p carbonis-sample-bot
 //! ```
 //!
+//! It also registers two slash commands, `/echo` and `/roll`, and answers
+//! them when someone runs one.
+//!
 //! The bot echoes every message it sees: "echo: <content>". It only ever
 //! receives messages from servers it is a member of, and the server refuses
 //! any post its roles do not allow — the bot is limited like any member.
 
-use carbonis_protocol::{Message, SendMessageRequest, ServerEvent};
+use std::collections::BTreeMap;
+
+use carbonis_protocol::{
+    CommandDefinition, CommandOption, CommandOptionKind, InteractionReplyRequest, Message,
+    OptionValue, RegisterCommandsRequest, SendMessageRequest, ServerEvent,
+};
 use futures_util::StreamExt;
 use uuid::Uuid;
 
@@ -75,6 +83,29 @@ async fn run(base_url: &str, token: &str) -> Result<(), Box<dyn std::error::Erro
                     .await?;
                 bot_id = Some(me.id);
                 tracing::info!("logged in as {}", me.username);
+                register_commands(&http, base_url, token).await?;
+            }
+            ServerEvent::CommandInvoked {
+                interaction_id,
+                command,
+                options,
+                username,
+                ..
+            } => {
+                let body = InteractionReplyRequest {
+                    content: answer(&command, &options, &username),
+                };
+                let response = http
+                    .post(format!(
+                        "{base_url}/api/interactions/{interaction_id}/reply"
+                    ))
+                    .bearer_auth(token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !response.status().is_success() {
+                    tracing::warn!("could not answer /{command}: {}", response.status());
+                }
             }
             ServerEvent::MessageCreated {
                 server_id,
@@ -92,6 +123,72 @@ async fn run(base_url: &str, token: &str) -> Result<(), Box<dyn std::error::Erro
         }
     }
     Ok(())
+}
+
+/// Tell the server which commands this bot offers. This replaces the list, so
+/// it is safe to do on every connection.
+async fn register_commands(
+    http: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let option = |name: &str, description: &str, kind, required| CommandOption {
+        name: name.into(),
+        description: description.into(),
+        kind,
+        required,
+    };
+    let body = RegisterCommandsRequest {
+        commands: vec![
+            CommandDefinition {
+                name: "echo".into(),
+                description: "Repeat some text".into(),
+                options: vec![option(
+                    "text",
+                    "What to repeat",
+                    CommandOptionKind::String,
+                    true,
+                )],
+            },
+            CommandDefinition {
+                name: "roll".into(),
+                description: "Roll a die".into(),
+                options: vec![option(
+                    "sides",
+                    "Number of sides (default 6)",
+                    CommandOptionKind::Integer,
+                    false,
+                )],
+            },
+        ],
+    };
+    http.put(format!("{base_url}/api/bots/@me/commands"))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
+/// The text the bot answers a command with.
+fn answer(command: &str, options: &BTreeMap<String, OptionValue>, username: &str) -> String {
+    match (command, options.get("text"), options.get("sides")) {
+        ("echo", Some(OptionValue::String(text)), _) => format!("echo: {text}"),
+        ("roll", _, sides) => {
+            let sides = match sides {
+                Some(OptionValue::Integer(n)) if *n > 1 => *n as u128,
+                _ => 6,
+            };
+            // The clock is random enough for a sample die.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{username} rolled {} (1-{sides})", now / 1000 % sides + 1)
+        }
+        _ => format!("I don't know /{command}"),
+    }
 }
 
 /// Post the bot's reply into the channel the message came from. The server

@@ -1,0 +1,71 @@
+# Carbonis self-hosted stack: the Carbonis server plus a self-hosted
+# LiveKit media server for voice and video (NFR-4: no third-party account
+# needed; switching to Cloudflare Realtime is a configuration change only —
+# see README "Self-hosted deployment").
+#
+# Setup:
+#   cp .env.example .env        # then fill in the LiveKit key/secret
+#   docker compose up -d --build
+#
+# Persistent data lives in the carbonis-data volume (SQLite database and
+# uploaded files) and survives restarting and upgrading the containers.
+
+name: carbonis
+
+services:
+  carbonis:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: carbonis-server:latest
+    environment:
+      CARBONIS_LISTEN: 0.0.0.0:8080
+      CARBONIS_DB: /data/carbonis.db
+      CARBONIS_STORAGE_DIR: /data/uploads
+      CARBONIS_MAX_UPLOAD_BYTES: ${CARBONIS_MAX_UPLOAD_BYTES:-10485760}
+      # URL clients use to reach the voice media server. Keep the default
+      # for a local install; behind a TLS proxy use wss://voice.example.com
+      # (see README "TLS").
+      CARBONIS_VOICE_URL: ${CARBONIS_VOICE_URL:-ws://localhost:7880}
+      # Shared with the livekit service below; both come from .env, so no
+      # secret is stored in this file or baked into an image. The ":-"
+      # defaults let compose interpolate before the keys exist (e.g. for
+      # `docker compose config`); with an empty pair the livekit service
+      # rejects every token at runtime — generate the pair first (README
+      # "Quick start").
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
+      RUST_LOG: ${RUST_LOG:-carbonis_server=info}
+    ports:
+      # HTTP API + WebSocket. In production put a TLS reverse proxy in front
+      # (README "TLS") and do not publish this port directly.
+      - ${CARBONIS_PORT:-8080}:8080
+    volumes:
+      - carbonis-data:/data
+    depends_on:
+      - livekit
+    restart: unless-stopped
+
+  livekit:
+    image: livekit/livekit-server:latest
+    command: ["--config", "/etc/livekit/livekit.yaml"]
+    environment:
+      # API key/secret pair, interpolated from .env. LiveKit does not expand
+      # environment variables inside its config file, so the keys are passed
+      # this way instead of in deploy/livekit.yaml. The format must be
+      # "key: secret", space included.
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-}: ${LIVEKIT_API_SECRET:-}"
+    volumes:
+      - ./deploy/livekit.yaml:/etc/livekit/livekit.yaml:ro
+    ports:
+      # Signaling (WebSocket). Clients connect here; behind a TLS proxy this
+      # becomes wss:// via the proxy.
+      - ${LIVEKIT_WS_PORT:-7880}:7880
+      # ICE/TCP fallback for media.
+      - ${LIVEKIT_TCP_PORT:-7881}:7881
+      # Media (RTP over UDP).
+      - ${LIVEKIT_UDP_PORT:-50800}:50800/udp
+    restart: unless-stopped
+
+volumes:
+  carbonis-data:

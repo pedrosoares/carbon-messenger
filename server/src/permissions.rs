@@ -12,6 +12,17 @@
 //! channel only, and [`check`] applies them for every channel-scoped action,
 //! so HTTP routes and live fan-out cannot drift apart.
 //!
+//! Override precedence (ticket #44), in this order:
+//!
+//! 1. The `@everyone` override for the channel applies first, on top of the
+//!    server-wide permissions.
+//! 2. The member's other roles then apply together: their denies are applied,
+//!    then their allows, so an allow wins among them.
+//!
+//! So "deny View Channel to @everyone, allow it to Moderators" hides the
+//! channel from everyone except the Moderators: a role's allow beats the
+//! `@everyone` deny, while a role's deny still beats an `@everyone` allow.
+//!
 //! Role management adds two more rules on top:
 //!
 //! - a member may only manage roles strictly **below** their highest role
@@ -19,7 +30,7 @@
 //! - a member may only grant permissions they hold themselves.
 
 use carbonis_protocol::{
-    ChannelOverride, OverrideState, Permissions, Role, CHANNEL_PERMISSION_BITS,
+    ChannelOverride, OverrideState, Permissions, Role, ServerEvent, CHANNEL_PERMISSION_BITS,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -56,6 +67,15 @@ pub enum Action {
     PostAnnouncement,
     /// Create, edit and delete the server's AutoMod message filters.
     ManageAutoMod,
+    /// View the server's audit log of moderation actions.
+    ViewAuditLog,
+    /// Connect to a voice channel.
+    Connect,
+    /// Speak in a voice channel (publish audio).
+    Speak,
+    /// Manage a stage channel: invite speakers, move them back to the
+    /// audience, and start or end the stage with a topic (ticket #11).
+    ManageStage,
 }
 
 impl Action {
@@ -74,6 +94,10 @@ impl Action {
             Action::ManageWebhooks => Permissions::MANAGE_WEBHOOKS,
             Action::PostAnnouncement => Permissions::POST_ANNOUNCEMENTS,
             Action::ManageAutoMod => Permissions::MANAGE_AUTOMOD,
+            Action::ViewAuditLog => Permissions::VIEW_AUDIT_LOG,
+            Action::Connect => Permissions::CONNECT,
+            Action::Speak => Permissions::SPEAK,
+            Action::ManageStage => Permissions::MANAGE_STAGE,
         }
     }
 }
@@ -198,6 +222,12 @@ pub async fn check(
                 Some(channel_id) => channel_permissions(state, &ctx, channel_id).await?,
                 None => ctx.permissions,
             };
+            // A channel-scoped action also requires View Channel (ticket
+            // #44): a member who cannot see the channel cannot read, post,
+            // react or connect there, whatever the action's own bit says.
+            if channel_id.is_some() && !permissions.implies(Permissions::VIEW_CHANNEL) {
+                return Err(AppError::Forbidden);
+            }
             if permissions.implies(action.permission()) {
                 Ok(())
             } else {
@@ -268,8 +298,9 @@ pub async fn channel_overrides(state: &AppState, channel_id: Uuid) -> Result<Vec
 /// with the channel's overrides for the roles that apply to the member applied
 /// on top.
 ///
-/// A deny beats an allow, and an allow beats the server-wide value; a bit that
-/// neither side mentions keeps the server-wide value. The owner holds
+/// The `@everyone` override applies first, then the member's other roles
+/// together (their denies, then their allows, so an allow wins among them);
+/// a bit neither side mentions keeps the server-wide value. The owner holds
 /// everything and overrides do not apply to them.
 pub async fn channel_permissions(
     state: &AppState,
@@ -280,11 +311,25 @@ pub async fn channel_permissions(
         return Ok(Permissions::ADMINISTRATOR);
     }
     let role_ids = applicable_role_ids(state, ctx_server(ctx), ctx.user_id).await;
+    let everyone = everyone_role_id(state, ctx_server(ctx)).await;
     Ok(apply_overrides(
         ctx.permissions,
         &channel_overrides(state, channel_id).await?,
         &role_ids,
+        everyone,
     ))
+}
+
+/// The id of a server's `@everyone` role (the managed one), if it exists.
+/// Its overrides apply first, before the member's other roles (ticket #44).
+pub async fn everyone_role_id(state: &AppState, server_id: Uuid) -> Option<Uuid> {
+    sqlx::query_scalar::<_, String>("SELECT id FROM roles WHERE server_id = ? AND managed = 1")
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| Uuid::parse_str(&s).ok())
 }
 
 /// The server a [`RoleContext`] belongs to. Kept on the context by the caller
@@ -295,21 +340,48 @@ fn ctx_server(ctx: &RoleContext) -> Uuid {
 
 /// Apply a channel's overrides to a member's server-wide permissions.
 ///
-/// `role_ids` are the roles whose overrides count for this member. For every
-/// channel-level bit: a deny from any applicable role removes it, otherwise an
-/// allow from any applicable role adds it, otherwise the server-wide value
-/// stands.
+/// `role_ids` are the roles whose overrides count for this member, and
+/// `everyone` is the id of the member's `@everyone` role (the managed one),
+/// if the server has one. Precedence (ticket #44), in this order:
+///
+/// 1. The `@everyone` override applies first, on top of the server-wide
+///    value.
+/// 2. The member's other roles then apply together: their denies are applied,
+///    then their allows, so an allow wins among them.
+///
+/// So "deny View Channel to @everyone, allow it to Moderators" hides the
+/// channel from everyone except the Moderators, while a role's deny still
+/// beats an `@everyone` allow. A bit neither side mentions keeps the value
+/// from the previous step.
 pub fn apply_overrides(
     base: Permissions,
     overrides: &[ChannelOverride],
     role_ids: &[Uuid],
+    everyone: Option<Uuid>,
 ) -> Permissions {
     let mut bits = base.0;
     for &(bit, _) in CHANNEL_PERMISSION_BITS {
+        // 1. The @everyone override applies first.
+        if let Some(everyone) = everyone {
+            for override_ in overrides {
+                if override_.role_id == everyone && override_.permission.contains(bit) {
+                    match override_.state {
+                        OverrideState::Allow => bits |= bit.0,
+                        OverrideState::Deny => bits &= !bit.0,
+                        OverrideState::Inherit => {}
+                    }
+                }
+            }
+        }
+        // 2. The member's other roles apply together: denies first, then
+        // allows, so an allow wins among them.
         let mut allow = false;
         let mut deny = false;
         for override_ in overrides {
-            if !role_ids.contains(&override_.role_id) || !override_.permission.contains(bit) {
+            if Some(override_.role_id) == everyone
+                || !role_ids.contains(&override_.role_id)
+                || !override_.permission.contains(bit)
+            {
                 continue;
             }
             match override_.state {
@@ -365,28 +437,29 @@ pub async fn members_with_permission(
             })
             .unwrap_or_default();
 
-    let assignments: Vec<(Uuid, Uuid)> =
+    // A failed lookup must not drop a deny, so it delivers to nobody.
+    let Ok(assignment_rows) =
         sqlx::query("SELECT user_id, role_id FROM member_roles WHERE server_id = ?")
             .bind(server_id.to_string())
             .fetch_all(&state.db)
             .await
-            .map(|rows| {
-                rows.iter()
-                    .filter_map(|row| {
-                        let user_id =
-                            Uuid::parse_str(&row.try_get::<String, _>("user_id").ok()?).ok()?;
-                        let role_id =
-                            Uuid::parse_str(&row.try_get::<String, _>("role_id").ok()?).ok()?;
-                        Some((user_id, role_id))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    else {
+        return Vec::new();
+    };
+    let assignments: Vec<(Uuid, Uuid)> = assignment_rows
+        .iter()
+        .filter_map(|row| {
+            let user_id = Uuid::parse_str(&row.try_get::<String, _>("user_id").ok()?).ok()?;
+            let role_id = Uuid::parse_str(&row.try_get::<String, _>("role_id").ok()?).ok()?;
+            Some((user_id, role_id))
+        })
+        .collect();
 
     let members = member_ids(state, server_id).await;
-    let overrides = channel_overrides(state, channel_id)
-        .await
-        .unwrap_or_default();
+    let Ok(overrides) = channel_overrides(state, channel_id).await else {
+        return Vec::new();
+    };
+    let everyone = roles.iter().find(|role| role.2).map(|(id, _, _)| *id);
 
     members
         .into_iter()
@@ -406,9 +479,22 @@ pub async fn members_with_permission(
                     role_ids.push(*role_id);
                 }
             }
-            apply_overrides(base, &overrides, &role_ids).implies(action.permission())
+            apply_overrides(base, &overrides, &role_ids, everyone).implies(action.permission())
         })
         .collect()
+}
+
+/// Send a live event about one channel to the members who may view it right
+/// now. Every channel-scoped event goes out through here, so it follows the
+/// same rules as reading the channel over HTTP.
+pub async fn send_to_channel(
+    state: &AppState,
+    server_id: Uuid,
+    channel_id: Uuid,
+    event: ServerEvent,
+) {
+    let viewers = members_with_permission(state, server_id, channel_id, Action::ViewChannel).await;
+    state.hub.send_to_server(server_id, &viewers, event).await;
 }
 
 /// The channels of `server_id` the user may see: those whose channel-level
@@ -423,10 +509,11 @@ pub async fn visible_channels(
         return Ok(channels);
     }
     let role_ids = applicable_role_ids(state, server_id, ctx.user_id).await;
+    let everyone = everyone_role_id(state, server_id).await;
     let mut out = Vec::with_capacity(channels.len());
     for channel in channels {
         let overrides = channel_overrides(state, channel.id).await?;
-        let permissions = apply_overrides(ctx.permissions, &overrides, &role_ids);
+        let permissions = apply_overrides(ctx.permissions, &overrides, &role_ids, everyone);
         if permissions.implies(Permissions::VIEW_CHANNEL) {
             out.push(channel);
         }

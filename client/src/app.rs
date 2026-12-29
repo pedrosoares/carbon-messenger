@@ -5,10 +5,14 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, CreateEventRequest,
-    ForumPost, Invite, Member, Message, Permissions, ReplyReference, Role, ScheduledEvent,
-    SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, UpdateEventRequest, User,
-    VerificationLevel, INVITE_LINK_PREFIX, PERMISSION_BITS,
+    invite_code_from_input, Activity, Attachment, AuditLogEntry, Channel, ChannelFollow,
+    ChannelKind, ChannelOverride, Conversation, ConversationMessage, CreateEventRequest, ForumPost,
+    Invite, InvokeCommandRequest, Member, Message, ModerationAction, OverrideState, Permissions,
+    ReplyReference, Role, RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server,
+    ServerDetail, ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest,
+    UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen, WelcomeSuggestion,
+    CHANNEL_PERMISSION_BITS, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE,
+    PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -17,8 +21,12 @@ use carbonis_ui::{
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
 
+use crate::activity_window::{ActivityWindow, ActivityWindowEvent, WindowCommand};
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
+use crate::ptt::{self, PttHotkeys};
+use crate::slash;
+use crate::voice::{PttControl, VoiceManager, VoiceStatus};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -40,6 +48,9 @@ const TIMEOUT_PRESETS: &[(&str, i64)] = &[
 ];
 
 /// The emoji offered by the reaction picker.
+/// The most the slash command list grows before scrolling.
+const SLASH_LIST_HEIGHT: f32 = 132.0;
+
 const EMOJI_PICKER: &[&str] = &[
     "\u{1f44d}",
     "\u{1f44e}",
@@ -79,6 +90,11 @@ enum MainView {
     Events,
     Search,
     Settings,
+    /// The per-channel permission overrides of one channel (ticket #43).
+    ChannelOverrides,
+    /// The Activities (embedded games and apps) that can be run in the
+    /// current channel, and those already running in it (ticket #17).
+    Activities,
 }
 
 /// The role being edited in the role-management screen.
@@ -124,6 +140,50 @@ impl RoleEditor {
         for (i, (bit, _)) in PERMISSION_BITS.iter().enumerate() {
             if self.granted.get(i).copied().unwrap_or(false) {
                 out |= *bit;
+            }
+        }
+        out
+    }
+}
+
+/// One role's row in the channel-settings screen: the state chosen for each
+/// channel-level permission, in [`CHANNEL_PERMISSION_BITS`] order.
+struct OverrideRow {
+    role_id: Uuid,
+    role_name: String,
+    /// True when the caller may change this role's overrides: the role sits
+    /// strictly below the caller's highest role, or the caller owns the
+    /// server.
+    manageable: bool,
+    /// One entry per bit in [`CHANNEL_PERMISSION_BITS`], in that order.
+    states: Vec<OverrideState>,
+}
+
+/// The per-channel permission overrides being edited in the channel-settings
+/// screen (ticket #43).
+///
+/// One row per role in the server, each holding one [`OverrideState`] per bit
+/// in [`CHANNEL_PERMISSION_BITS`], in that order, so the selects and the
+/// request cannot drift apart.
+struct ChannelOverridesEditor {
+    channel_id: Uuid,
+    rows: Vec<OverrideRow>,
+}
+
+impl ChannelOverridesEditor {
+    /// The request body: one entry per non-inherit choice.
+    fn request(&self) -> Vec<ChannelOverride> {
+        let mut out = Vec::new();
+        for row in &self.rows {
+            for (i, (bit, _)) in CHANNEL_PERMISSION_BITS.iter().enumerate() {
+                let state = row.states.get(i).copied().unwrap_or(OverrideState::Inherit);
+                if state != OverrideState::Inherit {
+                    out.push(ChannelOverride {
+                        role_id: row.role_id,
+                        permission: *bit,
+                        state,
+                    });
+                }
             }
         }
         out
@@ -190,6 +250,28 @@ struct FollowEditor {
     target_channel_id: Uuid,
 }
 
+/// The welcome-screen form in server settings.
+struct WelcomeEditor {
+    enabled: bool,
+    description: String,
+    /// The suggested channels and the line typed for each.
+    channels: Vec<(Uuid, String)>,
+}
+
+impl WelcomeEditor {
+    fn from_screen(screen: &WelcomeScreen) -> Self {
+        Self {
+            enabled: screen.enabled,
+            description: screen.description.clone(),
+            channels: screen
+                .channels
+                .iter()
+                .map(|c| (c.channel_id, c.line.clone()))
+                .collect(),
+        }
+    }
+}
+
 /// Render Unix milliseconds as the local `YYYY-MM-DD` and `HH:MM` pair used by
 /// the event editor. Empty strings when the timestamp cannot be rendered.
 fn split_local_time(ms: i64) -> (String, String) {
@@ -203,10 +285,16 @@ fn split_local_time(ms: i64) -> (String, String) {
     }
 }
 
+/// The answer to "which slash commands can I run here?".
+type CommandList = Result<Vec<SlashCommand>, String>;
+
 pub struct App {
     // networking
     net: NetHandle,
     evt_rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
+    /// The voice channel connection: join/leave, mute/deafen and the
+    /// participant list.
+    voice: VoiceManager,
 
     // session
     session: Session,
@@ -233,6 +321,16 @@ pub struct App {
     messages: Vec<Message>,
     has_more: bool,
     input: String,
+    /// The slash commands of one channel, loaded when "/" is typed there:
+    /// `None` inside while loading, an error when they cannot be run.
+    slash_commands: Option<(Uuid, Option<CommandList>)>,
+    /// The bot whose command was picked from the list, for when two bots
+    /// share a command name.
+    picked_bot: Option<Uuid>,
+    /// Put the cursor back at the end of the composer on the next frame.
+    refocus_input: bool,
+    /// Names of the slash commands still waiting for their bot.
+    running_commands: Vec<String>,
     /// The message the next sent message replies to, with its quote. Set by
     /// the reply affordance on a message and cleared once the reply is sent
     /// or cancelled.
@@ -242,6 +340,15 @@ pub struct App {
     message_rects: std::collections::HashMap<i64, egui::Rect>,
     /// The message whose emoji picker is currently open, if any.
     emoji_picker_for: Option<i64>,
+
+    // direct messages and group chats (ticket #47)
+    /// The conversation open in the main panel, if any. While it is set the
+    /// conversation view replaces the channel view.
+    open_conversation: Option<Conversation>,
+    /// The messages of [`Self::open_conversation`], oldest first.
+    dm_messages: Vec<ConversationMessage>,
+    /// The text in the conversation composer.
+    dm_input: String,
 
     // file attachments (ticket #21)
     /// Files uploaded to the current channel that are waiting to be sent with
@@ -283,10 +390,44 @@ pub struct App {
     /// A search jump into a forum: the post to open once the list arrives.
     pending_post_message: Option<i64>,
 
+    // threads (ticket #20)
+    /// The current channel's threads, newest activity first.
+    threads: Vec<Thread>,
+    /// Whether the channel's thread list panel is open.
+    show_threads: bool,
+    /// The thread being read; while it is set the thread view replaces the
+    /// channel view.
+    open_thread: Option<Thread>,
+    /// The messages of [`Self::open_thread`], oldest first.
+    thread_messages: Vec<Message>,
+    /// The text in the thread composer.
+    thread_input: String,
+    /// The message a new thread is being started from, with the title draft:
+    /// (message id, title).
+    new_thread: Option<(i64, String)>,
+
+    // activities (ticket #17)
+    /// The Activities registered on the server, offered in the channel's
+    /// activity picker.
+    activities: Vec<Activity>,
+    /// The Activities currently running in the current channel, with their
+    /// participants.
+    running_activities: Vec<RunningActivity>,
+    /// The Activity window currently open, if any. Dropping it closes the
+    /// window; the UI also sends [`Command::LeaveActivity`] so the server
+    /// drops the participant.
+    activity_window: Option<ActivityWindow>,
+    /// Events coming from the Activity window's webview (messages the web app
+    /// sent, and the window closing).
+    activity_out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ActivityWindowEvent>>,
+
     // role management
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
     role_editor: Option<RoleEditor>,
+    /// The channel whose per-channel overrides are open in the settings
+    /// screen (ticket #43); `None` while they are loading.
+    channel_overrides_editor: Option<ChannelOverridesEditor>,
 
     // server settings
     /// The verification level picked in the settings screen.
@@ -294,6 +435,12 @@ pub struct App {
     /// The verification duration picked in the settings screen, in seconds,
     /// held as the user typed it.
     settings_duration: String,
+
+    // welcome screen
+    /// The current server's welcome screen; its `show` flag opens the dialog.
+    welcome: Option<WelcomeScreen>,
+    /// The form in server settings, once the screen has been loaded.
+    welcome_editor: Option<WelcomeEditor>,
 
     // scheduled events
     /// The current server's upcoming events, soonest first.
@@ -313,6 +460,10 @@ pub struct App {
     create_channel_name: String,
     /// The kind picked in the create-channel dialog.
     create_channel_kind: ChannelKind,
+    /// The live state of the stage channel currently open, if any (ticket #11).
+    stage: Option<StageState>,
+    /// The topic draft in the stage start field.
+    stage_topic_draft: String,
 
     // announcement channels
     /// The announcement channel whose follows are being managed.
@@ -335,10 +486,34 @@ pub struct App {
     timeout_target: Option<Uuid>,
     /// The duration picked in the timeout dialog, in seconds.
     timeout_duration_secs: i64,
+    /// The member whose timeout is about to be ended early.
+    end_timeout_target: Option<Uuid>,
+    /// The reason typed in either timeout dialog, for the audit log.
+    moderation_reason: String,
+
+    // moderation: audit log
+    /// The loaded entries of the current server's audit log, newest first.
+    audit_entries: Vec<AuditLogEntry>,
+    /// Whether the server has entries older than those loaded.
+    audit_has_more: bool,
 
     // status
     ws_connected: bool,
     toasts: Toasts<()>,
+
+    // push-to-talk (ticket #26)
+    /// The push-to-talk state shared with the voice task and the global-hotkey
+    /// listener.
+    ptt: PttControl,
+    /// The system-wide hotkey registration, when the platform allows it.
+    ptt_hotkeys: Option<PttHotkeys>,
+    /// Why the global hotkey could not be registered, shown in the voice
+    /// settings dialog.
+    ptt_error: Option<String>,
+    /// The voice settings dialog is open.
+    voice_settings_open: bool,
+    /// The dialog is waiting for the next key press to bind.
+    ptt_capturing: bool,
 }
 
 impl App {
@@ -351,6 +526,39 @@ impl App {
 
         let session = Session::load();
         let server_url = session.server_url.clone();
+
+        // Push-to-talk (ticket #26): restore the stored mode and key, then
+        // register the key system-wide so it works while the app is not
+        // focused. On Wayland the registration fails; the UI says so.
+        let ptt = PttControl::new();
+        ptt.set_enabled(session.voice_ptt_enabled);
+        let mut ptt_hotkeys = None;
+        let mut ptt_error = None;
+        match PttHotkeys::new() {
+            Ok(mut hotkeys) => {
+                ptt::spawn_event_loop(ptt.clone(), hotkeys.current_id());
+                if !session.voice_ptt_key.is_empty() {
+                    match session
+                        .voice_ptt_key
+                        .parse::<global_hotkey::hotkey::HotKey>()
+                    {
+                        Ok(hotkey) => {
+                            if let Err(e) = hotkeys.set_key(hotkey) {
+                                ptt_error = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            ptt_error =
+                                Some("The stored push-to-talk key is not valid.".to_string());
+                        }
+                    }
+                }
+                ptt_hotkeys = Some(hotkeys);
+            }
+            Err(e) => ptt_error = Some(e),
+        }
+
+        let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone(), ptt.clone());
         let (net, evt_rx) = net::spawn(cc.egui_ctx.clone(), session.clone(), handle);
 
         // If we have a stored token, start on the main screen and validate it
@@ -364,6 +572,7 @@ impl App {
         Self {
             net,
             evt_rx,
+            voice,
             session,
             screen,
             user: None,
@@ -383,9 +592,16 @@ impl App {
             messages: Vec::new(),
             has_more: false,
             input: String::new(),
+            slash_commands: None,
+            picked_bot: None,
+            refocus_input: false,
+            running_commands: Vec::new(),
             replying_to: None,
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
+            open_conversation: None,
+            dm_messages: Vec::new(),
+            dm_input: String::new(),
             pending_attachments: Vec::new(),
             attachment_images: std::collections::HashMap::new(),
             search_query: String::new(),
@@ -400,10 +616,25 @@ impl App {
             post_draft: None,
             posting: false,
             pending_post_message: None,
+
+            // threads (ticket #20)
+            threads: Vec::new(),
+            show_threads: false,
+            open_thread: None,
+            thread_messages: Vec::new(),
+            thread_input: String::new(),
+            new_thread: None,
+            activities: Vec::new(),
+            running_activities: Vec::new(),
+            activity_window: None,
+            activity_out_rx: None,
             view: MainView::Chat,
             role_editor: None,
+            channel_overrides_editor: None,
             settings_level: VerificationLevel::None,
             settings_duration: String::new(),
+            welcome: None,
+            welcome_editor: None,
             events: Vec::new(),
             event_editor: None,
             confirm_delete_event: None,
@@ -415,6 +646,8 @@ impl App {
             show_create_channel: false,
             create_channel_name: String::new(),
             create_channel_kind: ChannelKind::Text,
+            stage: None,
+            stage_topic_draft: String::new(),
             follow_editor: None,
             follows: Vec::new(),
             follow_target_channels: Vec::new(),
@@ -423,8 +656,17 @@ impl App {
             confirm_delete_role: None,
             timeout_target: None,
             timeout_duration_secs: DEFAULT_TIMEOUT_SECS,
+            end_timeout_target: None,
+            moderation_reason: String::new(),
+            audit_entries: Vec::new(),
+            audit_has_more: false,
             ws_connected: false,
             toasts: Toasts::default(),
+            ptt,
+            ptt_hotkeys,
+            ptt_error,
+            voice_settings_open: false,
+            ptt_capturing: false,
         }
     }
 
@@ -486,6 +728,12 @@ impl App {
             Event::ServerDetail(detail) => {
                 self.apply_server_detail(detail);
             }
+            // The channel list was re-fetched after overrides or roles
+            // changed (ticket #44): swap it in without disturbing the open
+            // channel unless that channel is no longer visible.
+            Event::ServerDetailRefreshed(detail) => {
+                self.apply_server_detail_refreshed(detail);
+            }
             Event::Roles(roles) => {
                 self.roles = sort_roles(roles);
                 // Drop the editor if the role it was editing went away.
@@ -495,6 +743,53 @@ impl App {
                             self.role_editor = None;
                         }
                     }
+                }
+            }
+            Event::AuditLog {
+                server_id,
+                before,
+                page,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) != Some(server_id) {
+                    return; // stale
+                }
+                match before {
+                    None => self.audit_entries = page.entries,
+                    // Only extend the list the page was asked for.
+                    Some(before) if self.audit_entries.last().map(|e| e.id) == Some(before) => {
+                        self.audit_entries.extend(page.entries);
+                    }
+                    Some(_) => return,
+                }
+                self.audit_has_more = page.has_more;
+            }
+            // The stored overrides of the channel whose settings are open
+            // (ticket #43): build or refresh the editor.
+            Event::ChannelOverrides {
+                channel_id,
+                overrides,
+            } => {
+                if self.channel_overrides_editor.as_ref().map(|e| e.channel_id) == Some(channel_id)
+                    || self.view == MainView::ChannelOverrides
+                {
+                    self.apply_channel_overrides(&overrides);
+                }
+            }
+            Event::Welcome(screen) => {
+                if self.current_server.as_ref().map(|s| s.id) != Some(screen.server_id) {
+                    return; // stale
+                }
+                // Fill the settings form once; never overwrite what is typed.
+                if self.view == MainView::Settings && self.welcome_editor.is_none() {
+                    self.welcome_editor = Some(WelcomeEditor::from_screen(&screen));
+                }
+                self.welcome = Some(screen);
+            }
+            Event::WelcomeSaved(screen) => {
+                self.toasts.add(Toast::new("Welcome screen saved."));
+                if self.current_server.as_ref().map(|s| s.id) == Some(screen.server_id) {
+                    self.welcome_editor = Some(WelcomeEditor::from_screen(&screen));
+                    self.welcome = Some(screen);
                 }
             }
             Event::Events(events) => {
@@ -528,6 +823,24 @@ impl App {
                 self.posting = false;
                 self.toasts.add(Toast::new(msg));
             }
+            Event::Threads {
+                channel_id,
+                threads,
+            } => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale
+                }
+                self.threads = threads;
+            }
+            Event::ThreadMessages {
+                thread_id,
+                messages,
+            } => {
+                if self.open_thread.as_ref().map(|t| t.id) != Some(thread_id) {
+                    return; // stale
+                }
+                self.thread_messages = messages;
+            }
             Event::Follows(follows) => {
                 self.follows = follows;
             }
@@ -545,9 +858,36 @@ impl App {
                     None => self.follow_target_channels.push((server_id, channels)),
                 }
             }
+            Event::VoiceTokenReady {
+                channel_id,
+                url,
+                token,
+                can_publish,
+            } => {
+                // The server checked join permission before issuing the token;
+                // connect to the media server with it. A listen-only token
+                // (stage audience) connects without publishing the mic.
+                let name = self
+                    .user
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .unwrap_or_default();
+                self.voice.join(url, token, name, channel_id, can_publish);
+            }
+            // The live state of a stage channel changed (ticket #11). Update
+            // the panel, and if the local user's speaker status changed while
+            // connected to this stage, rejoin so the media server enforces the
+            // new publish permission (an audience member must not publish).
+            Event::Stage(stage) => self.apply_stage(stage),
             // A file upload finished: show it as a pending attachment in the
-            // composer, and fetch a preview if it is an image.
-            Event::AttachmentUploaded(attachment) => {
+            // composer, and fetch a preview if it is an image. The upload may
+            // have finished after the user switched channels; a file picked in
+            // one channel must never ride into another channel's composer, so
+            // only accept the result for the channel it was uploaded to.
+            Event::AttachmentUploaded(channel_id, attachment) => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale: the user left the channel while it uploaded
+                }
                 self.pending_attachments.push(attachment.clone());
                 if self.is_image(&attachment) {
                     self.net
@@ -598,6 +938,44 @@ impl App {
                 self.search_ran = true;
                 self.search_busy = false;
             }
+            // A DM was started (or reused): open the conversation view and
+            // load its history (ticket #47).
+            Event::DmOpened(conversation) => {
+                self.open_conversation = Some(conversation.clone());
+                self.dm_messages = Vec::new();
+                self.dm_input = String::new();
+                self.net.send(Command::OpenConversation {
+                    conversation_id: conversation.id,
+                });
+            }
+            Event::ConversationMessages {
+                conversation_id,
+                messages,
+                prepend,
+                ..
+            } => {
+                if self
+                    .open_conversation
+                    .as_ref()
+                    .map(|c| c.id)
+                    .is_none_or(|id| id != conversation_id)
+                {
+                    return; // stale
+                }
+                if prepend {
+                    // Older history: put it before what we have, no duplicates.
+                    let existing_first = self.dm_messages.first().map(|m| m.id);
+                    for m in messages.into_iter().rev() {
+                        if existing_first.is_none_or(|first| m.id < first) {
+                            self.dm_messages.insert(0, m);
+                        }
+                    }
+                } else if self.dm_messages.is_empty() {
+                    self.dm_messages = messages;
+                } else {
+                    self.append_dm_messages(messages);
+                }
+            }
             // A window of messages centred on a search result: replace the
             // current channel's list and scroll to the target once rendered.
             Event::MessagesAround {
@@ -617,6 +995,21 @@ impl App {
                 self.scroll_pending = true;
             }
             Event::Live(event) => self.handle_live(event),
+            Event::Commands { channel_id, result } => {
+                if let Some((id, commands)) = &mut self.slash_commands {
+                    if *id == channel_id {
+                        *commands = Some(result);
+                    }
+                }
+            }
+            Event::CommandFinished { name, error } => {
+                if let Some(at) = self.running_commands.iter().position(|n| *n == name) {
+                    self.running_commands.remove(at);
+                }
+                if let Some(error) = error {
+                    self.toasts.add(Toast::new(format!("/{name}: {error}")));
+                }
+            }
             Event::WsReady => {
                 self.ws_connected = true;
                 // Catch up on posts created while disconnected.
@@ -627,6 +1020,18 @@ impl App {
                 self.invite = Some(invite);
                 self.show_invite = true;
             }
+            Event::Activities(activities) => {
+                self.activities = activities;
+            }
+            Event::RunningActivities {
+                channel_id,
+                activities,
+            } => {
+                // Only apply if this is still the open channel.
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    self.running_activities = activities;
+                }
+            }
             Event::LoggedOut => {
                 self.reset_to_auth();
             }
@@ -634,6 +1039,19 @@ impl App {
     }
 
     fn handle_live(&mut self, event: ServerEvent) {
+        // A moderation action adds to the audit log: refresh it when shown.
+        if let ServerEvent::MemberTimedOut { server_id, .. }
+        | ServerEvent::MemberTimeoutRemoved { server_id, .. }
+        | ServerEvent::MemberBanned { server_id, .. }
+        | ServerEvent::MemberUnbanned { server_id, .. } = &event
+        {
+            if self.view == MainView::Settings
+                && self.current_server.as_ref().map(|s| s.id) == Some(*server_id)
+                && self.can_view_audit_log()
+            {
+                self.load_audit_log(None);
+            }
+        }
         match event {
             ServerEvent::MessageCreated {
                 server_id,
@@ -651,6 +1069,63 @@ impl App {
                     && self.current_channel.as_ref().map(|c| c.id) == Some(post.channel_id)
                 {
                     self.add_post(post);
+                }
+            }
+            // A new thread appears in the channel's thread list live
+            // (ticket #20).
+            ServerEvent::ThreadCreated {
+                server_id,
+                channel_id,
+                thread,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                    && !self.threads.iter().any(|t| t.id == thread.id)
+                {
+                    self.threads.push(thread);
+                    self.threads.sort_by_key(|t| {
+                        (
+                            std::cmp::Reverse(t.last_message_at),
+                            std::cmp::Reverse(t.id),
+                        )
+                    });
+                }
+            }
+            // A thread message arrives live: show it in the open thread, and
+            // keep the thread list's counters in step (ticket #20).
+            ServerEvent::ThreadMessageCreated {
+                server_id,
+                channel_id,
+                thread_id,
+                message,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                {
+                    let created_at = message.created_at;
+                    let is_open = self.open_thread.as_ref().map(|t| t.id) == Some(thread_id);
+                    if is_open && !self.thread_messages.iter().any(|m| m.id == message.id) {
+                        self.thread_messages.push(message);
+                    }
+                    // Keep the open thread's own header counters in step too.
+                    if is_open {
+                        if let Some(thread) = self.open_thread.as_mut() {
+                            thread.reply_count += 1;
+                            thread.last_message_at = created_at;
+                        }
+                    }
+                    if let Some(thread) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        thread.reply_count += 1;
+                        thread.last_message_at = created_at;
+                    }
+                    // Keep the thread list ordered by newest activity, so the
+                    // thread that just received a message moves to the top.
+                    self.threads.sort_by_key(|t| {
+                        (
+                            std::cmp::Reverse(t.last_message_at),
+                            std::cmp::Reverse(t.id),
+                        )
+                    });
                 }
             }
             ServerEvent::ChannelCreated { server_id, channel } => {
@@ -698,6 +1173,11 @@ impl App {
                 if in_current {
                     if let Some(member) = self.members.iter_mut().find(|m| m.user_id == user_id) {
                         member.role_ids = role_ids;
+                    }
+                    // The signed-in user's own roles changed, so their channel
+                    // visibility may have changed too (ticket #44).
+                    if self.session.user.as_ref().map(|u| u.id) == Some(user_id) {
+                        self.net.send(Command::RefreshServerDetail { server_id });
                     }
                 }
             }
@@ -750,11 +1230,19 @@ impl App {
                             self.roles = sort_roles(std::mem::take(&mut self.roles));
                         }
                     }
+                    // A role's permissions changed, so channel visibility may
+                    // have changed too (ticket #44).
+                    self.net.send(Command::RefreshServerDetail { server_id });
                 }
             }
             ServerEvent::RoleDeleted { server_id, role_id } => {
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
                     self.roles.retain(|r| r.id != role_id);
+                    // A stale id here would be sent back with the member's
+                    // next role assignment, which the server refuses.
+                    for member in &mut self.members {
+                        member.role_ids.retain(|id| *id != role_id);
+                    }
                     if self
                         .role_editor
                         .as_ref()
@@ -763,6 +1251,24 @@ impl App {
                     {
                         self.role_editor = None;
                     }
+                }
+            }
+            // The channel's overrides changed (ticket #43). If the settings
+            // screen is open on that channel, refresh it live.
+            ServerEvent::ChannelOverridesUpdated {
+                server_id,
+                channel_id,
+                overrides,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    if self.channel_overrides_editor.as_ref().map(|e| e.channel_id)
+                        == Some(channel_id)
+                    {
+                        self.apply_channel_overrides(&overrides);
+                    }
+                    // The channel list may have changed: channels appear and
+                    // disappear without reconnecting (ticket #44).
+                    self.net.send(Command::RefreshServerDetail { server_id });
                 }
             }
             ServerEvent::MessageReactionsUpdated {
@@ -850,26 +1356,249 @@ impl App {
                 }
             }
             // The start notice is shown as a toast so the member is told an
-            // event has begun, wherever they are in the app.
+            // event has begun, wherever they are in the app. The server only
+            // sends it to members of the event's server, so it is not tied to
+            // the server that happens to be open.
             ServerEvent::EventStarting { server_id, event } => {
-                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
-                    self.toasts
-                        .add(Toast::new(format!("“{}” is starting now", event.name)));
+                self.toasts.add(Toast::new(event_start_notice(
+                    &self.servers,
+                    server_id,
+                    &event.name,
+                )));
+            }
+            // The stage state changed on the server (ticket #11). Update the
+            // panel if this stage is the one open.
+            ServerEvent::StageState {
+                server_id,
+                channel_id,
+                state,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.stage.as_ref().map(|s| s.channel_id) == Some(channel_id)
+                {
+                    self.apply_stage(state);
                 }
             }
-            // Direct messages arrive over the socket, but the DM screens are
-            // a separate ticket; nothing to do with them yet.
+            // Direct messages arrive over the socket: show them in the open
+            // conversation, if that is the one they belong to (ticket #47).
+            ServerEvent::DmMessageCreated {
+                conversation_id,
+                message,
+            } => {
+                if self
+                    .open_conversation
+                    .as_ref()
+                    .map(|c| c.id)
+                    .is_some_and(|id| id == conversation_id)
+                {
+                    self.append_dm_messages(vec![message]);
+                }
+            }
             // Channel permission overrides are enforced server-side; the
-            // client ignores the event for now (hiding channels and filtering
-            // live events are follow-up tickets).
-            ServerEvent::DmMessageCreated { .. }
+            // client applies them live in handle_live (ticket #43).
+            // Command invocations are only sent to bots.
+            ServerEvent::CommandInvoked { .. }
             | ServerEvent::MessageDeleted { .. }
-            | ServerEvent::ChannelOverridesUpdated { .. }
             | ServerEvent::Ready => {}
+            // An Activity started in a channel, or its participant list
+            // changed (ticket #17). Keep the channel's running-activities
+            // list and the open window in sync.
+            ServerEvent::ActivityStarted {
+                channel_id,
+                activity,
+                participants,
+                ..
+            } => {
+                // If the open window is this Activity, refresh its
+                // participant list.
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity.id {
+                        window.send(WindowCommand::SetParticipants(participants.clone()));
+                    }
+                }
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    match self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity.id)
+                    {
+                        Some(running) => running.participants = participants,
+                        None => self.running_activities.push(RunningActivity {
+                            activity,
+                            participants,
+                        }),
+                    }
+                }
+            }
+            // A member joined an Activity that was already running (ticket
+            // #17).
+            ServerEvent::ActivityJoined {
+                channel_id,
+                activity_id,
+                participants,
+                ..
+            } => {
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity_id {
+                        window.send(WindowCommand::SetParticipants(participants.clone()));
+                    }
+                }
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    if let Some(running) = self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity_id)
+                    {
+                        running.participants = participants;
+                    }
+                }
+            }
+            // A member left an Activity (ticket #17).
+            ServerEvent::ActivityLeft {
+                channel_id,
+                activity_id,
+                user_id,
+                ..
+            } => {
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    if let Some(running) = self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity_id)
+                    {
+                        running.participants.retain(|p| p.user_id != user_id);
+                    }
+                }
+            }
+            // A message relayed between Activity participants (ticket #17).
+            // Forward it into the open window if it belongs to it.
+            ServerEvent::ActivityMessage {
+                channel_id,
+                activity_id,
+                from,
+                payload,
+                ..
+            } => {
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity_id {
+                        window.send(WindowCommand::RelayMessage {
+                            from: from.username,
+                            payload,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // -- activities (ticket #17) -----------------------------------------
+
+    /// Open the companion window for an Activity and join it. The first
+    /// member to join starts the Activity; later members join it. The server
+    /// checks that the caller may view the channel before adding them as a
+    /// participant (NFR-2).
+    fn start_activity(&mut self, activity: &Activity) {
+        let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
+            return;
+        };
+        // Close any window already open for another Activity.
+        self.close_activity_window();
+
+        let username = self
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_else(|| "you".to_string());
+        // The participants we know of: the running list for this Activity, or
+        // none. The server confirms with ActivityStarted/Joined.
+        let participants: Vec<carbonis_protocol::ActivityParticipant> = self
+            .running_activities
+            .iter()
+            .find(|r| r.activity.id == activity.id)
+            .map(|r| r.participants.clone())
+            .unwrap_or_default();
+
+        // Resolve the Activity URL: the example activity is served by the
+        // server at a relative path, so resolve it against the base URL.
+        let url = resolve_activity_url(&self.session.server_url, &activity.url);
+
+        let (window, out_rx) = ActivityWindow::open(
+            channel_id,
+            activity.id,
+            format!("{} — Carbonis", activity.name),
+            url,
+            username,
+            participants,
+        );
+        self.activity_window = Some(window);
+        self.activity_out_rx = Some(out_rx);
+
+        // Ask the server to add us as a participant.
+        self.net.send(Command::JoinActivity {
+            channel_id,
+            activity_id: activity.id,
+        });
+    }
+
+    /// Close the open Activity window and leave the Activity on the server.
+    fn close_activity_window(&mut self) {
+        if let Some(window) = self.activity_window.take() {
+            let channel_id = window.channel_id;
+            let activity_id = window.activity_id;
+            // Dropping the window asks the window thread to exit.
+            drop(window);
+            self.activity_out_rx = None;
+            // Tell the server to drop us as a participant.
+            self.net.send(Command::LeaveActivity {
+                channel_id,
+                activity_id,
+            });
+        }
+    }
+
+    /// Drain events from the Activity window's webview: messages the web app
+    /// sent are relayed to the other participants, and a closed window leaves
+    /// the Activity.
+    fn drain_activity_window(&mut self) {
+        let mut closed = false;
+        if let Some(rx) = &mut self.activity_out_rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    ActivityWindowEvent::Message(payload) => {
+                        if let (Some(window), Some(channel)) =
+                            (&self.activity_window, &self.current_channel)
+                        {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) {
+                                self.net.send(Command::SendActivityMessage {
+                                    channel_id: channel.id,
+                                    activity_id: window.activity_id,
+                                    payload: value,
+                                });
+                            }
+                        }
+                    }
+                    ActivityWindowEvent::Closed => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if closed {
+            self.close_activity_window();
         }
     }
 
     fn apply_server_detail(&mut self, detail: ServerDetail) {
+        // Another server's welcome screen and form do not carry over.
+        if self.current_server.as_ref().map(|s| s.id) != Some(detail.server.id) {
+            self.welcome = None;
+            self.welcome_editor = None;
+        }
+        // Opening a server returns to its channel view (ticket #47).
+        self.open_conversation = None;
+        self.dm_messages.clear();
+        self.dm_input = String::new();
         self.current_server = Some(detail.server.clone());
         self.channels = detail.channels;
         self.members = detail.members;
@@ -885,6 +1614,9 @@ impl App {
         self.confirm_delete_event = None;
         if let Some(server) = &self.current_server {
             self.net.send(Command::LoadEvents {
+                server_id: server.id,
+            });
+            self.net.send(Command::LoadWelcome {
                 server_id: server.id,
             });
         }
@@ -906,10 +1638,50 @@ impl App {
             // The channel is not visible (access removed since the search) or
             // the result is a DM; fall through to the default below.
         }
-        if let Some(first) = self.channels.first().cloned() {
+        // A voice channel is joined, not opened, so it is never the default.
+        let first = self.channels.iter().find(|c| c.kind != ChannelKind::Voice);
+        if let Some(first) = first.cloned() {
             self.select_channel(first);
         } else {
             self.current_channel = None;
+        }
+    }
+
+    /// Apply a re-fetched server detail (ticket #44): swap in the new channel
+    /// list so channels appear and disappear without reconnecting. If the open
+    /// channel is no longer visible, clear its state and switch to another
+    /// channel.
+    fn apply_server_detail_refreshed(&mut self, detail: ServerDetail) {
+        if self.current_server.as_ref().map(|s| s.id) != Some(detail.server.id) {
+            return; // stale: the user moved to another server meanwhile
+        }
+        self.channels = detail.channels;
+        let lost = self
+            .current_channel
+            .as_ref()
+            .is_some_and(|open| !self.channels.iter().any(|c| c.id == open.id));
+        if !lost {
+            return;
+        }
+        // The open channel is hidden now: drop its state and move on.
+        self.messages.clear();
+        self.has_more = false;
+        self.replying_to = None;
+        self.pending_attachments.clear();
+        self.message_rects.clear();
+        self.scroll_to_message = None;
+        self.scroll_pending = false;
+        self.clear_forum();
+        self.clear_threads();
+        // A voice channel is joined, not opened, so it is never the fallback.
+        let next = self
+            .channels
+            .iter()
+            .find(|c| c.kind != ChannelKind::Voice)
+            .cloned();
+        match next {
+            Some(channel) => self.select_channel(channel),
+            None => self.current_channel = None,
         }
     }
 
@@ -1007,6 +1779,68 @@ impl App {
         self.pending_post_message = None;
     }
 
+    /// Forget the current channel's threads (ticket #20).
+    fn clear_threads(&mut self) {
+        self.threads.clear();
+        self.show_threads = false;
+        self.open_thread = None;
+        self.thread_messages.clear();
+        self.thread_input.clear();
+        self.new_thread = None;
+    }
+
+    /// Ask the server for the current channel's thread list (ticket #20).
+    fn load_threads(&mut self) {
+        if let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) {
+            self.net.send(Command::LoadThreads {
+                server_id: server.id,
+                channel_id: channel.id,
+            });
+        }
+    }
+
+    /// Open a thread: switch the message view to it and load its messages
+    /// (ticket #20).
+    fn open_thread(&mut self, thread: Thread) {
+        self.open_thread = Some(thread);
+        self.thread_messages.clear();
+        self.thread_input.clear();
+        self.show_threads = false;
+        self.load_thread_messages();
+    }
+
+    /// Leave the open thread and go back to the channel view (ticket #20).
+    fn close_thread(&mut self) {
+        self.open_thread = None;
+        self.thread_messages.clear();
+        self.thread_input.clear();
+        self.load_threads();
+    }
+
+    fn load_thread_messages(&mut self) {
+        if let Some(thread) = &self.open_thread {
+            self.net.send(Command::LoadThreadMessages {
+                thread_id: thread.id,
+            });
+        }
+    }
+
+    /// Send the thread composer's text (ticket #20). The message comes back
+    /// over the WebSocket like every other message.
+    fn send_thread_message(&mut self) {
+        let content = self.thread_input.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        if let Some(thread) = &self.open_thread {
+            self.net.send(Command::SendThreadMessage {
+                thread_id: thread.id,
+                content,
+            });
+            self.thread_input.clear();
+        }
+    }
+
     fn append_messages(&mut self, mut messages: Vec<Message>) {
         messages.sort_by_key(|m| m.id);
         let last = self.messages.last().map(|m| m.id).unwrap_or(0);
@@ -1016,6 +1850,18 @@ impl App {
             }
         }
         self.request_missing_previews();
+    }
+
+    /// Append conversation messages, keeping the list sorted and free of
+    /// duplicates (ticket #47).
+    fn append_dm_messages(&mut self, mut messages: Vec<ConversationMessage>) {
+        messages.sort_by_key(|m| m.id);
+        let last = self.dm_messages.last().map(|m| m.id).unwrap_or(0);
+        for m in messages {
+            if m.id > last {
+                self.dm_messages.push(m);
+            }
+        }
     }
 
     /// Whether an attachment's content type is an image we can preview.
@@ -1054,6 +1900,12 @@ impl App {
         self.follow_editor = None;
         self.follows.clear();
         self.clear_forum();
+        // Choosing a channel leaves any open conversation (ticket #47).
+        self.open_conversation = None;
+        self.dm_messages.clear();
+        self.dm_input = String::new();
+        // Threads belong to the channel they were started in (ticket #20).
+        self.clear_threads();
         if let Some(server) = &self.current_server {
             self.net.send(Command::SelectChannel {
                 server_id: server.id,
@@ -1061,6 +1913,544 @@ impl App {
             });
         }
         self.load_posts();
+        self.load_threads();
+        // Activities running in this channel, and the catalog of Activities
+        // that can be started here (ticket #17).
+        self.running_activities.clear();
+        self.net.send(Command::ListActivities);
+        self.net.send(Command::ListChannelActivities {
+            channel_id: channel.id,
+        });
+    }
+
+    /// Ask the server for a voice access token and connect to the media
+    /// server with it. The server checks join permission before issuing the
+    /// token (NFR-2), so a member without Connect is refused here.
+    fn join_voice(&mut self, channel: &Channel) {
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::VoiceToken {
+                server_id: server.id,
+                channel_id: channel.id,
+            });
+        }
+    }
+
+    /// Apply a new stage state (ticket #11). Updates the panel, and if the
+    /// local user's speaker status changed while connected to this stage,
+    /// rejoins so the media server enforces the new publish permission: a
+    /// speaker who is moved back to the audience gets a listen-only token, so
+    /// they are muted for everyone.
+    fn apply_stage(&mut self, stage: StageState) {
+        let me = self.user.as_ref().map(|u| u.id).unwrap_or_default();
+        let was_speaker = self
+            .stage
+            .as_ref()
+            .map(|s| s.speakers.contains(&me))
+            .unwrap_or(false);
+        let is_speaker = stage.speakers.contains(&me);
+        let connected_to_stage = self.voice.state().channel_id == Some(stage.channel_id);
+        self.stage = Some(stage.clone());
+        if connected_to_stage && was_speaker != is_speaker {
+            if let Some(channel) = self
+                .channels
+                .iter()
+                .find(|c| c.id == stage.channel_id)
+                .cloned()
+            {
+                self.join_voice(&channel);
+            }
+        }
+    }
+
+    /// The panel shown under the voice channel list while connected: who is
+    /// in the channel, who is speaking, and the mute/deafen/disconnect
+    /// controls.
+    fn ui_voice_panel(&mut self, ui: &mut Ui) {
+        let state = self.voice.state();
+        let Some(channel_id) = state.channel_id else {
+            // Not connected: surface the last join error, if any.
+            if let Some(err) = state.error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(err)
+                        .small()
+                        .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                );
+            }
+            return;
+        };
+        let channel_name = self
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Voice".to_string());
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Voice: {channel_name}"))
+                    .small()
+                    .strong(),
+            );
+            let status = match state.status {
+                VoiceStatus::Connecting => "connecting…",
+                VoiceStatus::Connected => "connected",
+                VoiceStatus::Disconnected => "",
+            };
+            ui.label(RichText::new(status).small().weak());
+        });
+
+        // Participants: the local user first, then everyone else. Speaking
+        // participants are highlighted in the brand colour.
+        for p in &state.participants {
+            let name = if p.is_self {
+                format!("{} (you)", p.name)
+            } else {
+                p.name.clone()
+            };
+            let mut text = RichText::new(name).small();
+            if p.speaking {
+                text = text.color(BRAND).strong();
+            }
+            ui.horizontal(|ui| {
+                ui.label(text);
+                if p.muted {
+                    ui.label(RichText::new("(muted)").small().weak());
+                }
+            });
+        }
+
+        // The controls wrap so they never overflow the narrow sidebar: Mute
+        // and Deafen share a row when they fit, Disconnect gets its own row.
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let mute_label = if state.muted { "Unmute" } else { "Mute" };
+            if ui
+                .small_button(mute_label)
+                .on_hover_text("Stop others hearing you")
+                .clicked()
+            {
+                self.voice.set_muted(!state.muted);
+            }
+            let deafen_label = if state.deafened { "Undeafen" } else { "Deafen" };
+            if ui
+                .small_button(deafen_label)
+                .on_hover_text("Stop hearing others")
+                .clicked()
+            {
+                self.voice.set_deafened(!state.deafened);
+            }
+        });
+        if ui.small_button("Disconnect").clicked() {
+            self.voice.leave();
+        }
+
+        // Push-to-talk hint (ticket #26): tell the user the key is live while
+        // the mode is on, so they know the microphone is gated by the key.
+        if self.ptt.state().enabled {
+            let key_label = if self.session.voice_ptt_key.is_empty() {
+                "no key bound".to_string()
+            } else {
+                ptt::format_hotkey(&self.session.voice_ptt_key)
+            };
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Push-to-talk: hold {key_label} to talk"))
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    /// Handles push-to-talk input (ticket #26).
+    ///
+    /// Two jobs:
+    /// - While the voice settings dialog is capturing a key, bind the next key
+    ///   press to it.
+    /// - When the system does not allow global hotkeys (Wayland), fall back to
+    ///   watching the app's own key events, so push-to-talk still works while
+    ///   the window is focused.
+    fn handle_ptt_input(&mut self, ctx: &egui::Context) {
+        // Collect this frame's key events once.
+        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        if self.ptt_capturing {
+            for event in &events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if *key == egui::Key::Escape {
+                        // Escape cancels the capture.
+                        self.ptt_capturing = false;
+                        return;
+                    }
+                    if ptt::is_modifier_key(*key) {
+                        // A bare modifier cannot be the key; wait for a real
+                        // key press (its modifiers are picked up below).
+                        continue;
+                    }
+                    let Some(code) = ptt::egui_key_to_code(*key) else {
+                        self.toasts
+                            .add(Toast::new("That key cannot be used for push-to-talk."));
+                        continue;
+                    };
+                    let hotkey =
+                        global_hotkey::hotkey::HotKey::new(ptt::egui_modifiers(*modifiers), code);
+                    // Register system-wide when the platform allows it.
+                    let mut registered = true;
+                    if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
+                        match hotkeys.set_key(hotkey) {
+                            Ok(()) => self.ptt_error = None,
+                            Err(e) => {
+                                self.ptt_error = Some(e);
+                                registered = false;
+                            }
+                        }
+                    }
+                    if registered {
+                        self.session.voice_ptt_key = hotkey.to_string();
+                        self.session.save();
+                    }
+                    self.ptt_capturing = false;
+                    return;
+                }
+            }
+            return;
+        }
+
+        // Fallback for platforms without global hotkeys (Wayland): watch the
+        // app's own key events while push-to-talk is on.
+        if self.ptt_hotkeys.is_some() || !self.ptt.state().enabled {
+            return;
+        }
+        let Ok(bound) = self
+            .session
+            .voice_ptt_key
+            .parse::<global_hotkey::hotkey::HotKey>()
+        else {
+            return;
+        };
+        for event in &events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+            {
+                let physical = physical_key.unwrap_or(*key);
+                if ptt::egui_key_to_code(physical) == Some(bound.key)
+                    && ptt::egui_modifiers(*modifiers).unwrap_or_default() == bound.mods
+                {
+                    self.ptt.set_pressed(*pressed);
+                }
+            }
+        }
+    }
+
+    /// The voice settings dialog (ticket #26): push-to-talk mode and its key.
+    fn ui_voice_settings(&mut self, ui: &mut Ui) {
+        let mut open = self.voice_settings_open;
+        let mut set_enabled = None;
+        let mut start_capture = false;
+        let mut clear_key = false;
+        let answer = Dialog::new(&mut open, "Voice settings")
+            .action("Done", ())
+            .show_with(ui, |ui| {
+                ui.add_space(4.0);
+
+                // Push-to-talk mode toggle.
+                let mut enabled = self.session.voice_ptt_enabled;
+                if ui
+                    .add(Checkbox::new(
+                        &mut enabled,
+                        "Push-to-talk (send my microphone only while the key is held)",
+                    ))
+                    .changed()
+                {
+                    set_enabled = Some(enabled);
+                }
+
+                ui.add_space(8.0);
+
+                // The bound key.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Push-to-talk key:").strong());
+                    let key_label = if self.session.voice_ptt_key.is_empty() {
+                        "Not set".to_string()
+                    } else {
+                        ptt::format_hotkey(&self.session.voice_ptt_key)
+                    };
+                    ui.label(RichText::new(key_label).monospace());
+                    let capture_label = if self.ptt_capturing {
+                        "Press a key… (Esc cancels)"
+                    } else {
+                        "Change key"
+                    };
+                    if ui.add(Button::tonal(capture_label)).clicked() {
+                        start_capture = true;
+                    }
+                    if !self.session.voice_ptt_key.is_empty()
+                        && ui
+                            .add(Button::text("Clear"))
+                            .on_hover_text("Remove the push-to-talk key")
+                            .clicked()
+                    {
+                        clear_key = true;
+                    }
+                });
+
+                // Platform note: global hotkeys may not be available under
+                // some Wayland compositors. Say so where that is the case.
+                if self.ptt_hotkeys.is_none() {
+                    ui.add_space(8.0);
+                    let note = if ptt::is_wayland() {
+                        "This session runs under Wayland, which does not allow global hotkeys. \
+                         Push-to-talk only works while the Carbonis window is focused."
+                    } else {
+                        "The system does not allow global hotkeys here, so push-to-talk only \
+                         works while the Carbonis window is focused."
+                    };
+                    ui.colored_label(Color32::from_rgb(0xF2, 0xB8, 0xB5), note);
+                } else if let Some(err) = &self.ptt_error {
+                    ui.add_space(8.0);
+                    ui.colored_label(Color32::from_rgb(0xF2, 0xB8, 0xB5), err);
+                }
+            });
+        if answer.is_some() || !open {
+            self.voice_settings_open = false;
+            self.ptt_capturing = false;
+        }
+
+        if let Some(enabled) = set_enabled {
+            self.session.voice_ptt_enabled = enabled;
+            self.session.save();
+            self.ptt.set_enabled(enabled);
+            // With no key bound, turning the mode on would mute the
+            // microphone forever; say so.
+            if enabled && self.session.voice_ptt_key.is_empty() {
+                self.toasts.add(Toast::new(
+                    "Set a push-to-talk key below, or your microphone stays muted.",
+                ));
+            }
+        }
+        if start_capture {
+            self.ptt_capturing = true;
+        }
+        if clear_key {
+            self.session.voice_ptt_key.clear();
+            self.session.save();
+            if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
+                hotkeys.clear();
+            }
+        }
+    }
+
+    /// Resolve a user id to a display name from the loaded member list, so the
+    /// stage panel can show who is on stage and who has their hand raised.
+    fn member_name(&self, user_id: Uuid) -> String {
+        if let Some(user) = &self.user {
+            if user.id == user_id {
+                return format!("{} (you)", user.username);
+            }
+        }
+        self.members
+            .iter()
+            .find(|m| m.user_id == user_id)
+            .map(|m| m.username.clone())
+            .unwrap_or_else(|| user_id.to_string()[..8].to_string())
+    }
+
+    /// The panel shown for the open stage channel (ticket #11): the topic, the
+    /// speaker list, the audience list with raised hands, and the controls.
+    ///
+    /// Audience members can raise a hand and join the stage as a listener;
+    /// only members holding the Manage Stage permission see the moderator
+    /// controls (invite / move back / start / end). The server enforces both,
+    /// so hiding the buttons here is presentation only (NFR-2).
+    fn ui_stage_panel(&mut self, ui: &mut Ui) {
+        let Some(channel) = self.current_channel.clone() else {
+            return;
+        };
+        if channel.kind != ChannelKind::Stage {
+            return;
+        }
+        let Some(server) = self.current_server.clone() else {
+            return;
+        };
+        // Make sure the state is loaded for this channel.
+        if self.stage.as_ref().map(|s| s.channel_id) != Some(channel.id) {
+            self.net.send(Command::LoadStage {
+                server_id: server.id,
+                channel_id: channel.id,
+            });
+            return;
+        }
+        let stage = self.stage.clone().unwrap();
+        let me = self.user.as_ref().map(|u| u.id).unwrap_or_default();
+        let i_am_speaker = stage.speakers.contains(&me);
+        let my_hand_up = stage.raised_hands.contains(&me);
+        let can_manage = self.my_permissions().implies(Permissions::MANAGE_STAGE);
+        let connected = self.voice.state().channel_id == Some(channel.id);
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Stage: {}", channel.name))
+                    .small()
+                    .strong(),
+            );
+            if stage.started {
+                ui.label(RichText::new("live").small().color(BRAND).strong());
+            }
+        });
+        if let Some(topic) = &stage.topic {
+            ui.label(RichText::new(topic).small().weak());
+        }
+
+        // Speakers first.
+        ui.add_space(4.0);
+        ui.label(RichText::new("ON STAGE").small().weak());
+        if stage.speakers.is_empty() {
+            ui.label(RichText::new("No speakers yet.").small().weak());
+        }
+        for speaker in &stage.speakers {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(self.member_name(*speaker))
+                        .small()
+                        .color(BRAND),
+                );
+                if can_manage
+                    && *speaker != me
+                    && ui
+                        .small_button("Move to audience")
+                        .on_hover_text("Take this speaker off the stage")
+                        .clicked()
+                {
+                    self.net.send(Command::SetStageSpeaker {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                        user_id: *speaker,
+                        speak: false,
+                    });
+                }
+            });
+        }
+
+        // Audience with raised hands.
+        ui.add_space(4.0);
+        ui.label(RichText::new("AUDIENCE").small().weak());
+        if stage.raised_hands.is_empty() {
+            ui.label(RichText::new("No raised hands.").small().weak());
+        }
+        for hand in &stage.raised_hands {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("✋ {}", self.member_name(*hand))).small());
+                if can_manage
+                    && ui
+                        .small_button("Invite")
+                        .on_hover_text("Invite this member on stage")
+                        .clicked()
+                {
+                    self.net.send(Command::SetStageSpeaker {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                        user_id: *hand,
+                        speak: true,
+                    });
+                }
+            });
+        }
+
+        // The local member's own controls.
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if !connected {
+                if ui
+                    .small_button("Join stage")
+                    .on_hover_text("Connect to listen")
+                    .clicked()
+                {
+                    self.join_voice(&channel);
+                }
+            } else {
+                if ui.small_button("Leave").clicked() {
+                    self.voice.leave();
+                }
+            }
+            if !i_am_speaker {
+                let hand_label = if my_hand_up {
+                    "Lower hand"
+                } else {
+                    "Raise hand"
+                };
+                if ui
+                    .small_button(hand_label)
+                    .on_hover_text("Ask to speak")
+                    .clicked()
+                {
+                    self.net.send(Command::SetStageHand {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                        raised: !my_hand_up,
+                    });
+                }
+            }
+        });
+
+        // Moderator controls: start or end the stage with a topic.
+        if can_manage {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new("MODERATE").small().weak());
+            if stage.started {
+                if ui
+                    .small_button("End stage")
+                    .on_hover_text("End the current talk")
+                    .clicked()
+                {
+                    self.net.send(Command::EndStage {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                    });
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextField::new(&mut self.stage_topic_draft, "Topic")
+                            .hint("What is this talk about?"),
+                    );
+                });
+                let topic = self.stage_topic_draft.trim().to_string();
+                if ui
+                    .small_button("Start stage")
+                    .on_hover_text("Begin the talk with this topic")
+                    .clicked()
+                    && !topic.is_empty()
+                {
+                    self.net.send(Command::StartStage {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                        topic,
+                    });
+                    self.stage_topic_draft.clear();
+                }
+            }
+        }
     }
 
     /// Open the follow dialog for the announcement channel currently open,
@@ -1092,6 +2482,8 @@ impl App {
     fn reset_to_auth(&mut self) {
         self.user = None;
         self.screen = Screen::Auth;
+        // Leave any voice channel before the session goes away.
+        self.voice.leave();
         // Drop the stored session so a restart after sign-out shows a clean
         // sign-in screen instead of restoring the now-deleted token.
         self.session.clear_token();
@@ -1104,6 +2496,8 @@ impl App {
         self.current_channel = None;
         self.messages.clear();
         self.input.clear();
+        self.slash_commands = None;
+        self.running_commands.clear();
         self.replying_to = None;
         self.message_rects.clear();
         self.view = MainView::Chat;
@@ -1112,6 +2506,8 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.welcome = None;
+        self.welcome_editor = None;
         self.follow_target_channels.clear();
         self.clear_forum();
         self.ws_connected = false;
@@ -1161,6 +2557,19 @@ impl App {
         self.my_permissions().implies(Permissions::MANAGE_SERVER)
     }
 
+    fn can_view_audit_log(&self) -> bool {
+        self.my_permissions().implies(Permissions::VIEW_AUDIT_LOG)
+    }
+
+    fn load_audit_log(&self, before: Option<i64>) {
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadAuditLog {
+                server_id: server.id,
+                before,
+            });
+        }
+    }
+
     /// Whether the caller may time out `member`.
     ///
     /// Mirrors the server's rule: the caller needs the timeout permission and
@@ -1194,6 +2603,18 @@ impl App {
             .max()
             .unwrap_or(i64::MIN);
         theirs < self.my_highest_position()
+    }
+
+    /// The signed-in user's own timeout on the current server, if it is still
+    /// running. A `timeout_until` in the past counts as no timeout.
+    fn my_timeout_until(&self) -> Option<i64> {
+        let me = self.user.as_ref()?.id;
+        let until = self
+            .members
+            .iter()
+            .find(|m| m.user_id == me)
+            .and_then(|m| m.timeout_until)?;
+        active_timeout(until)
     }
 
     /// Whether the caller may create and edit events on the current server.
@@ -1316,17 +2737,88 @@ impl App {
         }
     }
 
+    /// Open the channel-settings screen for one channel (ticket #43). The
+    /// editor is built when the stored overrides arrive.
+    fn open_channel_overrides(&mut self, channel_id: Uuid) {
+        self.view = MainView::ChannelOverrides;
+        self.channel_overrides_editor = None;
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadChannelOverrides {
+                server_id: server.id,
+                channel_id,
+            });
+        }
+    }
+
+    /// Build or refresh the channel-settings editor from the stored overrides
+    /// (ticket #43). One row per role in the server, in the order the roles
+    /// screen shows them; a role the caller may not manage gets its selects
+    /// disabled.
+    fn apply_channel_overrides(&mut self, overrides: &[ChannelOverride]) {
+        let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
+            return;
+        };
+        let highest = self.my_highest_position();
+        let owner = self
+            .current_server
+            .as_ref()
+            .map(|s| self.user.as_ref().map(|u| u.id) == Some(s.owner_id))
+            .unwrap_or(false);
+        let rows = self
+            .roles
+            .iter()
+            .map(|role| {
+                let manageable = owner || role.position < highest;
+                let mut states = vec![OverrideState::Inherit; CHANNEL_PERMISSION_BITS.len()];
+                for entry in overrides.iter().filter(|o| o.role_id == role.id) {
+                    if let Some(i) = CHANNEL_PERMISSION_BITS
+                        .iter()
+                        .position(|(bit, _)| *bit == entry.permission)
+                    {
+                        states[i] = entry.state;
+                    }
+                }
+                OverrideRow {
+                    role_id: role.id,
+                    role_name: role.name.clone(),
+                    manageable,
+                    states,
+                }
+            })
+            .collect();
+        self.channel_overrides_editor = Some(ChannelOverridesEditor { channel_id, rows });
+    }
+
     /// Open the server-settings screen, seeded with the server's current
     /// verification level.
     fn open_settings(&mut self) {
         self.view = MainView::Settings;
+        self.welcome_editor = None;
         if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadWelcome {
+                server_id: server.id,
+            });
             self.settings_level = server.verification_level;
             self.settings_duration = if server.verification_duration_secs > 0 {
                 server.verification_duration_secs.to_string()
             } else {
                 String::new()
             };
+        }
+        self.audit_entries.clear();
+        self.audit_has_more = false;
+        if self.can_view_audit_log() {
+            self.load_audit_log(None);
+        }
+    }
+
+    /// Close the welcome screen for good.
+    fn dismiss_welcome(&mut self) {
+        if let Some(screen) = self.welcome.as_mut() {
+            screen.show = false;
+            self.net.send(Command::DismissWelcome {
+                server_id: screen.server_id,
+            });
         }
     }
 
@@ -1347,15 +2839,225 @@ impl App {
         self.view = MainView::Search;
     }
 
+    /// Open the Activities screen for the current channel (ticket #17). It
+    /// shows the catalogue of Activities and those already running here.
+    fn open_activities(&mut self) {
+        self.view = MainView::Activities;
+        // Refresh the catalogue and the running list for this channel.
+        self.net.send(Command::ListActivities);
+        if let Some(channel) = &self.current_channel {
+            self.net.send(Command::ListChannelActivities {
+                channel_id: channel.id,
+            });
+        }
+    }
+
     fn back_to_chat(&mut self) {
         self.view = MainView::Chat;
         self.role_editor = None;
         self.confirm_delete_role = None;
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.channel_overrides_editor = None;
+    }
+
+    /// Load the channel's commands once "/" is typed; forget them otherwise,
+    /// so the next "/" sees an up to date list.
+    fn sync_slash_commands(&mut self) {
+        let ids = self
+            .current_server
+            .as_ref()
+            .zip(self.current_channel.as_ref())
+            .map(|(s, c)| (s.id, c.id));
+        match ids {
+            Some((server_id, channel_id)) if self.input.starts_with('/') => {
+                if self.slash_commands.as_ref().map(|c| c.0) != Some(channel_id) {
+                    self.slash_commands = Some((channel_id, None));
+                    self.net.send(Command::LoadCommands {
+                        server_id,
+                        channel_id,
+                    });
+                }
+            }
+            _ => self.slash_commands = None,
+        }
+    }
+
+    /// What to show above the composer while "/…" is being typed: the matching
+    /// commands while the name is being written, then the one being filled in.
+    fn slash_suggestions(&self) -> Vec<SlashCommand> {
+        let Some(text) = self.input.strip_prefix('/') else {
+            return Vec::new();
+        };
+        let Some((_, Some(Ok(commands)))) = &self.slash_commands else {
+            return Vec::new();
+        };
+        let named = text.contains(char::is_whitespace);
+        let typed = text.split_whitespace().next().unwrap_or("");
+        let mut matching: Vec<SlashCommand> = commands
+            .iter()
+            .filter(|c| {
+                if named {
+                    c.command.name == typed
+                } else {
+                    c.command.name.starts_with(typed)
+                }
+            })
+            .cloned()
+            .collect();
+        if named {
+            matching.sort_by_key(|c| Some(c.bot_id) != self.picked_bot);
+            matching.truncate(1);
+        }
+        matching
+    }
+
+    fn pick_command(&mut self, command: &SlashCommand) {
+        self.input = format!("/{} ", command.command.name);
+        self.picked_bot = Some(command.bot_id);
+        self.refocus_input = true;
+    }
+
+    /// Handle the composer's text as a slash command. Returns `false` when it
+    /// is an ordinary message.
+    fn run_slash_command(&mut self) -> bool {
+        let input = self.input.trim().to_string();
+        let Some((name, rest)) = slash::split(&input) else {
+            return false;
+        };
+        let (Some(server), Some(channel)) = (&self.current_server, &self.current_channel) else {
+            return false;
+        };
+        let (server_id, channel_id) = (server.id, channel.id);
+        let commands = match &self.slash_commands {
+            Some((_, Some(Ok(commands)))) => commands,
+            Some((_, Some(Err(error)))) => {
+                let error = format!("/{name}: {error}");
+                self.toasts.add(Toast::new(error));
+                return true;
+            }
+            // Still loading: keep the text for another try.
+            _ => return true,
+        };
+        // A channel without commands treats "/…" as any other text.
+        if commands.is_empty() {
+            return false;
+        }
+        let found = commands
+            .iter()
+            .filter(|c| c.command.name == name)
+            .min_by_key(|c| Some(c.bot_id) != self.picked_bot)
+            .cloned();
+        let Some(found) = found else {
+            // Half a name: complete it to the first match.
+            match self.slash_suggestions().first().cloned() {
+                Some(first) if rest.is_empty() => self.pick_command(&first),
+                _ => self
+                    .toasts
+                    .add(Toast::new(format!("There is no command /{name} here."))),
+            }
+            return true;
+        };
+        match slash::parse_options(&found.command, rest) {
+            Ok(options) => {
+                self.running_commands.push(found.command.name.clone());
+                self.net.send(Command::Invoke {
+                    server_id,
+                    channel_id,
+                    request: InvokeCommandRequest {
+                        bot_id: found.bot_id,
+                        name: found.command.name,
+                        options,
+                    },
+                });
+                self.input.clear();
+            }
+            Err(error) => {
+                self.toasts.add(Toast::new(error));
+                if rest.is_empty() {
+                    self.pick_command(&found);
+                }
+            }
+        }
+        true
+    }
+
+    /// The command list and the commands still running, floating above the
+    /// composer. Floating keeps the field's widget id, and so its focus, the
+    /// same whether or not there is anything to show.
+    fn ui_slash_popup(&mut self, ctx: &egui::Context, field: egui::Rect) {
+        let typing = self.input.starts_with('/');
+        if !typing && self.running_commands.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("slash_popup"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(field.left_top() - egui::vec2(0.0, 12.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(field.width());
+                    for name in &self.running_commands {
+                        ui.label(
+                            RichText::new(format!("Waiting for the bot to answer /{name}…"))
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    if typing {
+                        self.ui_slash_suggestions(ui);
+                    }
+                });
+            });
+    }
+
+    /// The command list, or a line saying why there is none.
+    fn ui_slash_suggestions(&mut self, ui: &mut Ui) {
+        match &self.slash_commands {
+            Some((_, Some(Err(error)))) => {
+                ui.label(
+                    RichText::new(format!("You cannot run commands here: {error}"))
+                        .small()
+                        .weak(),
+                );
+            }
+            Some((_, Some(Ok(commands)))) if commands.is_empty() => {
+                ui.label(RichText::new("No commands in this channel.").small().weak());
+            }
+            _ => {
+                let mut picked = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("slash_commands")
+                    .max_height(SLASH_LIST_HEIGHT)
+                    .show(ui, |ui| {
+                        for command in self.slash_suggestions() {
+                            let text = format!(
+                                "{}  —  {}  ({})",
+                                slash::usage(&command.command),
+                                command.command.description,
+                                command.bot_name
+                            );
+                            if ui.selectable_label(false, text).clicked() {
+                                picked = Some(command);
+                            }
+                        }
+                    });
+                if let Some(command) = picked {
+                    self.pick_command(&command);
+                }
+            }
+        }
     }
 
     fn send_message(&mut self) {
+        // A timed-out member cannot send; the server would refuse anyway, and
+        // the typed text is kept so nothing is lost.
+        if self.my_timeout_until().is_some() {
+            return;
+        }
+        if self.run_slash_command() {
+            return;
+        }
         let content = self.input.trim().to_string();
         // A message may be text, files, or both; it is only empty when there
         // is neither.
@@ -1374,6 +3076,22 @@ impl App {
             self.input.clear();
             self.replying_to = None;
             self.pending_attachments.clear();
+        }
+    }
+
+    /// Send the composer's text in the open conversation (ticket #47). The
+    /// message comes back over the WebSocket like every other message.
+    fn send_dm_message(&mut self) {
+        let content = self.dm_input.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        if let Some(conversation) = &self.open_conversation {
+            self.net.send(Command::SendDmMessage {
+                conversation_id: conversation.id,
+                content,
+            });
+            self.dm_input.clear();
         }
     }
 
@@ -1454,6 +3172,31 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_activity_window();
+        self.handle_ptt_input(ui.ctx());
+
+        // While an Activity window is open, keep polling its event channel so
+        // messages the web app sends are relayed promptly. The window thread
+        // wakes on its own ~30 ms cadence; match it here.
+        if self.activity_window.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
+
+        // When a timeout expires while the app sits idle, repaint at that
+        // moment so the notices and the member list marker clear without any
+        // input. A `timeout_until` in the past already counts as no timeout.
+        let now = now_ms();
+        if let Some(until) = self
+            .members
+            .iter()
+            .filter_map(|m| m.timeout_until)
+            .filter(|t| *t > now)
+            .min()
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis((until - now) as u64));
+        }
 
         match self.screen {
             Screen::Auth => self.ui_auth(ui),
@@ -1581,12 +3324,19 @@ impl App {
 
         // Message view (fills the rest, shown last)
         egui::CentralPanel::default().show(ui, |ui| {
-            match self.view {
-                MainView::Chat => self.ui_messages(ui),
-                MainView::Roles => self.ui_roles(ui),
-                MainView::Events => self.ui_events(ui),
-                MainView::Search => self.ui_search(ui),
-                MainView::Settings => self.ui_server_settings(ui),
+            // An open conversation replaces the channel view (ticket #47).
+            if self.open_conversation.is_some() {
+                self.ui_conversation(ui);
+            } else {
+                match self.view {
+                    MainView::Chat => self.ui_messages(ui),
+                    MainView::Roles => self.ui_roles(ui),
+                    MainView::Events => self.ui_events(ui),
+                    MainView::Search => self.ui_search(ui),
+                    MainView::Settings => self.ui_server_settings(ui),
+                    MainView::ChannelOverrides => self.ui_channel_overrides(ui),
+                    MainView::Activities => self.ui_activities(ui),
+                }
             }
             self.ui_dialogs(ui);
         });
@@ -1639,121 +3389,215 @@ impl App {
                 self.ui_user_panel(ui);
             });
 
-        ui.vertical(|ui| {
-            let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-            // Server header
-            if let Some(server) = &self.current_server {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&server.name).heading().size(18.0));
-                });
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(if self.ws_connected {
-                        "connected"
-                    } else {
-                        "connecting…"
-                    })
-                    .small()
-                    .color(if self.ws_connected {
-                        colors.on_surface_muted
-                    } else {
-                        Color32::from_rgb(0xF2, 0xB8, 0xB5)
-                    }),
-                );
-                ui.add_space(8.0);
-            }
-            ui.separator();
+        // The rest scrolls: with a voice panel open, the channels and buttons
+        // can be taller than the window.
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+                // Server header
+                if let Some(server) = &self.current_server {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&server.name).heading().size(18.0));
+                    });
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(if self.ws_connected {
+                            "connected"
+                        } else {
+                            "connecting…"
+                        })
+                        .small()
+                        .color(if self.ws_connected {
+                            colors.on_surface_muted
+                        } else {
+                            Color32::from_rgb(0xF2, 0xB8, 0xB5)
+                        }),
+                    );
+                    ui.add_space(8.0);
+                }
+                ui.separator();
 
-            // Channels header with a create button
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("TEXT CHANNELS").small().weak());
-                let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
-                if add.clicked() {
-                    self.show_create_channel = true;
+                // Channels header with a create button
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("TEXT CHANNELS").small().weak());
+                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                    if add.clicked() {
+                        self.show_create_channel = true;
+                    }
+                });
+
+                let channels = self.channels.clone();
+                let current = self.current_channel.as_ref().map(|c| c.id);
+                for channel in channels
+                    .iter()
+                    .filter(|c| c.kind != ChannelKind::Voice && c.kind != ChannelKind::Stage)
+                {
+                    let selected = Some(channel.id) == current;
+                    if channel_row(ui, channel, selected) {
+                        self.select_channel(channel.clone());
+                    }
+                }
+
+                if self.channels.is_empty() && self.current_server.is_some() {
+                    ui.label(RichText::new("No channels yet.").small().weak());
+                }
+
+                // Voice channels: one click joins, and the panel below shows who
+                // is connected and speaking.
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("VOICE CHANNELS").small().weak());
+                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                    if add.clicked() {
+                        self.show_create_channel = true;
+                    }
+                });
+                let voice_channels: Vec<Channel> = channels
+                    .iter()
+                    .filter(|c| c.kind == ChannelKind::Voice)
+                    .cloned()
+                    .collect();
+                let voice_channel_id = self.voice.state().channel_id;
+                for channel in &voice_channels {
+                    if channel_row(ui, channel, Some(channel.id) == voice_channel_id) {
+                        // Already in this channel: clicking again does nothing.
+                        if Some(channel.id) != voice_channel_id {
+                            self.join_voice(channel);
+                        }
+                    }
+                }
+                if voice_channels.is_empty() && self.current_server.is_some() {
+                    ui.label(RichText::new("No voice channels yet.").small().weak());
+                }
+
+                // The connected voice channel: participants, mute and deafen.
+                self.ui_voice_panel(ui);
+
+                // Stage channels (ticket #11): a larger-talk format where only
+                // invited speakers talk. Clicking one opens the stage panel.
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("STAGE CHANNELS").small().weak());
+                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                    if add.clicked() {
+                        self.show_create_channel = true;
+                    }
+                });
+                let stage_channels: Vec<Channel> = channels
+                    .iter()
+                    .filter(|c| c.kind == ChannelKind::Stage)
+                    .cloned()
+                    .collect();
+                let current_stage = self.current_channel.as_ref().map(|c| c.id);
+                for channel in &stage_channels {
+                    let selected = Some(channel.id) == current_stage;
+                    if channel_row(ui, channel, selected) {
+                        self.select_channel(channel.clone());
+                        // Load the live stage state so the panel is populated.
+                        if let Some(server) = &self.current_server {
+                            self.net.send(Command::LoadStage {
+                                server_id: server.id,
+                                channel_id: channel.id,
+                            });
+                        }
+                    }
+                }
+                if stage_channels.is_empty() && self.current_server.is_some() {
+                    ui.label(RichText::new("No stage channels yet.").small().weak());
+                }
+
+                // The open stage channel: speakers, audience, raised hands and
+                // the moderator controls.
+                self.ui_stage_panel(ui);
+
+                // Message search. Every member may search the messages they can
+                // see; the server filters results by permission.
+                if self.current_server.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Search;
+                    if ui.add(Button::tonal("Search").full_width()).clicked() {
+                        self.open_search();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Scheduled events. Every member may see them; creating one needs
+                // MANAGE_EVENTS, which the screen itself gates.
+                if self.current_server.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Events;
+                    if ui.add(Button::tonal("Events").full_width()).clicked() {
+                        self.open_events();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Activities (embedded games and apps) for the current channel.
+                // Every member may see and join them; the server checks that the
+                // caller may view the channel before adding them as a
+                // participant (NFR-2).
+                if self.current_channel.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Activities;
+                    if ui.add(Button::tonal("Activities").full_width()).clicked() {
+                        self.open_activities();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Server settings. Only shown when the caller holds MANAGE_ROLES,
+                // so the screen never offers an action the server would refuse.
+                if self.current_server.is_some() && self.can_manage_roles() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Roles;
+                    if ui
+                        .add(Button::tonal("Roles & Permissions").full_width())
+                        .clicked()
+                    {
+                        self.open_roles();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Server settings (verification level and audit log). Only shown
+                // when the caller may use one of them, so the screen never offers
+                // something the server would refuse.
+                if self.current_server.is_some()
+                    && (self.can_manage_server() || self.can_view_audit_log())
+                {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Settings;
+                    if ui
+                        .add(Button::tonal("Server Settings").full_width())
+                        .clicked()
+                    {
+                        self.open_settings();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
                 }
             });
-
-            let channels = self.channels.clone();
-            let current = self.current_channel.as_ref().map(|c| c.id);
-            for channel in &channels {
-                let selected = Some(channel.id) == current;
-                if channel_row(ui, channel, selected) {
-                    self.select_channel(channel.clone());
-                }
-            }
-
-            if self.channels.is_empty() && self.current_server.is_some() {
-                ui.label(RichText::new("No channels yet.").small().weak());
-            }
-
-            // Message search. Every member may search the messages they can
-            // see; the server filters results by permission.
-            if self.current_server.is_some() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Search;
-                if ui.add(Button::tonal("Search").full_width()).clicked() {
-                    self.open_search();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Scheduled events. Every member may see them; creating one needs
-            // MANAGE_EVENTS, which the screen itself gates.
-            if self.current_server.is_some() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Events;
-                if ui.add(Button::tonal("Events").full_width()).clicked() {
-                    self.open_events();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Server settings. Only shown when the caller holds MANAGE_ROLES,
-            // so the screen never offers an action the server would refuse.
-            if self.current_server.is_some() && self.can_manage_roles() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Roles;
-                if ui
-                    .add(Button::tonal("Roles & Permissions").full_width())
-                    .clicked()
-                {
-                    self.open_roles();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-
-            // Server settings (verification level). Only shown when the caller
-            // holds MANAGE_SERVER, so the screen never offers an action the
-            // server would refuse.
-            if self.current_server.is_some() && self.can_manage_server() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(6.0);
-                let selected = self.view == MainView::Settings;
-                if ui
-                    .add(Button::tonal("Server Settings").full_width())
-                    .clicked()
-                {
-                    self.open_settings();
-                }
-                if selected {
-                    ui.label(RichText::new("open").small().weak());
-                }
-            }
-        });
     }
 
     fn ui_user_panel(&mut self, ui: &mut Ui) {
@@ -1762,8 +3606,16 @@ impl App {
                 avatar_circle(ui, &user.username, 28.0, BRAND, BRAND_ON);
                 ui.label(RichText::new(&user.username).strong());
             }
-            // Push the sign-out button to the right edge.
-            ui.add_space((ui.available_width() - 40.0).max(0.0));
+            // Push the buttons to the right edge.
+            ui.add_space((ui.available_width() - 80.0).max(0.0));
+            // Voice settings (ticket #26): push-to-talk mode and its key.
+            if ui
+                .add(IconButton::new(icon::SETTINGS, "Voice settings"))
+                .on_hover_text("Voice settings")
+                .clicked()
+            {
+                self.voice_settings_open = true;
+            }
             if ui.add(IconButton::new(icon::LOGOUT, "Sign out")).clicked() {
                 self.net.send(Command::Logout);
             }
@@ -1801,9 +3653,12 @@ impl App {
         // Which member's moderation action was clicked, if any. Collected here
         // and applied after the loop, because the row closures borrow `self`.
         let mut action: Option<(Uuid, bool)> = None;
+        // Which member was chosen for a direct message (ticket #47).
+        let mut dm_target: Option<Uuid> = None;
         for (_position, member) in &ranked {
             let roles = self.role_names_for(member);
-            let timed_out = member.timeout_until.is_some();
+            // A timeout that has already ended counts as no timeout.
+            let timed_out = member.timeout_until.and_then(active_timeout).is_some();
             let can_timeout = self.can_timeout(member);
             ui.horizontal_top(|ui| {
                 avatar_circle(
@@ -1831,10 +3686,17 @@ impl App {
                     });
                     // A timed-out member is marked, and told until when the
                     // mute lifts. The server enforces it; this only tells the
-                    // member (and moderators) what is going on.
-                    if let Some(until) = member.timeout_until {
+                    // member (and moderators) what is going on. Timeouts can
+                    // last up to 28 days, so the date is shown when the end
+                    // is not today.
+                    if let Some(until) = member.timeout_until.and_then(active_timeout) {
+                        let when = if same_local_day(until, now_ms()) {
+                            format_time(until)
+                        } else {
+                            format_local_time(until)
+                        };
                         ui.label(
-                            RichText::new(format!("TIMED OUT until {}", format_time(until)))
+                            RichText::new(format!("TIMED OUT until {when}"))
                                 .small()
                                 .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
                         );
@@ -1855,6 +3717,15 @@ impl App {
                         }
                     }
                 });
+                // Everyone else can be messaged directly (ticket #47).
+                if Some(member.user_id) != me
+                    && ui
+                        .add(IconButton::new(icon::MAIL, "Message"))
+                        .on_hover_text(format!("Message @{}", member.username))
+                        .clicked()
+                {
+                    dm_target = Some(member.user_id);
+                }
                 // Moderators get one affordance per member they may act on:
                 // start a timeout, or end the running one early.
                 if can_timeout {
@@ -1879,19 +3750,17 @@ impl App {
 
         // Apply the moderation action chosen above.
         if let Some((user_id, timed_out)) = action {
+            self.moderation_reason.clear();
             if timed_out {
-                self.net.send(Command::RemoveTimeout {
-                    server_id: self
-                        .current_server
-                        .as_ref()
-                        .map(|s| s.id)
-                        .unwrap_or_default(),
-                    user_id,
-                });
+                self.end_timeout_target = Some(user_id);
             } else {
                 self.timeout_target = Some(user_id);
                 self.timeout_duration_secs = DEFAULT_TIMEOUT_SECS;
             }
+        }
+        // Open a direct message with the chosen member (ticket #47).
+        if let Some(user_id) = dm_target {
+            self.net.send(Command::StartDm { user_id });
         }
     }
 
@@ -1900,7 +3769,9 @@ impl App {
         ui.add_space(6.0);
         let mut open_follows = false;
         ui.horizontal(|ui| {
-            if let Some(channel) = &self.current_channel {
+            // Cloned so the channel-settings button can call `&mut self`
+            // methods while the header is being drawn.
+            if let Some(channel) = self.current_channel.clone() {
                 ui.label(
                     RichText::new(format!("{} {}", channel_marker(channel.kind), channel.name))
                         .heading()
@@ -1915,6 +3786,33 @@ impl App {
                         self.net.send(Command::CreateInvite {
                             server_id: server.id,
                         });
+                    }
+                }
+                // Channel settings: per-channel role overrides (ticket #43).
+                // Only shown to users who may manage roles.
+                if self.can_manage_roles()
+                    && ui
+                        .add(IconButton::new(icon::SETTINGS, "Channel settings"))
+                        .clicked()
+                {
+                    self.open_channel_overrides(channel.id);
+                }
+                // Threads started from this channel's messages (ticket #20).
+                // Voice channels have no message timeline to thread from.
+                let is_voice = channel.kind == ChannelKind::Voice;
+                if !is_voice
+                    && ui
+                        .add(Button::tonal(if self.show_threads {
+                            "Hide threads"
+                        } else {
+                            "Threads"
+                        }))
+                        .on_hover_text("Threads started from a message")
+                        .clicked()
+                {
+                    self.show_threads = !self.show_threads;
+                    if self.show_threads {
+                        self.load_threads();
                     }
                 }
                 // An announcement channel can be followed into other servers'
@@ -1989,6 +3887,17 @@ impl App {
             return;
         }
 
+        // A thread replaces the channel view while it is open, and the
+        // channel's thread list replaces it while it is shown (ticket #20).
+        if self.open_thread.is_some() {
+            self.ui_thread(ui);
+            return;
+        }
+        if self.show_threads {
+            self.ui_thread_list(ui);
+            return;
+        }
+
         // The input bar is pinned to the bottom of the message area. Adding it
         // as a bottom panel reserves that space up front; the message list
         // below fills whatever is left. (A plain `allocate_ui` would shrink to
@@ -1998,12 +3907,27 @@ impl App {
         // their own row above the field.
         let replying = self.replying_to.is_some();
         let has_pending = !self.pending_attachments.is_empty();
-        let panel_height =
-            (if replying { 92.0 } else { 64.0 }) + if has_pending { 48.0 } else { 0.0 };
+        // A timed-out member is told when the mute lifts and cannot send;
+        // anything already typed is kept.
+        let timed_out_until = self.my_timeout_until();
+        self.sync_slash_commands();
+        let panel_height = (if replying { 92.0 } else { 64.0 })
+            + if has_pending { 48.0 } else { 0.0 }
+            + if timed_out_until.is_some() { 28.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
             .exact_size(panel_height)
             .show(ui, |ui| {
                 ui.add_space(6.0);
+                if let Some(until) = timed_out_until {
+                    ui.label(
+                        RichText::new(format!(
+                            "You are timed out until {}",
+                            format_local_time(until)
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                    );
+                }
                 if let Some(reply) = self.replying_to.clone() {
                     let who = reply
                         .author_name
@@ -2051,10 +3975,27 @@ impl App {
                             .unwrap_or("")
                     ));
                     let response = ui.add(field);
-                    let enter = ctx_input_enter(ui);
-                    if (response.has_focus() && enter) || send_clicked {
+                    if std::mem::take(&mut self.refocus_input) {
+                        response.request_focus();
+                        let end = egui::text::CCursor::new(self.input.chars().count());
+                        if let Some(mut edit) =
+                            egui::text_edit::TextEditState::load(ui.ctx(), response.id)
+                        {
+                            edit.cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            edit.store(ui.ctx(), response.id);
+                        }
+                    }
+                    // A single-line field gives up focus on Enter, so that is
+                    // the frame to look for; take the focus back afterwards.
+                    let entered = response.lost_focus() && ctx_input_enter(ui);
+                    if entered {
+                        response.request_focus();
+                    }
+                    if entered || send_clicked {
                         self.send_message();
                     }
+                    self.ui_slash_popup(ui.ctx(), response.rect);
                 });
             });
 
@@ -2081,7 +4022,7 @@ impl App {
             let messages = self.messages.clone();
             let me = self.user.as_ref().map(|u| u.id);
             for message in &messages {
-                self.ui_message(ui, message, me);
+                self.ui_message(ui, message, me, false);
             }
             // A search jump: scroll to the target message once it is rendered,
             // then stop so the user can scroll away freely.
@@ -2094,6 +4035,106 @@ impl App {
                 self.scroll_pending = false;
             }
         });
+    }
+
+    /// The conversation view: a direct message with the recipient's name,
+    /// the history and a composer (ticket #47). Shown in place of the
+    /// channel view while [`Self::open_conversation`] is set.
+    fn ui_conversation(&mut self, ui: &mut Ui) {
+        let Some(conversation) = self.open_conversation.clone() else {
+            return;
+        };
+        let title = conversation
+            .name
+            .clone()
+            .or_else(|| conversation.recipient.as_ref().map(|u| u.username.clone()))
+            .unwrap_or_else(|| "Conversation".to_string());
+
+        // Header: a way back to the channel and who the conversation is with.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(IconButton::new(icon::ARROW_BACK, "Back to the channel"))
+                .on_hover_text("Back to the channel")
+                .clicked()
+            {
+                self.close_conversation();
+            }
+            ui.label(
+                RichText::new(format!("Direct message — @{title}"))
+                    .heading()
+                    .size(18.0),
+            );
+        });
+        ui.separator();
+
+        // The composer is pinned to the bottom of the message area, like the
+        // channel view's.
+        egui::Panel::bottom("dm_input")
+            .exact_size(64.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    // The Send button is added first so it keeps its width;
+                    // the field fills the rest.
+                    let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
+                    let field =
+                        TextField::new(&mut self.dm_input, "").hint(format!("Message @{title}"));
+                    let response = ui.add(field);
+                    // A single-line field gives up focus on Enter, so that is
+                    // the frame to look for; take the focus back afterwards.
+                    let entered = response.lost_focus() && ctx_input_enter(ui);
+                    if entered {
+                        response.request_focus();
+                    }
+                    if entered || send_clicked {
+                        self.send_dm_message();
+                    }
+                });
+            });
+
+        // The history fills the space above the composer.
+        scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
+            if self.dm_messages.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.label("No messages yet. Say hello!");
+                });
+                return;
+            }
+            let messages = self.dm_messages.clone();
+            for message in &messages {
+                ui.horizontal_top(|ui| {
+                    avatar_circle(
+                        ui,
+                        &message.sender_name,
+                        24.0,
+                        colors_surface(ui),
+                        Color32::WHITE,
+                    );
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&message.sender_name).strong());
+                            ui.label(
+                                RichText::new(format_time(message.created_at))
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+                        ui.label(&message.content);
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    /// Leave the open conversation and return to the channel view
+    /// (ticket #47).
+    fn close_conversation(&mut self) {
+        self.open_conversation = None;
+        self.dm_messages.clear();
+        self.dm_input = String::new();
     }
 
     /// Render one pending attachment as a chip in the composer: a small image
@@ -2266,7 +4307,7 @@ impl App {
         }
     }
 
-    fn ui_message(&mut self, ui: &mut Ui, message: &Message, me: Option<Uuid>) {
+    fn ui_message(&mut self, ui: &mut Ui, message: &Message, me: Option<Uuid>, in_thread: bool) {
         let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
         let response = ui.horizontal_top(|ui| {
             avatar_circle(
@@ -2408,6 +4449,12 @@ impl App {
                     excerpt: Some(quote_excerpt(&message.content)),
                 });
             }
+            // Thread affordance: starts a thread from this message (ticket
+            // #20). Only channel messages can be threaded from, so the button
+            // is hidden inside a thread view.
+            if !in_thread && ui.add(egui::Button::new("Thread").small()).clicked() {
+                self.new_thread = Some((message.id, String::new()));
+            }
         });
         // Remember where this message was drawn so a reply quote can jump to it.
         self.message_rects
@@ -2419,6 +4466,133 @@ impl App {
                 .rect_filled(response.response.rect, 6.0, HIGHLIGHT);
         }
         ui.add_space(8.0);
+    }
+
+    /// The channel's thread list (ticket #20): every thread started from a
+    /// message in this channel, newest activity first. Clicking one opens it.
+    fn ui_thread_list(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui.add(Button::text("← Back to messages")).clicked() {
+                self.show_threads = false;
+            }
+            ui.label(RichText::new("Threads").heading().size(16.0));
+        });
+        ui.separator();
+
+        let mut open = None;
+        scroll_area(ui.ctx())
+            .id_salt("thread_list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.threads.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No threads yet. Start one from a message with the Thread button.",
+                        )
+                        .weak(),
+                    );
+                }
+                for thread in &self.threads {
+                    let row = egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(RichText::new(&thread.title).strong().size(16.0))
+                                .selectable(false)
+                                .truncate(),
+                        );
+                        ui.add(egui::Label::new(
+                            RichText::new(format!(
+                                "{} replies · started by {} · {}",
+                                thread.reply_count,
+                                thread.created_by_name,
+                                format_time(thread.last_message_at)
+                            ))
+                            .small()
+                            .weak(),
+                        ));
+                    });
+                    if row
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        open = Some(thread.clone());
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+        if let Some(thread) = open {
+            self.open_thread(thread);
+        }
+    }
+
+    /// The open thread (ticket #20): its messages only, with a composer. The
+    /// message it was started from is quoted at the top when it is still in
+    /// the channel's loaded history.
+    fn ui_thread(&mut self, ui: &mut Ui) {
+        let Some(thread) = self.open_thread.clone() else {
+            return;
+        };
+
+        // The composer is pinned to the bottom, like the channel view.
+        egui::Panel::bottom("thread_input")
+            .exact_size(64.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
+                    let response = ui.add(
+                        TextField::new(&mut self.thread_input, "")
+                            .hint(format!("Message thread “{}”", thread.title)),
+                    );
+                    let entered = response.lost_focus() && ctx_input_enter(ui);
+                    if entered {
+                        response.request_focus();
+                    }
+                    if entered || send_clicked {
+                        self.send_thread_message();
+                    }
+                });
+            });
+
+        scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.add(Button::text("← Back to messages")).clicked() {
+                    self.close_thread();
+                }
+                ui.label(
+                    RichText::new(format!("Thread: {}", thread.title))
+                        .heading()
+                        .size(16.0),
+                );
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Started by {} · {} replies",
+                    thread.created_by_name, thread.reply_count
+                ))
+                .small()
+                .weak(),
+            );
+            ui.separator();
+
+            // The message the thread was started from, quoted at the top.
+            let me = self.user.as_ref().map(|u| u.id);
+            if let Some(parent) = self
+                .messages
+                .iter()
+                .find(|m| m.id == thread.parent_message_id)
+                .cloned()
+            {
+                self.ui_message(ui, &parent, me, true);
+            }
+
+            let messages = self.thread_messages.clone();
+            for message in &messages {
+                self.ui_message(ui, message, me, true);
+            }
+        });
     }
 
     // -- role management --------------------------------------------------
@@ -2630,6 +4804,118 @@ impl App {
         }
     }
 
+    /// The channel-settings screen: per-channel role overrides (ticket #43).
+    ///
+    /// One row per role in the server, one allow/deny/inherit select per
+    /// channel-level permission. Only shown to users who may manage roles;
+    /// the server enforces the same rules, so a role at or above the caller's
+    /// highest role gets its selects disabled.
+    fn ui_channel_overrides(&mut self, ui: &mut Ui) {
+        let Some(server) = self.current_server.clone() else {
+            self.back_to_chat();
+            return;
+        };
+        // The caller may have lost MANAGE_ROLES through a live change.
+        if !self.can_manage_roles() {
+            self.back_to_chat();
+            return;
+        }
+
+        let channel_name = self
+            .current_channel
+            .as_ref()
+            .map(|c| format!("{} {}", channel_marker(c.kind), c.name))
+            .unwrap_or_else(|| "Channel".into());
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Channel settings").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                "{} — {} — choose what each role may do in this channel",
+                server.name, channel_name
+            ))
+            .small()
+            .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        if self.channel_overrides_editor.is_none() {
+            ui.label(RichText::new("Loading channel settings…").small().weak());
+            return;
+        }
+
+        // One column per channel-level permission, one row per role. The
+        // grid is wider than the panel, so it scrolls in both directions.
+        let mut save = false;
+        let mut cancel = false;
+        if let Some(editor) = self.channel_overrides_editor.as_mut() {
+            egui::ScrollArea::both().show(ui, |ui| {
+                egui::Grid::new("channel_overrides_grid")
+                    .num_columns(1 + CHANNEL_PERMISSION_BITS.len())
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Role");
+                        for (_, label) in CHANNEL_PERMISSION_BITS {
+                            ui.strong(*label);
+                        }
+                        ui.end_row();
+
+                        for row in editor.rows.iter_mut() {
+                            ui.label(&row.role_name);
+                            let manageable = row.manageable;
+                            for (i, _) in CHANNEL_PERMISSION_BITS.iter().enumerate() {
+                                let response = ui.scope(|ui| {
+                                    ui.set_width(110.0);
+                                    let select = Select::new(&mut row.states[i], "")
+                                        .option(OverrideState::Inherit, "Inherit")
+                                        .option(OverrideState::Allow, "Allow")
+                                        .option(OverrideState::Deny, "Deny");
+                                    let mut response = ui.add_enabled(manageable, select);
+                                    if !manageable {
+                                        response = response.on_hover_text(
+                                            "This role is at or above your highest role.",
+                                        );
+                                    }
+                                    response
+                                });
+                                let _ = response;
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(Button::filled("Save")).clicked() {
+                save = true;
+            }
+            if ui.add(Button::text("Cancel")).clicked() {
+                cancel = true;
+            }
+        });
+        if save {
+            if let Some(editor) = &self.channel_overrides_editor {
+                self.net.send(Command::SaveChannelOverrides {
+                    server_id: server.id,
+                    channel_id: editor.channel_id,
+                    overrides: editor.request(),
+                });
+            }
+        }
+        if cancel {
+            self.back_to_chat();
+        }
+    }
+
     /// Turn a UI action into the matching server command.
     fn apply_role_action(&mut self, server: &Server, action: RoleAction) {
         match action {
@@ -2744,17 +5030,18 @@ impl App {
 
     // -- server settings --------------------------------------------------
 
-    /// The server-settings screen: the verification level new members must
-    /// meet before they may post. Only the owner (or a member holding
-    /// MANAGE_SERVER) may change it, and the screen gates that so the 403 the
-    /// server returns stays out of the interface.
+    /// The server-settings screen: the verification level (owner or
+    /// MANAGE_SERVER) and the audit log (View Audit Log). Each section is
+    /// gated so the 403 the server returns stays out of the interface.
     fn ui_server_settings(&mut self, ui: &mut Ui) {
         let Some(server) = self.current_server.clone() else {
             self.back_to_chat();
             return;
         };
-        // The caller may have lost MANAGE_SERVER through a live change.
-        if !self.can_manage_server() {
+        // The caller may have lost their permissions through a live change.
+        let can_manage = self.can_manage_server();
+        let can_audit = self.can_view_audit_log();
+        if !can_manage && !can_audit {
             self.back_to_chat();
             return;
         }
@@ -2771,6 +5058,26 @@ impl App {
         ui.separator();
         ui.add_space(6.0);
 
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            if can_manage {
+                self.ui_verification_settings(ui, &server);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(6.0);
+                self.ui_welcome_settings(ui, &server);
+            }
+            if can_audit {
+                if can_manage {
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                self.ui_audit_log(ui);
+            }
+        });
+    }
+
+    fn ui_verification_settings(&mut self, ui: &mut Ui, server: &Server) {
         ui.label(RichText::new("Verification").heading().size(16.0));
         ui.label(
             RichText::new(
@@ -2852,6 +5159,120 @@ impl App {
                 });
                 self.toasts.add(Toast::new("Verification level updated."));
             }
+        }
+    }
+
+    /// The moderation actions taken on the server, newest first.
+    fn ui_audit_log(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Audit log").heading().size(16.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Refresh")).clicked() {
+                self.load_audit_log(None);
+            }
+        });
+        if self.audit_entries.is_empty() {
+            ui.label(RichText::new("No moderation actions recorded.").weak());
+        }
+        for entry in &self.audit_entries {
+            ui.add_space(6.0);
+            let action = match entry.action {
+                ModerationAction::Timeout => "timed out",
+                ModerationAction::TimeoutRemoval => "ended the timeout of",
+                ModerationAction::Ban => "banned",
+                ModerationAction::Unban => "unbanned",
+            };
+            let line = format!("{} {action} {}", entry.actor_name, entry.target_name);
+            ui.add(egui::Label::new(RichText::new(line)).wrap());
+            ui.label(
+                RichText::new(format_local_time(entry.created_at))
+                    .small()
+                    .weak(),
+            );
+            if let Some(reason) = &entry.reason {
+                let reason = RichText::new(format!("Reason: {reason}")).small();
+                ui.add(egui::Label::new(reason).wrap());
+            }
+        }
+        if self.audit_has_more {
+            ui.add_space(6.0);
+            if ui.add(Button::text("Load older entries")).clicked() {
+                self.load_audit_log(self.audit_entries.last().map(|e| e.id));
+            }
+        }
+    }
+
+    /// The welcome-screen form: description, suggested channels and whether
+    /// new members see it.
+    fn ui_welcome_settings(&mut self, ui: &mut Ui, server: &Server) {
+        ui.label(RichText::new("Welcome screen").heading().size(16.0));
+        ui.label(
+            RichText::new("New members see it when they first enter the server.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(8.0);
+        let Some(editor) = self.welcome_editor.as_mut() else {
+            ui.label(RichText::new("Loading\u{2026}").weak());
+            return;
+        };
+        ui.checkbox(
+            &mut editor.enabled,
+            "Show the welcome screen to new members",
+        );
+        ui.add_space(4.0);
+        ui.add(TextField::new(&mut editor.description, "Short description").multiline(3));
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(format!("Suggested channels (up to {MAX_WELCOME_CHANNELS})")).strong(),
+        );
+        for channel in &self.channels {
+            let picked = editor.channels.iter().position(|(id, _)| *id == channel.id);
+            let mut checked = picked.is_some();
+            let full = editor.channels.len() >= MAX_WELCOME_CHANNELS;
+            let label = format!("{} {}", channel_marker(channel.kind), channel.name);
+            if ui
+                .add_enabled(checked || !full, egui::Checkbox::new(&mut checked, label))
+                .changed()
+            {
+                match picked {
+                    Some(at) => {
+                        editor.channels.remove(at);
+                    }
+                    None => editor.channels.push((channel.id, String::new())),
+                }
+            }
+            if let Some((_, line)) = editor.channels.iter_mut().find(|(id, _)| *id == channel.id) {
+                ui.indent(channel.id, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(line)
+                            .hint_text("What this channel is for")
+                            .char_limit(MAX_WELCOME_LINE)
+                            .desired_width(320.0),
+                    );
+                });
+            }
+        }
+        ui.add_space(12.0);
+        if ui.add(Button::filled("Save welcome screen")).clicked() {
+            // Shown in the order of the channel list.
+            let channels = self
+                .channels
+                .iter()
+                .filter_map(|c| editor.channels.iter().find(|(id, _)| *id == c.id))
+                .map(|(channel_id, line)| WelcomeSuggestion {
+                    channel_id: *channel_id,
+                    line: line.clone(),
+                })
+                .collect();
+            self.net.send(Command::SaveWelcome {
+                server_id: server.id,
+                request: UpdateWelcomeRequest {
+                    enabled: editor.enabled,
+                    description: editor.description.clone(),
+                    channels,
+                },
+            });
         }
     }
 
@@ -3078,6 +5499,140 @@ impl App {
         }
     }
 
+    // -- activities (ticket #17) ------------------------------------------
+
+    /// The Activities screen for the current channel: the Activities already
+    /// running here, and the catalogue of Activities that can be started. An
+    /// Activity is a web app run in a sandboxed companion window; the server
+    /// checks that the caller may view the channel before adding them as a
+    /// participant (NFR-2).
+    fn ui_activities(&mut self, ui: &mut Ui) {
+        let Some(channel) = self.current_channel.clone() else {
+            self.back_to_chat();
+            return;
+        };
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Activities").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!("#{} — embedded games and apps", channel.name))
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Snapshot what the UI reads so the buttons can borrow `self` mutably.
+        let running = self.running_activities.clone();
+        let catalogue = self.activities.clone();
+        let open_activity_id = self.activity_window.as_ref().map(|w| w.activity_id);
+
+        let mut action: Option<ActivityAction> = None;
+
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            // Activities already running in this channel.
+            ui.label(RichText::new("Running now").strong());
+            ui.add_space(4.0);
+            if running.is_empty() {
+                ui.label(RichText::new("Nothing is running in this channel yet.").weak());
+            }
+            for running_activity in &running {
+                let is_open = open_activity_id == Some(running_activity.activity.id);
+                self.ui_running_activity_card(ui, running_activity, is_open, &mut action);
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // The catalogue of Activities that can be started here.
+            ui.label(RichText::new("Available").strong());
+            ui.add_space(4.0);
+            if catalogue.is_empty() {
+                ui.label(RichText::new("No Activities are registered yet.").weak());
+            }
+            for activity in &catalogue {
+                self.ui_activity_card(ui, activity, &mut action);
+            }
+        });
+
+        if let Some(action) = action {
+            match action {
+                ActivityAction::Start(activity) => self.start_activity(&activity),
+            }
+        }
+    }
+
+    /// One card for an Activity already running in the channel: its name, who
+    /// is taking part, and a button to open (or re-open) its window.
+    fn ui_running_activity_card(
+        &mut self,
+        ui: &mut Ui,
+        running_activity: &RunningActivity,
+        is_open: bool,
+        action: &mut Option<ActivityAction>,
+    ) {
+        let activity = running_activity.activity.clone();
+        let participants = running_activity.participants.clone();
+        let names: Vec<String> = participants.iter().map(|p| p.username.clone()).collect();
+
+        Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&activity.name).strong());
+                    if !activity.description.is_empty() {
+                        ui.label(RichText::new(&activity.description).small().weak());
+                    }
+                    let who = if names.is_empty() {
+                        "no one yet".to_string()
+                    } else {
+                        names.join(", ")
+                    };
+                    ui.label(RichText::new(format!("Taking part: {who}")).small());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if is_open { "Open" } else { "Join" };
+                    if ui.add(Button::filled(label)).clicked() {
+                        *action = Some(ActivityAction::Start(activity.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// One card for a catalogue Activity: its name, description and a button
+    /// to start it in the channel.
+    fn ui_activity_card(
+        &mut self,
+        ui: &mut Ui,
+        activity: &Activity,
+        action: &mut Option<ActivityAction>,
+    ) {
+        Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&activity.name).strong());
+                    if !activity.description.is_empty() {
+                        ui.label(RichText::new(&activity.description).small().weak());
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::filled("Start")).clicked() {
+                        *action = Some(ActivityAction::Start(activity.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
     // -- message search ---------------------------------------------------
 
     /// The message-search screen: a search box and the matching messages the
@@ -3214,6 +5769,49 @@ impl App {
     fn ui_dialogs(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
 
+        // Voice settings (ticket #26): push-to-talk mode and its key.
+        if self.voice_settings_open {
+            self.ui_voice_settings(ui);
+        }
+
+        // The welcome screen of a server just joined.
+        if let Some(screen) = self.welcome.clone().filter(|w| w.show) {
+            let name = self
+                .current_server
+                .as_ref()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let mut open = true;
+            let mut picked: Option<Uuid> = None;
+            let chosen = Dialog::new(&mut open, format!("Welcome to {name}"))
+                .action("Got it", ())
+                .show_with(ui, |ui| {
+                    ui.set_width(360.0);
+                    ui.add(egui::Label::new(&screen.description).wrap());
+                    for channel in &screen.channels {
+                        ui.add_space(8.0);
+                        let label = format!("{} {}", channel_marker(channel.kind), channel.name);
+                        if ui.add(Button::tonal(label).full_width()).clicked() {
+                            picked = Some(channel.channel_id);
+                        }
+                        if !channel.line.is_empty() {
+                            ui.add(
+                                egui::Label::new(RichText::new(&channel.line).small().weak())
+                                    .wrap(),
+                            );
+                        }
+                    }
+                });
+            if let Some(channel) = picked.and_then(|id| self.channels.iter().find(|c| c.id == id)) {
+                let channel = channel.clone();
+                self.back_to_chat();
+                self.select_channel(channel);
+                self.dismiss_welcome();
+            } else if chosen.is_some() || !open {
+                self.dismiss_welcome();
+            }
+        }
+
         // The "add a server" menu.
         let mut add = self.show_add;
         let chosen = Dialog::new(&mut add, "Add a server")
@@ -3311,6 +5909,8 @@ impl App {
                             .small()
                             .weak(),
                     );
+                    ui.add_space(8.0);
+                    reason_field(ui, &mut self.moderation_reason);
                 });
             // Only close on an answer: `chosen` is `None` on every frame the
             // dialog is simply still open.
@@ -3322,11 +5922,40 @@ impl App {
                         server_id: server.id,
                         user_id: target,
                         duration_secs: self.timeout_duration_secs,
+                        reason: typed_reason(&self.moderation_reason),
                     });
                 }
                 self.timeout_target = None;
             } else if !open {
                 self.timeout_target = None;
+            }
+        }
+
+        // Ending a timeout early.
+        if let Some(target) = self.end_timeout_target {
+            let name = self
+                .members
+                .iter()
+                .find(|m| m.user_id == target)
+                .map(|m| m.username.clone())
+                .unwrap_or_else(|| "this member".into());
+            let mut open = true;
+            let chosen = Dialog::new(&mut open, format!("End the timeout of {name}"))
+                .message("They can post, react and speak again at once.")
+                .action("End timeout", ())
+                .cancel("Never mind")
+                .show_with(ui, |ui| reason_field(ui, &mut self.moderation_reason));
+            if chosen.is_some() {
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::RemoveTimeout {
+                        server_id: server.id,
+                        user_id: target,
+                        reason: typed_reason(&self.moderation_reason),
+                    });
+                }
+                self.end_timeout_target = None;
+            } else if !open {
+                self.end_timeout_target = None;
             }
         }
 
@@ -3343,27 +5972,20 @@ impl App {
                         .hint("game-strategy"),
                 );
                 ui.add_space(4.0);
-                let kinds = [
-                    (ChannelKind::Text, "Text channel"),
-                    (ChannelKind::Announcement, "Announcement channel"),
-                    (ChannelKind::Forum, "Forum channel"),
-                ];
+                // The kind picker is a carbonis_ui::Select: the raw
+                // egui::ComboBox popup renders behind the Dialog, so its
+                // options cannot be clicked (the #63 fix pattern).
                 let mut kind = self.create_channel_kind;
-                egui::ComboBox::from_id_salt("create_channel_kind")
-                    .selected_text(
-                        kinds
-                            .iter()
-                            .find(|(k, _)| *k == kind)
-                            .map(|(_, label)| *label)
-                            .unwrap_or("Text channel"),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (k, label) in kinds {
-                            if ui.selectable_label(kind == k, label).clicked() {
-                                kind = k;
-                            }
-                        }
-                    });
+                let mut select = Select::new(&mut kind, "Channel kind");
+                select = select.option(ChannelKind::Text, "Text channel");
+                select = select.option(ChannelKind::Voice, "Voice channel");
+                select = select.option(ChannelKind::Announcement, "Announcement channel");
+                select = select.option(ChannelKind::Forum, "Forum channel");
+                select = select.option(ChannelKind::Stage, "Stage channel");
+                ui.horizontal(|ui| {
+                    ui.set_width(280.0);
+                    ui.add(select);
+                });
                 self.create_channel_kind = kind;
                 if kind == ChannelKind::Forum {
                     ui.label(
@@ -3381,18 +6003,77 @@ impl App {
                         .weak(),
                     );
                 }
+                if kind == ChannelKind::Stage {
+                    ui.label(
+                        RichText::new(
+                            "Only invited speakers talk; the audience listens and can raise a hand.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
             });
         self.show_create_channel = channel;
         if chosen.is_some() {
             let name = std::mem::take(&mut self.create_channel_name);
+            let kind = self.create_channel_kind;
+            // The next dialog starts on text again.
+            self.create_channel_kind = ChannelKind::Text;
             if !name.trim().is_empty() {
                 if let Some(server) = &self.current_server {
                     self.net.send(Command::CreateChannel {
                         server_id: server.id,
                         name,
-                        kind: self.create_channel_kind,
+                        kind,
                     });
                 }
+            }
+        } else if !channel {
+            // Closed without creating: the next dialog starts on text again.
+            self.create_channel_kind = ChannelKind::Text;
+        }
+
+        // Start a thread from a message (ticket #20): the title of the new
+        // thread. The parent message is the one whose Thread button was
+        // pressed.
+        if let Some((parent_message_id, title)) = self.new_thread.clone() {
+            let mut open = true;
+            let mut title = title;
+            let chosen = Dialog::new(&mut open, "Start a thread")
+                .action("Start thread", ())
+                .cancel("Cancel")
+                .show_with(ui, |ui| {
+                    ui.label(
+                        RichText::new("The thread will hold replies to this message.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(TextField::new(&mut title, "Thread title").hint("plan the next move"));
+                });
+            if open {
+                // The dialog is still open: keep the draft.
+                if let Some((_, draft)) = self.new_thread.as_mut() {
+                    *draft = title;
+                }
+            } else {
+                // Closed: create on the action button, discard on cancel.
+                if chosen.is_some() {
+                    let title = title.trim().to_string();
+                    if !title.is_empty() {
+                        if let (Some(server), Some(channel)) =
+                            (&self.current_server, &self.current_channel)
+                        {
+                            self.net.send(Command::CreateThread {
+                                server_id: server.id,
+                                channel_id: channel.id,
+                                parent_message_id,
+                                title,
+                            });
+                        }
+                    }
+                }
+                self.new_thread = None;
             }
         }
 
@@ -3463,9 +6144,14 @@ impl App {
                             .map(|(_, channels)| channels.clone());
                         match cached {
                             Some(channels) => {
-                                for channel in
-                                    channels.iter().filter(|c| c.kind != ChannelKind::Forum)
-                                {
+                                for channel in channels.iter().filter(|c| {
+                                    !matches!(
+                                        c.kind,
+                                        ChannelKind::Forum
+                                            | ChannelKind::Voice
+                                            | ChannelKind::Stage
+                                    )
+                                }) {
                                     let picked = editor.target_channel_id == channel.id;
                                     let label =
                                         format!("{}{}", channel_marker(channel.kind), channel.name);
@@ -3590,19 +6276,15 @@ impl App {
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| "this role".to_string());
             let mut open = true;
-            let mut confirmed = false;
-            Dialog::new(&mut open, "Delete role")
+            let confirmed = Dialog::new(&mut open, "Delete role")
                 .message(format!(
                     "Delete \"{role_name}\"? Members will lose it, and the change reaches \
                      them without reconnecting."
                 ))
                 .action("Delete", ())
                 .cancel("Keep")
-                .show_with(ui, |ui| {
-                    if ui.add(Button::filled("Delete role")).clicked() {
-                        confirmed = true;
-                    }
-                });
+                .show(ui)
+                .is_some();
             if confirmed {
                 self.confirm_delete_role = None;
                 if let Some(server) = &self.current_server {
@@ -3822,8 +6504,7 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     ui.painter().text(
         egui::pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
-        // Announcement channels are marked so members can tell them apart at
-        // a glance: only permitted roles post into them.
+        // The marker tells the kinds apart at a glance.
         format!("{} {}", channel_marker(channel.kind), channel.name),
         FontId::new(15.0, egui::FontFamily::Proportional),
         text_color,
@@ -3835,8 +6516,20 @@ fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
 fn channel_marker(kind: ChannelKind) -> &'static str {
     match kind {
         ChannelKind::Text => "#",
+        ChannelKind::Voice => "\u{266a}",
         ChannelKind::Announcement => "\u{1f4e2}",
         ChannelKind::Forum => "\u{1f4ac}",
+        ChannelKind::Stage => "\u{1f3a4}",
+    }
+}
+
+/// The text of an event's start notice, naming the server it is in. The name
+/// is left out in the rare case the server list has not loaded yet, so the
+/// notice is never lost.
+fn event_start_notice(servers: &[Server], server_id: Uuid, event_name: &str) -> String {
+    match servers.iter().find(|s| s.id == server_id) {
+        Some(server) => format!("“{event_name}” is starting now in {}", server.name),
+        None => format!("“{event_name}” is starting now"),
     }
 }
 
@@ -3864,6 +6557,13 @@ enum RoleAction {
         role_id: Uuid,
         add: bool,
     },
+}
+
+/// What the user asked the Activities screen to do, collected during drawing
+/// and applied afterwards so the UI never borrows `self` twice.
+enum ActivityAction {
+    /// Start (or join) an Activity in the current channel.
+    Start(Activity),
 }
 
 /// What the user asked the events screen to do, collected during drawing and
@@ -4002,6 +6702,16 @@ fn initials(name: &str) -> String {
     out
 }
 
+/// The optional reason field of the moderation dialogs.
+fn reason_field(ui: &mut Ui, reason: &mut String) {
+    ui.add(TextField::new(reason, "Reason").hint("optional, shown in the audit log"));
+}
+
+/// The reason as sent to the server: none when the field was left blank.
+fn typed_reason(reason: &str) -> Option<String> {
+    Some(reason.trim().to_string()).filter(|r| !r.is_empty())
+}
+
 /// Format a duration in seconds the way the timeout dialog shows it.
 fn format_duration(secs: i64) -> String {
     let secs = secs.max(0);
@@ -4023,6 +6733,36 @@ fn format_duration(secs: i64) -> String {
         parts.push(format!("{rest}s"));
     }
     parts.join(" ")
+}
+
+/// The current time as Unix milliseconds.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A timeout end time that is still in the future, or `None` when it has
+/// already passed: a `timeout_until` in the past counts as no timeout.
+fn active_timeout(until: i64) -> Option<i64> {
+    (until > now_ms()).then_some(until)
+}
+
+/// Whether two Unix-millisecond timestamps fall on the same local calendar
+/// day.
+fn same_local_day(a: i64, b: i64) -> bool {
+    use chrono::{Local, TimeZone};
+    let day = |ms: i64| {
+        Local
+            .timestamp_millis_opt(ms)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+    };
+    match (day(a), day(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// Format a Unix-millisecond timestamp as local HH:MM.
@@ -4100,4 +6840,39 @@ fn quote_excerpt(text: &str) -> String {
 /// True on the frame the Enter key is pressed.
 fn ctx_input_enter(ui: &Ui) -> bool {
     ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+/// Resolve an Activity URL against the server's base URL. The built-in
+/// example activity is served by the server at a relative path, so it is
+/// resolved here; a registered Activity may already have an absolute URL.
+fn resolve_activity_url(base_url: &str, url: &str) -> String {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        url.to_string()
+    } else {
+        format!("{}{}", base_url.trim_end_matches('/'), url)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn past_timeout_counts_as_no_timeout() {
+        assert_eq!(active_timeout(now_ms() - 1_000), None);
+    }
+
+    #[test]
+    fn future_timeout_is_kept() {
+        let until = now_ms() + 60_000;
+        assert_eq!(active_timeout(until), Some(until));
+    }
+
+    #[test]
+    fn same_local_day_compares_calendar_days() {
+        let now = now_ms();
+        assert!(same_local_day(now, now));
+        // More than 24 hours ahead is always a different local day.
+        assert!(!same_local_day(now, now + 25 * 3_600 * 1_000));
+    }
 }

@@ -102,7 +102,10 @@ async fn connect(server: &TestServer, token: &str) -> Ws {
         .await
         .expect("ws connect");
     let first = next_event(&mut ws).await;
-    assert!(matches!(first, ServerEvent::Ready), "expected Ready, got {first:?}");
+    assert!(
+        matches!(first, ServerEvent::Ready),
+        "expected Ready, got {first:?}"
+    );
     ws
 }
 
@@ -198,9 +201,10 @@ async fn member_starts_activity_and_second_member_joins() {
     .await;
 
     // Alice sees the activity start with herself as the only participant.
-    let started = tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
-        .await
-        .expect("alice did not see ActivityStarted");
+    let started =
+        tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
+            .await
+            .expect("alice did not see ActivityStarted");
     match started {
         ServerEvent::ActivityStarted {
             server_id: sid,
@@ -279,7 +283,10 @@ async fn action_by_one_participant_is_seen_by_the_other() {
     let mut alice_ws = connect(&server, &alice.token).await;
     let mut bob_ws = connect(&server, &bob.token).await;
 
-    // Both join the example activity.
+    // Alice starts the example activity. Wait for her to be told it started,
+    // which proves the server has processed her join and she is the first
+    // participant. The two sockets are processed concurrently by the server,
+    // so the joins must be sequenced or the event order is not deterministic.
     send_event(
         &mut alice_ws,
         &ClientEvent::ActivityJoin {
@@ -288,6 +295,16 @@ async fn action_by_one_participant_is_seen_by_the_other() {
         },
     )
     .await;
+    let started =
+        tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
+            .await
+            .expect("alice did not see ActivityStarted");
+    assert!(
+        matches!(started, ServerEvent::ActivityStarted { .. }),
+        "expected ActivityStarted, got {started:?}"
+    );
+
+    // Bob joins the running activity. Wait for him to be told he joined.
     send_event(
         &mut bob_ws,
         &ClientEvent::ActivityJoin {
@@ -296,18 +313,23 @@ async fn action_by_one_participant_is_seen_by_the_other() {
         },
     )
     .await;
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut bob_ws))
+        .await
+        .expect("bob did not see ActivityJoined");
+    assert!(
+        matches!(joined, ServerEvent::ActivityJoined { .. }),
+        "expected ActivityJoined, got {joined:?}"
+    );
 
-    // Drain the join notifications on both sockets.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
-        .await
-        .expect("alice join event");
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut bob_ws))
-        .await
-        .expect("bob join event");
     // Alice also receives Bob's join notification.
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
-        .await
-        .expect("alice sees bob join");
+    let alice_sees =
+        tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
+            .await
+            .expect("alice did not see Bob join");
+    assert!(
+        matches!(alice_sees, ServerEvent::ActivityJoined { .. }),
+        "expected ActivityJoined, got {alice_sees:?}"
+    );
 
     // Alice sends an activity message (a drawing stroke, in the real app).
     let payload = serde_json::json!({ "type": "stroke", "color": "#ff0000" });
@@ -442,9 +464,10 @@ async fn activity_events_and_html_do_not_leak_the_token() {
         },
     )
     .await;
-    let started = tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
-        .await
-        .expect("join event");
+    let started =
+        tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
+            .await
+            .expect("join event");
 
     // The event JSON must not contain the session token.
     let event_json = serde_json::to_string(&started).unwrap();
@@ -500,7 +523,11 @@ async fn example_activity_is_seeded_and_listed() {
     );
 
     // Unauthenticated callers cannot list activities.
-    let resp = client.get(server.url("/api/activities")).send().await.unwrap();
+    let resp = client
+        .get(server.url("/api/activities"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     server.stop().await;
@@ -517,7 +544,11 @@ async fn create_activity_rejects_unsafe_urls() {
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
 
-    for bad in ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x"] {
+    for bad in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,x",
+    ] {
         let resp = client
             .post(server.url("/api/activities"))
             .bearer_auth(&alice.token)
@@ -572,6 +603,9 @@ async fn leaving_an_activity_updates_the_participant_list() {
     let mut alice_ws = connect(&server, &alice.token).await;
     let mut bob_ws = connect(&server, &bob.token).await;
 
+    // Alice starts the example activity, then Bob joins. The two sockets are
+    // processed concurrently by the server, so the joins are sequenced (wait
+    // for each join to be acknowledged) to keep the event order deterministic.
     send_event(
         &mut alice_ws,
         &ClientEvent::ActivityJoin {
@@ -580,6 +614,15 @@ async fn leaving_an_activity_updates_the_participant_list() {
         },
     )
     .await;
+    let started =
+        tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
+            .await
+            .expect("alice did not see ActivityStarted");
+    assert!(
+        matches!(started, ServerEvent::ActivityStarted { .. }),
+        "expected ActivityStarted, got {started:?}"
+    );
+
     send_event(
         &mut bob_ws,
         &ClientEvent::ActivityJoin {
@@ -588,14 +631,23 @@ async fn leaving_an_activity_updates_the_participant_list() {
         },
     )
     .await;
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut bob_ws))
+        .await
+        .expect("bob did not see ActivityJoined");
+    assert!(
+        matches!(joined, ServerEvent::ActivityJoined { .. }),
+        "expected ActivityJoined, got {joined:?}"
+    );
 
-    // Drain join notifications.
-    for _ in 0..3 {
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), next_event(&mut alice_ws))
-            .await;
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(300), next_event(&mut bob_ws))
-            .await;
-    }
+    // Alice also receives Bob's join notification.
+    let alice_sees =
+        tokio::time::timeout(std::time::Duration::from_secs(2), next_event(&mut alice_ws))
+            .await
+            .expect("alice did not see Bob join");
+    assert!(
+        matches!(alice_sees, ServerEvent::ActivityJoined { .. }),
+        "expected ActivityJoined, got {alice_sees:?}"
+    );
 
     // Bob leaves.
     send_event(

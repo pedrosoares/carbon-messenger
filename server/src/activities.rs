@@ -22,12 +22,11 @@ use axum::{
     Json, Router,
 };
 use carbonis_protocol::{
-    Activity, ActivityParticipant, ClientEvent, CreateActivityRequest, RunningActivity,
-    ServerEvent,
+    Activity, ActivityParticipant, ClientEvent, CreateActivityRequest, RunningActivity, ServerEvent,
 };
+use sqlx::Row;
 use tokio::sync::Mutex;
 use uuid::Uuid;
-use sqlx::Row;
 
 use crate::{
     error::{AppError, Result},
@@ -107,12 +106,7 @@ impl ActivityRegistry {
     }
 
     /// Whether `user_id` is taking part in the session.
-    pub async fn is_participant(
-        &self,
-        channel_id: Uuid,
-        activity_id: Uuid,
-        user_id: Uuid,
-    ) -> bool {
+    pub async fn is_participant(&self, channel_id: Uuid, activity_id: Uuid, user_id: Uuid) -> bool {
         self.participants(channel_id, activity_id)
             .await
             .iter()
@@ -140,7 +134,10 @@ impl ActivityRegistry {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/api/activities", get(list_activities).post(create_activity))
+        .route(
+            "/api/activities",
+            get(list_activities).post(create_activity),
+        )
         .route(
             "/api/servers/{id}/channels/{channel_id}/activities",
             get(list_channel_activities),
@@ -352,9 +349,15 @@ pub async fn handle_client_event(
             let Some(server_id) = channel_server(state, channel_id).await else {
                 return;
             };
-            if permissions::check(state, user_id, Action::ViewChannel, server_id, Some(channel_id))
-                .await
-                .is_err()
+            if permissions::check(
+                state,
+                user_id,
+                Action::ViewChannel,
+                server_id,
+                Some(channel_id),
+            )
+            .await
+            .is_err()
             {
                 return;
             }
@@ -373,8 +376,10 @@ pub async fn handle_client_event(
                 user_id,
                 username: username.to_string(),
             };
-            let (participants, was_new) =
-                state.activities.join(channel_id, activity_id, participant).await;
+            let (participants, was_new) = state
+                .activities
+                .join(channel_id, activity_id, participant)
+                .await;
 
             // Tell every participant (including the joiner) so the list stays
             // in sync. The first joiner "starts" the Activity.
@@ -408,14 +413,22 @@ pub async fn handle_client_event(
             let Some(server_id) = channel_server(state, channel_id).await else {
                 return;
             };
-            if permissions::check(state, user_id, Action::ViewChannel, server_id, Some(channel_id))
-                .await
-                .is_err()
+            if permissions::check(
+                state,
+                user_id,
+                Action::ViewChannel,
+                server_id,
+                Some(channel_id),
+            )
+            .await
+            .is_err()
             {
                 return;
             }
-            let (participants, _still_running) =
-                state.activities.leave(channel_id, activity_id, user_id).await;
+            let (participants, _still_running) = state
+                .activities
+                .leave(channel_id, activity_id, user_id)
+                .await;
             for p in &participants {
                 state
                     .hub
@@ -439,9 +452,15 @@ pub async fn handle_client_event(
             let Some(server_id) = channel_server(state, channel_id).await else {
                 return;
             };
-            if permissions::check(state, user_id, Action::ViewChannel, server_id, Some(channel_id))
-                .await
-                .is_err()
+            if permissions::check(
+                state,
+                user_id,
+                Action::ViewChannel,
+                server_id,
+                Some(channel_id),
+            )
+            .await
+            .is_err()
             {
                 return;
             }

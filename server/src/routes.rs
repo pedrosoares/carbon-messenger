@@ -10,23 +10,27 @@ use axum::{
     Json, Router,
 };
 use carbonis_protocol::{
-    AddConversationMemberRequest, AuthResponse, Channel, ChannelKind, Conversation,
-    ConversationMember, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
-    CreateEventRequest, CreateGroupRequest, CreateRoleRequest, CreateServerRequest, Invite,
-    LoginRequest, Member, MemberTimeout, Message, MessagesResponse, Permissions, Reaction,
-    RegisterRequest, ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server,
-    ServerDetail, SetInterestRequest, SetMemberRolesRequest, StartDmRequest, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, User,
+    AddConversationMemberRequest, AuthResponse, Channel, ChannelKind, ChannelOverride,
+    Conversation, ConversationMember, ConversationMessage, ConversationMessagesResponse,
+    CreateChannelRequest, CreateEventRequest, CreateGroupRequest, CreateRoleRequest,
+    CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
+    ModerationAction, ModerationRequest, OverrideState, Permissions, Reaction, RegisterRequest,
+    ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server, ServerDetail,
+    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, StageSpeakerRequest,
+    StageStartRequest, StageState, StartDmRequest, TimeoutMemberRequest, UpdateEventRequest,
+    UpdateRoleRequest, User, VoiceTokenResponse,
 };
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
+    audit,
     auth::{self, now_ms, AuthUser},
     error::{AppError, Result},
     permissions::{self, Action},
     state::AppState,
     uploads::{download_attachment, upload_attachment},
+    voice::ParticipantGrant,
     ws,
 };
 
@@ -55,6 +59,32 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/attachments/{attachment_id}", get(download_attachment))
         .route(
+            "/api/servers/{id}/channels/{channel_id}/voice-token",
+            post(voice_token),
+        )
+        // Stage channels (ticket #11): the live state, raising a hand, and
+        // the moderator actions (invite / move back / start / end).
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage",
+            get(get_stage_state),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage/hand",
+            put(set_stage_hand),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage/speakers",
+            put(set_stage_speaker),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage/start",
+            post(start_stage),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage/end",
+            post(end_stage),
+        )
+        .route(
             "/api/servers/{id}/channels/{channel_id}/messages/{message_id}/reactions/{emoji}",
             put(add_reaction).delete(remove_reaction),
         )
@@ -72,6 +102,10 @@ pub fn router(state: AppState) -> Router {
             put(set_event_interest),
         )
         .route("/api/servers/{id}/roles", get(list_roles).post(create_role))
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/overrides",
+            get(list_channel_overrides).put(set_channel_overrides),
+        )
         .route(
             "/api/servers/{id}/roles/{role_id}",
             patch(update_role).delete(delete_role),
@@ -109,14 +143,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
         .merge(crate::announcements::router(state.clone()))
+        .merge(crate::audit::router(state.clone()))
         .merge(crate::forum::router(state.clone()))
+        .merge(crate::threads::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
-<<<<<<< HEAD
         .merge(crate::activities::router(state.clone()))
-=======
+        .merge(crate::commands::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))
->>>>>>> 6194e4c0acb42185d698a40d6b9eab823bb84384
+        .merge(crate::welcome::router(state.clone()))
         .merge(crate::webhooks::router(state))
 }
 
@@ -161,8 +196,10 @@ fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> Result<Channel> {
         name: row.try_get("name").map_err(AppError::Internal)?,
         kind: match kind.as_str() {
             "text" => ChannelKind::Text,
+            "voice" => ChannelKind::Voice,
             "announcement" => ChannelKind::Announcement,
             "forum" => ChannelKind::Forum,
+            "stage" => ChannelKind::Stage,
             other => {
                 return Err(AppError::Internal(sqlx::Error::Protocol(format!(
                     "unknown channel kind {other}"
@@ -196,7 +233,7 @@ fn excerpt(text: &str) -> String {
     out
 }
 
-fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
+pub(crate) fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
     // The parent quote comes from a LEFT JOIN on the replied-to message and
     // its author. When `reply_to` is set but the parent is gone (deleted),
     // the joined columns are NULL and the reply renders as "unavailable".
@@ -573,6 +610,14 @@ async fn server_detail(
         channels.push(row_to_channel(row)?);
     }
 
+    // Hide the channels the member is denied View Channel on (ticket #44).
+    // The owner sees every channel; `visible_channels` returns them all.
+    let ctx = permissions::role_context(&state, user.id, server_id).await?;
+    let channels = match ctx {
+        Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,
+        None => Vec::new(),
+    };
+
     let members = members_with_roles(&state, server_id).await?;
     let roles = roles_of(&state, server_id).await?;
 
@@ -625,27 +670,198 @@ async fn create_channel(
         .bind(&channel.name)
         .bind(match kind {
             ChannelKind::Text => "text",
+            ChannelKind::Voice => "voice",
             ChannelKind::Announcement => "announcement",
             ChannelKind::Forum => "forum",
+            ChannelKind::Stage => "stage",
         })
         .bind(channel.position)
         .bind(channel.created_at)
         .execute(&state.db)
         .await?;
 
-    let members = permissions::member_ids(&state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel.id,
+        carbonis_protocol::ServerEvent::ChannelCreated {
             server_id,
-            &members,
-            carbonis_protocol::ServerEvent::ChannelCreated {
-                server_id,
-                channel: channel.clone(),
-            },
-        )
-        .await;
+            channel: channel.clone(),
+        },
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(channel)))
+}
+
+// ---------------------------------------------------------------------------
+// voice
+// ---------------------------------------------------------------------------
+
+/// Issue a voice access token for a voice channel.
+///
+/// Join permission is checked here, on the server, before a token is handed
+/// out (NFR-2): a member without Connect cannot join, even by requesting a
+/// token directly. The token's publish grant follows the member's Speak
+/// permission, so a listen-only member cannot send audio either.
+async fn voice_token(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Json<VoiceTokenResponse>> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::Connect,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    // A timed-out member cannot speak (ticket #7).
+    permissions::require_not_timed_out(&state, user.id, server_id).await?;
+
+    // The channel must exist in this server and be a voice or stage channel.
+    let row = sqlx::query("SELECT kind FROM channels WHERE id = ? AND server_id = ?")
+        .bind(channel_id.to_string())
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
+    if kind != "voice" && kind != "stage" {
+        return Err(AppError::BadRequest(
+            "channel is not a voice or stage channel".into(),
+        ));
+    }
+
+    // Publish only when the member may speak in this channel; everyone else
+    // gets a listen-only token.
+    let can_publish =
+        permissions::check(&state, user.id, Action::Speak, server_id, Some(channel_id))
+            .await
+            .is_ok();
+
+    // Stage channels (ticket #11): the server is the source of truth for who
+    // may talk. Audience members get a listen-only token even when they hold
+    // Speak, so the media server — not just the UI — stops them from
+    // publishing audio. Only invited speakers publish.
+    let can_publish = if kind == "stage" {
+        crate::stage::is_speaker(&state, channel_id, user.id).await?
+    } else {
+        can_publish
+    };
+
+    let token = state.voice.access_token(&ParticipantGrant {
+        identity: user.id.to_string(),
+        display_name: user.username.clone(),
+        room: channel_id.to_string(),
+        can_publish,
+    });
+    Ok(Json(VoiceTokenResponse {
+        url: state.voice.url().to_string(),
+        token,
+        can_publish,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// stage channels (ticket #11)
+// ---------------------------------------------------------------------------
+
+/// GET /api/servers/{id}/channels/{channel_id}/stage
+///
+/// The live state of a stage channel: speakers, raised hands and topic. Any
+/// member who can view the channel may read it.
+async fn get_stage_state(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Json<StageState>> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    crate::stage::require_stage_channel(&state, server_id, channel_id).await?;
+    Ok(Json(crate::stage::load_state(&state, channel_id).await?))
+}
+
+/// PUT /api/servers/{id}/channels/{channel_id}/stage/hand
+///
+/// Raise or lower the caller's own hand. Audience members only.
+async fn set_stage_hand(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    let raised = body
+        .get("raised")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| AppError::BadRequest("missing 'raised'".into()))?;
+    crate::stage::set_hand(&state, server_id, channel_id, user.id, raised).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// PUT /api/servers/{id}/channels/{channel_id}/stage/speakers
+///
+/// Invite a member on stage or move them back to the audience. Requires the
+/// Manage Stage permission; the server refuses everyone else (NFR-2).
+async fn set_stage_speaker(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+    Json(body): Json<StageSpeakerRequest>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    crate::stage::set_speaker(
+        &state,
+        server_id,
+        channel_id,
+        user.id,
+        body.user_id,
+        body.speak,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/servers/{id}/channels/{channel_id}/stage/start
+///
+/// Start the stage with a topic. Requires the Manage Stage permission.
+async fn start_stage(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+    Json(body): Json<StageStartRequest>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    crate::stage::start(&state, server_id, channel_id, user.id, &body.topic).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/servers/{id}/channels/{channel_id}/stage/end
+///
+/// End the stage. Requires the Manage Stage permission.
+async fn end_stage(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    crate::stage::end(&state, server_id, channel_id, user.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +887,8 @@ pub struct MessagesQuery {
 /// left joins so a reply whose parent was deleted still comes back (with the
 /// joined columns NULL), letting the client render "original message
 /// unavailable" instead of losing the reply.
-const MESSAGE_SELECT: &str = "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at,
+pub(crate) const MESSAGE_SELECT: &str =
+    "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at,
                COALESCE(m.webhook_name, u.username) AS author_name,
                m.webhook_id IS NOT NULL AS via_webhook,
                m.reply_to AS reply_to,
@@ -707,7 +924,7 @@ async fn list_messages(
     if let Some(since) = query.since {
         let rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id > ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL AND m.id > ?
              ORDER BY m.id ASC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -737,7 +954,7 @@ async fn list_messages(
         // The target and everything before it, newest first, then reversed.
         let before_rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id <= ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL AND m.id <= ?
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -755,7 +972,7 @@ async fn list_messages(
                             // Everything after the target, oldest first.
         let after_rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id > ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL AND m.id > ?
              ORDER BY m.id ASC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -776,7 +993,7 @@ async fn list_messages(
     let rows = if let Some(before) = query.before {
         sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id < ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL AND m.id < ?
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -787,7 +1004,7 @@ async fn list_messages(
     } else {
         sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -810,7 +1027,7 @@ async fn list_messages(
 
 pub(crate) const MAX_MESSAGE_LEN: usize = 2000;
 
-async fn send_message(
+pub(crate) async fn send_message(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, channel_id)): Path<(String, String)>,
@@ -931,37 +1148,33 @@ async fn send_message(
         attachments,
     };
 
-    // Live fan-out to every member of the server. Membership was just checked
-    // above, and the hub only delivers to members' sockets.
-    let members = permissions::member_ids(&state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    // Live fan-out to the members who may view the channel.
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel_id,
+        carbonis_protocol::ServerEvent::MessageCreated {
             server_id,
-            &members,
-            carbonis_protocol::ServerEvent::MessageCreated {
-                server_id,
-                channel_id,
-                message: message.clone(),
-            },
-        )
-        .await;
+            channel_id,
+            message: message.clone(),
+        },
+    )
+    .await;
     // Also push the attachment list explicitly, so connected members see the
     // files even if they join the message list mid-flight.
     if !message.attachments.is_empty() {
-        state
-            .hub
-            .send_to_server(
+        permissions::send_to_channel(
+            &state,
+            server_id,
+            channel_id,
+            carbonis_protocol::ServerEvent::MessageAttachmentsUpdated {
                 server_id,
-                &members,
-                carbonis_protocol::ServerEvent::MessageAttachmentsUpdated {
-                    server_id,
-                    channel_id,
-                    message_id,
-                    attachments: message.attachments.clone(),
-                },
-            )
-            .await;
+                channel_id,
+                message_id,
+                attachments: message.attachments.clone(),
+            },
+        )
+        .await;
     }
 
     // An announcement posted into an announcement channel is copied into every
@@ -983,7 +1196,7 @@ fn valid_emoji(emoji: &str) -> bool {
 }
 
 /// Load the reactions for the given messages and attach them in place.
-async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<()> {
+pub(crate) async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<()> {
     if messages.is_empty() {
         return Ok(());
     }
@@ -1027,7 +1240,7 @@ async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<
 
 /// Load the file attachments for the given messages and attach them in place,
 /// mirroring [`attach_reactions`]. Messages without files keep an empty list.
-async fn attach_attachments(state: &AppState, messages: &mut [Message]) -> Result<()> {
+pub(crate) async fn attach_attachments(state: &AppState, messages: &mut [Message]) -> Result<()> {
     if messages.is_empty() {
         return Ok(());
     }
@@ -1160,20 +1373,18 @@ async fn broadcast_reactions(state: &AppState, server_id: Uuid, channel_id: Uuid
             });
         }
     }
-    let member_ids = permissions::member_ids(state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    permissions::send_to_channel(
+        state,
+        server_id,
+        channel_id,
+        carbonis_protocol::ServerEvent::MessageReactionsUpdated {
             server_id,
-            &member_ids,
-            carbonis_protocol::ServerEvent::MessageReactionsUpdated {
-                server_id,
-                channel_id,
-                message_id,
-                reactions,
-            },
-        )
-        .await;
+            channel_id,
+            message_id,
+            reactions,
+        },
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1511,6 +1722,131 @@ async fn set_member_roles(
 }
 
 // ---------------------------------------------------------------------------
+// channel role overrides
+// ---------------------------------------------------------------------------
+
+/// The per-channel permission overrides of one channel, as stored rows.
+///
+/// Allowed with Manage Roles or for the server owner, like the role endpoints.
+async fn list_channel_overrides(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Json<Vec<ChannelOverride>>> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    permissions::require_manage_roles(&state, user.id, server_id).await?;
+
+    // The channel must belong to this server.
+    let ok = sqlx::query("SELECT 1 FROM channels WHERE id = ? AND server_id = ?")
+        .bind(channel_id.to_string())
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?;
+    if ok.is_none() {
+        return Err(AppError::NotFound);
+    }
+
+    let overrides = permissions::channel_overrides(&state, channel_id).await?;
+    Ok(Json(overrides))
+}
+
+/// Replace the per-channel permission overrides of one channel.
+///
+/// The actor must hold Manage Roles or be the server owner (enforced by
+/// [`permissions::require_manage_roles`]). As with role editing, each changed
+/// role must belong to the server and sit below the actor's highest role, and
+/// the actor may only allow a permission they hold themselves. Bits outside
+/// [`carbonis_protocol::CHANNEL_PERMISSIONS`] are ignored: only channel-level
+/// permissions can be overridden here.
+async fn set_channel_overrides(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+    Json(body): Json<SetChannelOverridesRequest>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    let actor = permissions::require_manage_roles(&state, user.id, server_id).await?;
+
+    // The channel must belong to this server.
+    let ok = sqlx::query("SELECT 1 FROM channels WHERE id = ? AND server_id = ?")
+        .bind(channel_id.to_string())
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?;
+    if ok.is_none() {
+        return Err(AppError::NotFound);
+    }
+
+    // Validate every entry before writing anything: the request is the full
+    // desired state, so a partial write would corrupt the channel's settings.
+    // As with role editing, each changed role must belong to the server and
+    // sit below the actor's highest role, and the actor may only allow or deny
+    // permissions they hold themselves.
+    for entry in &body.overrides {
+        if entry.state == OverrideState::Inherit {
+            continue;
+        }
+        // Bits outside the channel-level set are masked away; an entry that
+        // is nothing but server-wide bits changes nothing and is skipped.
+        let permission = entry.permission.channel_level();
+        if permission.is_empty() {
+            continue;
+        }
+        permissions::require_can_manage_role(&state, &actor, server_id, entry.role_id).await?;
+        permissions::check_grantable(&actor, permission)?;
+    }
+
+    // Replace the stored rows: delete, then re-insert the non-inherit entries.
+    sqlx::query("DELETE FROM channel_role_overrides WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .execute(&state.db)
+        .await?;
+    let mut by_role: HashMap<Uuid, (Permissions, Permissions)> = HashMap::new();
+    for entry in &body.overrides {
+        if entry.state == OverrideState::Inherit {
+            continue;
+        }
+        let permission = entry.permission.channel_level();
+        if permission.is_empty() {
+            continue;
+        }
+        let slot = by_role.entry(entry.role_id).or_default();
+        match entry.state {
+            OverrideState::Allow => slot.0 |= permission,
+            OverrideState::Deny => slot.1 |= permission,
+            OverrideState::Inherit => {}
+        }
+    }
+    for (role_id, (allow, deny)) in by_role {
+        sqlx::query(
+            "INSERT INTO channel_role_overrides (channel_id, role_id, allow, deny) VALUES (?, ?, ?, ?)",
+        )
+        .bind(channel_id.to_string())
+        .bind(role_id.to_string())
+        .bind(allow.bits() as i64)
+        .bind(deny.bits() as i64)
+        .execute(&state.db)
+        .await?;
+    }
+
+    // Everyone in the server learns the new overrides, so members' abilities
+    // in the channel change without reconnecting.
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::ChannelOverridesUpdated {
+            server_id,
+            channel_id,
+            overrides: permissions::channel_overrides(&state, channel_id).await?,
+        },
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
 // moderation: timeouts
 // ---------------------------------------------------------------------------
 
@@ -1539,6 +1875,8 @@ async fn timeout_member(
         )));
     }
 
+    let reason = audit::clean_reason(body.reason)?;
+
     // The target must be a member of the server.
     sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
@@ -1548,6 +1886,7 @@ async fn timeout_member(
         .ok_or(AppError::NotFound)?;
 
     let now = now_ms();
+    let mut tx = state.db.begin().await?;
     let expires_at = now + body.duration_secs * 1000;
     sqlx::query(
         "INSERT INTO member_timeouts (server_id, user_id, expires_at, actor_id, created_at)
@@ -1562,8 +1901,18 @@ async fn timeout_member(
     .bind(expires_at)
     .bind(user.id.to_string())
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    audit::record(
+        &mut tx,
+        server_id,
+        ModerationAction::Timeout,
+        user.id,
+        target_id,
+        reason.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
 
     // Tell everyone the member is muted until `expires_at`.
     let member_ids = permissions::member_ids(&state, server_id).await;
@@ -1595,16 +1944,35 @@ async fn remove_timeout(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, target_id)): Path<(String, String)>,
+    body: Option<Json<ModerationRequest>>,
 ) -> Result<StatusCode> {
     let server_id = parse_uuid(&id)?;
     let target_id = parse_uuid(&target_id)?;
     permissions::require_can_timeout(&state, user.id, server_id, target_id).await?;
+    let reason = audit::clean_reason(body.and_then(|Json(b)| b.reason))?;
 
-    sqlx::query("DELETE FROM member_timeouts WHERE server_id = ? AND user_id = ?")
-        .bind(server_id.to_string())
-        .bind(target_id.to_string())
-        .execute(&state.db)
+    // Only ending a running timeout is an action to log.
+    let mut tx = state.db.begin().await?;
+    let result = sqlx::query(
+        "DELETE FROM member_timeouts WHERE server_id = ? AND user_id = ? AND expires_at > ?",
+    )
+    .bind(server_id.to_string())
+    .bind(target_id.to_string())
+    .bind(now_ms())
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() > 0 {
+        audit::record(
+            &mut tx,
+            server_id,
+            ModerationAction::TimeoutRemoval,
+            user.id,
+            target_id,
+            reason.as_deref(),
+        )
         .await?;
+    }
+    tx.commit().await?;
 
     // Tell everyone the member is no longer muted.
     let member_ids = permissions::member_ids(&state, server_id).await;
@@ -1661,10 +2029,12 @@ async fn ban_member(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, target_id)): Path<(String, String)>,
+    body: Option<Json<ModerationRequest>>,
 ) -> Result<StatusCode> {
     let server_id = parse_uuid(&id)?;
     let target_id = parse_uuid(&target_id)?;
     permissions::require_can_ban(&state, user.id, server_id, target_id).await?;
+    let reason = audit::clean_reason(body.and_then(|Json(b)| b.reason))?;
 
     // The target must be a member of the server.
     sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
@@ -1675,6 +2045,7 @@ async fn ban_member(
         .ok_or(AppError::NotFound)?;
 
     let now = now_ms();
+    let mut tx = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO server_bans (server_id, user_id, actor_id, created_at)
          VALUES (?, ?, ?, ?)
@@ -1686,20 +2057,31 @@ async fn ban_member(
     .bind(target_id.to_string())
     .bind(user.id.to_string())
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     // Remove the membership and role assignments: the member is gone at once.
     sqlx::query("DELETE FROM member_roles WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
         .bind(target_id.to_string())
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM server_members WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
         .bind(target_id.to_string())
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+
+    audit::record(
+        &mut tx,
+        server_id,
+        ModerationAction::Ban,
+        user.id,
+        target_id,
+        reason.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
 
     // Stop the banned user's live connections: their sockets stop receiving
     // server events at once.
@@ -1727,19 +2109,32 @@ async fn unban_member(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, target_id)): Path<(String, String)>,
+    body: Option<Json<ModerationRequest>>,
 ) -> Result<StatusCode> {
     let server_id = parse_uuid(&id)?;
     let target_id = parse_uuid(&target_id)?;
     permissions::require_ban_permission(&state, user.id, server_id).await?;
+    let reason = audit::clean_reason(body.and_then(|Json(b)| b.reason))?;
 
+    let mut tx = state.db.begin().await?;
     let result = sqlx::query("DELETE FROM server_bans WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
         .bind(target_id.to_string())
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    audit::record(
+        &mut tx,
+        server_id,
+        ModerationAction::Unban,
+        user.id,
+        target_id,
+        reason.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
 
     // Tell the members the ban was lifted.
     let member_ids = permissions::member_ids(&state, server_id).await;
@@ -1859,7 +2254,7 @@ async fn join_by_invite(
     }
 
     // Joining is idempotent: re-joining an existing membership is a no-op.
-    sqlx::query(
+    let joined = sqlx::query(
         "INSERT INTO server_members (server_id, user_id, joined_at) VALUES (?, ?, ?)
          ON CONFLICT (server_id, user_id) DO NOTHING",
     )
@@ -1868,6 +2263,9 @@ async fn join_by_invite(
     .bind(now_ms())
     .execute(&state.db)
     .await?;
+    if joined.rows_affected() > 0 {
+        crate::welcome::member_joined(&state, server_id, user.id).await?;
+    }
 
     let row = sqlx::query(
         "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
@@ -1888,6 +2286,14 @@ async fn join_by_invite(
     for row in &channel_rows {
         channels.push(row_to_channel(row)?);
     }
+
+    // The joiner only gets the channels they are allowed to see (ticket
+    // #44); the owner sees every channel.
+    let ctx = permissions::role_context(&state, user.id, server_id).await?;
+    let channels = match ctx {
+        Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,
+        None => Vec::new(),
+    };
 
     let members = members_with_roles(&state, server_id).await?;
     let roles = roles_of(&state, server_id).await?;

@@ -4,6 +4,8 @@
 //! Timestamps are Unix milliseconds so both sides can format them without
 //! agreeing on a date library.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -49,12 +51,15 @@ pub struct Server {
     pub verification_duration_secs: i64,
 }
 
-/// The kind of a channel.
+/// The kind of a channel. Text channels carry messages; voice channels are
+/// drop-in audio rooms a member joins and leaves with one click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelKind {
     /// An ordinary chat channel.
     Text,
+    /// A drop-in voice channel.
+    Voice,
     /// An announcement channel: only roles holding the Post Announcements
     /// permission post into it, and everyone with access reads it. Other
     /// servers may follow it, and new announcements are copied into a channel
@@ -62,6 +67,10 @@ pub enum ChannelKind {
     Announcement,
     /// A forum channel: members create titled posts instead of chatting.
     Forum,
+    /// A stage channel: a larger-talk format where only invited speakers
+    /// publish audio and the audience listens. Audience members raise a hand
+    /// to be invited on stage (ticket #11).
+    Stage,
 }
 
 /// A titled post in a forum channel.
@@ -93,6 +102,43 @@ pub struct CreateForumPostRequest {
 pub struct ForumPostsResponse {
     /// Newest first.
     pub posts: Vec<ForumPost>,
+}
+
+/// A thread: a conversation started from a message in a channel (ticket
+/// #20). A thread belongs to the channel of its parent message, so whoever
+/// cannot view that channel cannot read or post in the thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    /// The message the thread was started from.
+    pub parent_message_id: i64,
+    pub title: String,
+    pub created_by: Uuid,
+    pub created_by_name: String,
+    pub created_at: i64,
+    /// How many messages have been posted in the thread.
+    pub reply_count: i64,
+    /// When the newest message was posted; equals `created_at` while the
+    /// thread has no replies.
+    pub last_message_at: i64,
+}
+
+/// Starting a thread from a message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateThreadRequest {
+    /// The message to start the thread from; it must be a message of the
+    /// channel the thread is created in.
+    pub parent_message_id: i64,
+    /// 1-100 characters.
+    pub title: String,
+}
+
+/// The threads of a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadsResponse {
+    /// Newest activity first.
+    pub threads: Vec<Thread>,
 }
 
 /// A channel inside a server.
@@ -243,17 +289,25 @@ impl Permissions {
     pub const POST_ANNOUNCEMENTS: Self = Self(1u64 << 17);
     /// Create, edit and delete the server's AutoMod message filters.
     pub const MANAGE_AUTOMOD: Self = Self(1u64 << 18);
+    /// View the server's audit log of moderation actions.
+    pub const VIEW_AUDIT_LOG: Self = Self(1u64 << 19);
+    /// Manage a stage channel: invite speakers, move them back to the
+    /// audience, and start or end the stage with a topic (ticket #11).
+    pub const MANAGE_STAGE: Self = Self(1u64 << 20);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
     /// The permissions every member gets through the server's `@everyone`
-    /// role: enough to use a text server, nothing that manages it.
+    /// role: enough to use a text server and drop into voice, nothing that
+    /// manages it.
     pub const DEFAULT: Self = Self(
         Self::VIEW_SERVER.bits()
             | Self::VIEW_CHANNEL.bits()
             | Self::POST_MESSAGE.bits()
             | Self::CREATE_CHANNEL.bits()
-            | Self::CREATE_INVITE.bits(),
+            | Self::CREATE_INVITE.bits()
+            | Self::CONNECT.bits()
+            | Self::SPEAK.bits(),
     );
 
     /// The raw bitset.
@@ -314,6 +368,8 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
     (Permissions::POST_ANNOUNCEMENTS, "Post Announcements"),
     (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
+    (Permissions::VIEW_AUDIT_LOG, "View Audit Log"),
+    (Permissions::MANAGE_STAGE, "Manage Stage"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -526,6 +582,50 @@ pub struct UpdateVerificationRequest {
     pub duration_secs: i64,
 }
 
+/// The most channels a welcome screen suggests.
+pub const MAX_WELCOME_CHANNELS: usize = 5;
+/// The longest welcome description, in characters.
+pub const MAX_WELCOME_DESCRIPTION: usize = 500;
+/// The longest line under a suggested channel, in characters.
+pub const MAX_WELCOME_LINE: usize = 100;
+
+/// A server's welcome screen, as one caller sees it: channels they cannot view
+/// are left out, and a disabled screen is empty unless they can edit it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelcomeScreen {
+    pub server_id: Uuid,
+    pub enabled: bool,
+    pub description: String,
+    pub channels: Vec<WelcomeChannel>,
+    /// Whether to show it to the caller now: they are a new member who has
+    /// not dismissed it.
+    pub show: bool,
+}
+
+/// A suggested channel on a welcome screen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WelcomeChannel {
+    pub channel_id: Uuid,
+    pub name: String,
+    pub kind: ChannelKind,
+    pub line: String,
+}
+
+/// Replacing a server's welcome screen.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateWelcomeRequest {
+    pub enabled: bool,
+    pub description: String,
+    /// In the order they are shown.
+    pub channels: Vec<WelcomeSuggestion>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WelcomeSuggestion {
+    pub channel_id: Uuid,
+    pub line: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateChannelRequest {
     pub name: String,
@@ -578,6 +678,70 @@ pub struct SetMemberRolesRequest {
 pub struct TimeoutMemberRequest {
     /// How long the timeout lasts, in seconds. Between 1 and 28 days.
     pub duration_secs: i64,
+    /// Why, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The optional body of the other moderation requests: ending a timeout,
+/// banning and unbanning.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ModerationRequest {
+    /// Why, for the audit log.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// A kind of moderation action recorded in the audit log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModerationAction {
+    Timeout,
+    TimeoutRemoval,
+    Ban,
+    Unban,
+}
+
+impl ModerationAction {
+    /// The name used on the wire and in the database.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::TimeoutRemoval => "timeout_removal",
+            Self::Ban => "ban",
+            Self::Unban => "unban",
+        }
+    }
+
+    /// The reverse of [`as_str`](Self::as_str).
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Timeout, Self::TimeoutRemoval, Self::Ban, Self::Unban]
+            .into_iter()
+            .find(|action| action.as_str() == name)
+    }
+}
+
+/// One moderation action: who did what to whom, when and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    /// Grows with every entry; the paging cursor.
+    pub id: i64,
+    pub action: ModerationAction,
+    pub actor_id: Uuid,
+    pub actor_name: String,
+    pub target_id: Uuid,
+    pub target_name: String,
+    pub reason: Option<String>,
+    pub created_at: i64,
+}
+
+/// One page of a server's audit log.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuditLogResponse {
+    /// Newest first.
+    pub entries: Vec<AuditLogEntry>,
+    /// Whether older entries exist.
+    pub has_more: bool,
 }
 
 /// An active timeout on a member: until when it runs.
@@ -681,6 +845,74 @@ pub struct CreateBotRequest {
     pub name: String,
 }
 
+/// The type of a slash command option's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOptionKind {
+    String,
+    Integer,
+    Boolean,
+}
+
+/// One option a slash command accepts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandOption {
+    pub name: String,
+    pub description: String,
+    pub kind: CommandOptionKind,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// A slash command as a bot registers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandDefinition {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub options: Vec<CommandOption>,
+}
+
+/// The body a bot sends to register its commands. The list replaces whatever
+/// the bot had registered before.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterCommandsRequest {
+    pub commands: Vec<CommandDefinition>,
+}
+
+/// A command that can be run in a channel, with the bot that handles it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlashCommand {
+    pub bot_id: Uuid,
+    pub bot_name: String,
+    #[serde(flatten)]
+    pub command: CommandDefinition,
+}
+
+/// The value given for a command option.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OptionValue {
+    Boolean(bool),
+    Integer(i64),
+    String(String),
+}
+
+/// The body for running a command in a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InvokeCommandRequest {
+    pub bot_id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub options: BTreeMap<String, OptionValue>,
+}
+
+/// The body a bot sends to answer a command.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InteractionReplyRequest {
+    pub content: String,
+}
+
 /// A conversation: a one-to-one direct message or a group chat.
 ///
 /// DMs have exactly two members and no name; `recipient` is the other
@@ -774,12 +1006,37 @@ pub struct SetChannelOverridesRequest {
     pub overrides: Vec<ChannelOverride>,
 }
 
+/// What a client needs to connect to a voice channel's media server.
+///
+/// The server checks join permission before handing out the token, so a client
+/// that was refused never receives one and cannot connect. The media-server
+/// URL and the signing key come from the server's configuration, never from
+/// the client, so switching backends is a server-side change only.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceTokenResponse {
+    /// The media server to connect to, e.g. `ws://localhost:7880`.
+    pub url: String,
+    /// A signed access token scoped to this channel's room.
+    pub token: String,
+    /// Whether the token allows publishing audio. The server sets this from
+    /// the member's Speak permission and, in a stage channel, from whether
+    /// they are a speaker (ticket #11). The client must not publish the
+    /// microphone when this is false: the media server would reject the
+    /// publish and fail the whole connection.
+    pub can_publish: bool,
+}
+
 /// The body for creating an incoming webhook.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateWebhookRequest {
     /// The webhook's display name. Messages it posts show this name unless
     /// the post carries its own display name.
     pub name: String,
+    /// Signing secret. When set, the address only accepts posts whose
+    /// `X-Hub-Signature-256` header is the HMAC-SHA256 of the body under it,
+    /// as GitHub sends it. Never returned by the server.
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 /// An incoming webhook for a channel: a secret address that lets an external
@@ -867,6 +1124,32 @@ pub enum ServerEvent {
         server_id: Uuid,
         channel_id: Uuid,
         message: Message,
+    },
+    /// A new thread was started in a channel. Sent to the members who may
+    /// view the channel (ticket #20).
+    ThreadCreated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        thread: Thread,
+    },
+    /// A message was posted in a thread. Sent to the members who may view
+    /// the thread's channel (ticket #20).
+    ThreadMessageCreated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        thread_id: Uuid,
+        message: Message,
+    },
+    /// Someone ran one of a bot's slash commands. Sent only to that bot, which
+    /// answers with `POST /api/interactions/{interaction_id}/reply`.
+    CommandInvoked {
+        server_id: Uuid,
+        channel_id: Uuid,
+        interaction_id: Uuid,
+        command: String,
+        options: BTreeMap<String, OptionValue>,
+        user_id: Uuid,
+        username: String,
     },
     /// The reactions on one message changed.
     MessageReactionsUpdated {
@@ -1040,6 +1323,47 @@ pub enum ServerEvent {
         from: ActivityParticipant,
         payload: serde_json::Value,
     },
+    /// The stage state of a stage channel changed: who is on stage, who has
+    /// their hand raised, and the current topic. Sent to every member who can
+    /// view the channel (ticket #11).
+    StageState {
+        server_id: Uuid,
+        channel_id: Uuid,
+        state: StageState,
+    },
+}
+
+/// The live state of a stage channel (ticket #11).
+///
+/// Speakers publish audio; audience members only listen. The server is the
+/// source of truth: a member who is not in `speakers` cannot publish, even if
+/// their client is told to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageState {
+    pub channel_id: Uuid,
+    /// The members on stage, in the order they were invited.
+    pub speakers: Vec<Uuid>,
+    /// The audience members with a raised hand, oldest first.
+    pub raised_hands: Vec<Uuid>,
+    /// The topic the stage is running with, once started.
+    pub topic: Option<String>,
+    /// Whether the stage is currently started.
+    pub started: bool,
+}
+
+/// Inviting a member on stage or moving them back to the audience.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StageSpeakerRequest {
+    pub user_id: Uuid,
+    /// `true` invites the member on stage, `false` moves them back.
+    pub speak: bool,
+}
+
+/// Starting or ending the stage with a topic.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StageStartRequest {
+    /// The topic of the talk, 1-200 characters.
+    pub topic: String,
 }
 
 /// A scheduled event in a server.

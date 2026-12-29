@@ -2,19 +2,26 @@
 //! permission checks. The binary in `main.rs` wires this up and listens.
 
 pub mod announcements;
+pub mod audit;
 pub mod auth;
 pub mod automod;
 pub mod bots;
+pub mod commands;
 pub mod error;
 pub mod events;
 pub mod forum;
+pub mod github;
 pub mod permissions;
 pub mod routes;
 pub mod search;
+pub mod stage;
 pub mod state;
+pub mod threads;
 pub mod uploads;
 pub mod verification;
+pub mod voice;
 pub mod webhooks;
+pub mod welcome;
 pub mod ws;
 
 pub mod activities;

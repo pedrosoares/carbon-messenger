@@ -12,6 +12,10 @@
 //! The address can be revoked at any time; a revoked address refuses posts.
 //! Posts are size-limited (the body cap plus the message length rules) and
 //! rate-limited per webhook.
+//!
+//! The same address also takes GitHub's webhook requests (see
+//! [`crate::github`]). A webhook created with a secret accepts only signed
+//! posts.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -20,8 +24,10 @@ use std::{
 };
 
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    body::{to_bytes, Body},
+    extract::{FromRequest, Path, Request, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -34,6 +40,7 @@ use uuid::Uuid;
 use crate::{
     auth::{self, now_ms, AuthUser},
     error::{AppError, Result},
+    github,
     permissions::{self, Action},
     routes,
     state::AppState,
@@ -43,6 +50,13 @@ use crate::{
 /// capped at [`routes::MAX_MESSAGE_LEN`] characters and the display name at
 /// [`MAX_WEBHOOK_NAME_LEN`], so this leaves room for the JSON envelope.
 const MAX_BODY_BYTES: usize = 16 * 1024;
+
+/// The largest GitHub request accepted, in bytes. Its payloads describe whole
+/// repositories and commit lists, far more than what ends up in the message.
+const MAX_GITHUB_BODY_BYTES: usize = 5 * 1024 * 1024;
+
+/// The longest signing secret a webhook may have.
+const MAX_SECRET_LEN: usize = 256;
 
 /// The longest display name a post may carry.
 const MAX_WEBHOOK_NAME_LEN: usize = 80;
@@ -67,10 +81,7 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{server_id}/webhooks/{webhook_id}",
             delete(revoke_webhook),
         )
-        .route(
-            "/api/webhooks/{token}",
-            post(webhook_post).layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES)),
-        )
+        .route("/api/webhooks/{token}", post(webhook_post))
         .with_state(state)
 }
 
@@ -122,6 +133,24 @@ fn check_rate_limit(token: &str) -> bool {
     true
 }
 
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn truncate(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        const MARK: &str = "…";
+        let mut end = max - MARK.len();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(MARK);
+    }
+    text
+}
+
 // ---------------------------------------------------------------------------
 // management endpoints (authenticated, permission-checked)
 // ---------------------------------------------------------------------------
@@ -147,13 +176,20 @@ async fn create_webhook(
 
     let name = routes::clean_name(&body.name)
         .ok_or_else(|| AppError::BadRequest("webhook name must be 1-64 characters".into()))?;
+    if let Some(secret) = &body.secret {
+        if secret.is_empty() || secret.len() > MAX_SECRET_LEN {
+            return Err(AppError::BadRequest(format!(
+                "webhook secret must be 1-{MAX_SECRET_LEN} characters"
+            )));
+        }
+    }
 
     let id = Uuid::new_v4();
     let token = auth::generate_token();
     let now = now_ms();
     sqlx::query(
-        "INSERT INTO webhooks (id, channel_id, name, token, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO webhooks (id, channel_id, name, token, created_by, created_at, secret)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(channel_id.to_string())
@@ -161,6 +197,7 @@ async fn create_webhook(
     .bind(&token)
     .bind(user.id.to_string())
     .bind(now)
+    .bind(&body.secret)
     .execute(&state.db)
     .await?;
 
@@ -269,14 +306,17 @@ async fn revoke_webhook(
 /// Post into a channel through a webhook address. No session: the token in
 /// the path is the credential. An unknown token is a 404, so the endpoint
 /// does not confirm which tokens exist.
+///
+/// A request with an `X-GitHub-Event` header is read as GitHub's: `201` with
+/// the message for a supported event, `204` with nothing posted otherwise.
 async fn webhook_post(
     State(state): State<AppState>,
     Path(token): Path<String>,
-    Json(body): Json<WebhookMessageRequest>,
-) -> Result<(StatusCode, Json<Message>)> {
+    request: Request,
+) -> Result<Response> {
     let row = sqlx::query(
         "SELECT w.id, w.channel_id, w.name, w.created_by, w.created_at, w.revoked_at,
-                c.server_id, c.kind
+                w.secret, c.server_id, c.kind
          FROM webhooks w JOIN channels c ON c.id = w.channel_id
          WHERE w.token = ?",
     )
@@ -295,6 +335,55 @@ async fn webhook_post(
     let server_id = routes::uuid_of(&row, "server_id")?;
     let author_id = routes::uuid_of(&row, "created_by")?;
     let webhook_name: String = row.try_get("name").map_err(AppError::Internal)?;
+
+    let (parts, body) = request.into_parts();
+    let github_event = header_str(&parts.headers, github::EVENT_HEADER).map(str::to_owned);
+    let limit = if github_event.is_some() {
+        MAX_GITHUB_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    let bytes = to_bytes(body, limit)
+        .await
+        .map_err(|_| AppError::PayloadTooLarge(format!("the limit is {limit} bytes")))?;
+
+    // The signature covers every post, not only GitHub's: otherwise leaving
+    // the event header out would get around the secret.
+    let secret: Option<String> = row.try_get("secret").map_err(AppError::Internal)?;
+    if let Some(secret) = secret {
+        let signature = header_str(&parts.headers, github::SIGNATURE_HEADER);
+        if !github::verify_signature(&secret, &bytes, signature) {
+            return Err(AppError::Denied("missing or wrong signature".into()));
+        }
+    }
+
+    let body = match &github_event {
+        Some(event) => {
+            let content = github::message_for(event, &bytes).map_err(|_| {
+                let json = header_str(&parts.headers, header::CONTENT_TYPE.as_str())
+                    .is_some_and(|t| t.starts_with("application/json"));
+                AppError::BadRequest(if json {
+                    format!("unreadable GitHub {event} payload")
+                } else {
+                    "set the GitHub webhook's content type to application/json".into()
+                })
+            })?;
+            let Some(content) = content else {
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            };
+            WebhookMessageRequest {
+                content: truncate(content, routes::MAX_MESSAGE_LEN),
+                username: None,
+            }
+        }
+        None => {
+            let request = Request::from_parts(parts, Body::from(bytes));
+            match Json::<WebhookMessageRequest>::from_request(request, &state).await {
+                Ok(Json(body)) => body,
+                Err(rejection) => return Ok(rejection.into_response()),
+            }
+        }
+    };
 
     let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
     if kind == "forum" {
@@ -369,21 +458,18 @@ async fn webhook_post(
         forwarded_from: None,
     };
 
-    // Live fan-out to every member of the server, exactly like a normal
-    // message: the hub only delivers to members' sockets.
-    let members = permissions::member_ids(&state, server_id).await;
-    state
-        .hub
-        .send_to_server(
+    // Live fan-out to the channel's viewers, exactly like a normal message.
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel_id,
+        ServerEvent::MessageCreated {
             server_id,
-            &members,
-            ServerEvent::MessageCreated {
-                server_id,
-                channel_id,
-                message: message.clone(),
-            },
-        )
-        .await;
+            channel_id,
+            message: message.clone(),
+        },
+    )
+    .await;
 
-    Ok((StatusCode::CREATED, Json(message)))
+    Ok((StatusCode::CREATED, Json(message)).into_response())
 }
