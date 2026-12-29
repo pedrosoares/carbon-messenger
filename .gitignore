@@ -3,3 +3,6 @@
 *.db
 *.db-shm
 *.db-wal
+
+# Local build shim for machines without the ALSA development headers.
+/.cargo/

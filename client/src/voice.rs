@@ -6,14 +6,21 @@
 //! [`VoiceCommand`]s and reads the shared [`VoiceState`], so it never blocks
 //! on the network or on audio.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use livekit::prelude::*;
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
+use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::stats::RtcStats;
 use livekit::PlatformAudio;
 use tokio::sync::mpsc;
+use webrtc_sys::apm::ffi::create_apm;
 
 /// How often the audio levels are read to decide who is speaking.
 const LEVEL_POLL: Duration = Duration::from_millis(150);
@@ -51,6 +58,8 @@ pub struct VoiceState {
     pub channel_id: Option<uuid::Uuid>,
     pub muted: bool,
     pub deafened: bool,
+    /// Whether microphone noise suppression is currently applied.
+    pub noise_suppression: bool,
     /// Everyone in the channel, the local user first.
     pub participants: Vec<VoiceParticipant>,
     /// The last error, shown to the user until the next successful join.
@@ -66,10 +75,15 @@ pub enum VoiceCommand {
         token: String,
         display_name: String,
         channel_id: uuid::Uuid,
+        /// Whether microphone noise suppression should be applied.
+        noise_suppression: bool,
     },
     Leave,
     SetMuted(bool),
     SetDeafened(bool),
+    /// Turn client-side microphone noise suppression on or off. Applied to
+    /// the user's microphone before it is sent, whatever the media backend.
+    SetNoiseSuppression(bool),
 }
 
 /// The handle the UI holds. Cloning is cheap; the task lives for the app's
@@ -99,12 +113,20 @@ impl VoiceManager {
         self.state.lock().unwrap().clone()
     }
 
-    pub fn join(&self, url: String, token: String, display_name: String, channel_id: uuid::Uuid) {
+    pub fn join(
+        &self,
+        url: String,
+        token: String,
+        display_name: String,
+        channel_id: uuid::Uuid,
+        noise_suppression: bool,
+    ) {
         let _ = self.tx.send(VoiceCommand::Join {
             url,
             token,
             display_name,
             channel_id,
+            noise_suppression,
         });
     }
 
@@ -119,18 +141,57 @@ impl VoiceManager {
     pub fn set_deafened(&self, deafened: bool) {
         let _ = self.tx.send(VoiceCommand::SetDeafened(deafened));
     }
+
+    pub fn set_noise_suppression(&self, enabled: bool) {
+        let _ = self.tx.send(VoiceCommand::SetNoiseSuppression(enabled));
+    }
+
+    /// Records the persisted noise suppression setting, so the panel shows the
+    /// user's choice before the first join.
+    pub fn init_noise_suppression(&self, enabled: bool) {
+        self.state.lock().unwrap().noise_suppression = enabled;
+    }
 }
 
 /// A live connection to one voice channel.
 struct Session {
     room: Room,
     events: mpsc::UnboundedReceiver<RoomEvent>,
-    /// Kept alive so the microphone stream is not dropped while connected.
+    /// The platform audio device module, kept alive so remote audio keeps
+    /// playing. Its microphone is only used by the device fallback path.
     _audio: PlatformAudio,
+    /// The client-side capture pipeline, kept alive while connected. `None`
+    /// when the device fallback is used.
+    _capture: Option<Capture>,
+    /// Shared with the capture task: when it flips, the WebRTC audio processing
+    /// module is rebuilt with noise suppression on or off.
+    ns_flag: Arc<AtomicBool>,
     /// Ticks when the audio levels are due to be read.
     level_poll: tokio::time::Interval,
     /// When each participant's audio was last above [`SPEAKING_LEVEL`].
     last_loud: HashMap<ParticipantIdentity, Instant>,
+}
+
+/// Keeps the client-side microphone capture alive. Dropping it stops the cpal
+/// input stream and, with it, the microphone.
+struct Capture {
+    /// The cpal input stream; dropping it stops the microphone.
+    _stream: Box<dyn StreamTrait + Send>,
+    /// The task that runs captured frames through noise suppression and into
+    /// the native source. Aborting it stops the pipeline.
+    _task: tokio::task::JoinHandle<()>,
+}
+
+/// How many captured buffers the pipeline may queue before dropping new ones.
+/// Each buffer is one cpal callback (a few ms); the queue only absorbs brief
+/// hiccups in the consumer task, so a full queue drops audio rather than
+/// stalling the capture thread.
+const CAP_QUEUE: usize = 32;
+
+/// Samples per channel in one 10 ms frame at `sample_rate`, which is what the
+/// WebRTC audio processing module and the native source's fast path expect.
+fn frame_samples(sample_rate: u32) -> usize {
+    (sample_rate / 100) as usize
 }
 
 async fn run(
@@ -157,6 +218,7 @@ async fn run(
                         token,
                         display_name,
                         channel_id,
+                        noise_suppression: ns,
                     } => {
                         {
                             let mut s = state.lock().unwrap();
@@ -164,7 +226,7 @@ async fn run(
                             s.error = None;
                         }
                         ctx.request_repaint();
-                        match connect(&url, &token, &display_name).await {
+                        match connect(&url, &token, &display_name, ns).await {
                             Ok(sess) => {
                                 session = Some(sess);
                                 {
@@ -173,6 +235,7 @@ async fn run(
                                     s.channel_id = Some(channel_id);
                                     s.muted = muted;
                                     s.deafened = deafened;
+                                    s.noise_suppression = ns;
                                 }
                                 ctx.request_repaint();
                                 // Re-apply the user's flags to the fresh room.
@@ -196,6 +259,10 @@ async fn run(
                     VoiceCommand::Leave => {}
                     VoiceCommand::SetMuted(m) => muted = m,
                     VoiceCommand::SetDeafened(d) => deafened = d,
+                    VoiceCommand::SetNoiseSuppression(ns) => {
+                        // Kept for the next join; there is no microphone yet.
+                        state.lock().unwrap().noise_suppression = ns;
+                    }
                 }
             }
 
@@ -261,6 +328,14 @@ async fn run(
                                 apply_deafen(&sess.room, d);
                                 state.lock().unwrap().deafened = d;
                             }
+                            VoiceCommand::SetNoiseSuppression(ns) => {
+                                // Applied to the user's microphone before it is
+                                // sent, so listeners hear the difference: the
+                                // capture task rebuilds the audio processing
+                                // module with noise suppression on or off.
+                                sess.ns_flag.store(ns, Ordering::Relaxed);
+                                state.lock().unwrap().noise_suppression = ns;
+                            }
                             VoiceCommand::Join { .. } => {
                                 // Already in a channel; joining another one
                                 // leaves first.
@@ -286,9 +361,39 @@ async fn run(
 /// The display name travels in the token's `name` claim, which the media
 /// server applies at join; no metadata update is needed (and the token does
 /// not grant one).
-async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session, String> {
+///
+/// The microphone is captured client-side (cpal) and pushed into a native
+/// WebRTC source, so noise suppression is applied to the user's audio before
+/// it is sent. If the client-side pipeline cannot start, the platform audio
+/// device is used instead: audio still works, but noise suppression does not.
+async fn connect(
+    url: &str,
+    token: &str,
+    _display_name: &str,
+    noise_suppression: bool,
+) -> Result<Session, String> {
+    let ns_flag = Arc::new(AtomicBool::new(noise_suppression));
+
+    // The platform audio device module is what plays other people's audio, so
+    // it is always created. Its own microphone is only used when the
+    // client-side capture pipeline cannot start: recording is initialised
+    // lazily, when a track using the device source is published, so keeping
+    // this alive does not compete with the client-side capture.
     let audio = PlatformAudio::new().map_err(|e| format!("audio device: {e}"))?;
-    let mic = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
+
+    // The client-side capture pipeline is preferred: it is the only way to get
+    // noise suppression on desktop, where the platform audio processing is a
+    // no-op. Fall back to the platform audio device if it cannot start.
+    let (mic, capture) = match start_capture(noise_suppression, ns_flag.clone()) {
+        Ok((mic, capture)) => (mic, Some(capture)),
+        Err(err) => {
+            tracing::warn!(%err, "client-side microphone capture unavailable; using the platform audio device");
+            (
+                LocalAudioTrack::create_audio_track("mic", audio.rtc_source()),
+                None,
+            )
+        }
+    };
 
     let mut options = RoomOptions::default();
     // The media server only detects active speakers on tracks marked as a
@@ -307,8 +412,222 @@ async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session,
         room,
         events,
         _audio: audio,
+        _capture: capture,
+        ns_flag,
         level_poll: tokio::time::interval(LEVEL_POLL),
         last_loud: HashMap::new(),
+    })
+}
+
+/// Starts the client-side microphone capture: a cpal input stream feeds a
+/// native WebRTC audio source through the WebRTC audio processing module, so
+/// noise suppression is applied to the user's audio before it is sent.
+///
+/// Returns the track to publish and the [`Capture`] that keeps the pipeline
+/// alive. Errors when no input device or usable configuration is available;
+/// the caller then falls back to the platform audio device.
+fn start_capture(
+    noise_suppression: bool,
+    ns_flag: Arc<AtomicBool>,
+) -> Result<(LocalAudioTrack, Capture), String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "no microphone input device".to_string())?;
+
+    let (tx, rx) = mpsc::channel::<Vec<i16>>(CAP_QUEUE);
+
+    // Prefer 48 kHz mono, the rate the WebRTC audio processing module is built
+    // around; fall back to whatever the device offers. The callback reads the
+    // actual format and channel count from each buffer, so it serves both.
+    let preferred = cpal::StreamConfig {
+        channels: 1,
+        sample_rate: 48_000,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let (stream, sample_rate) = match device.build_input_stream_raw(
+        preferred,
+        cpal::SampleFormat::I16,
+        capture_callback(tx.clone(), 1),
+        |e| tracing::warn!(%e, "microphone capture stream error"),
+        None,
+    ) {
+        Ok(stream) => (stream, 48_000),
+        Err(_) => {
+            let config = device
+                .default_input_config()
+                .map_err(|e| format!("input config: {e}"))?;
+            let channels = config.channels();
+            let stream = device
+                .build_input_stream_raw(
+                    config.config(),
+                    config.sample_format(),
+                    capture_callback(tx, channels),
+                    |e| tracing::warn!(%e, "microphone capture stream error"),
+                    None,
+                )
+                .map_err(|e| format!("input stream: {e}"))?;
+            (stream, config.sample_rate())
+        }
+    };
+    stream
+        .play()
+        .map_err(|e| format!("microphone stream: {e}"))?;
+
+    // The native source is always mono: the callback downmixes, and the audio
+    // processing module works on mono. queue_size_ms = 0 selects the fast
+    // path, which delivers each 10 ms frame synchronously.
+    let source = NativeAudioSource::new(
+        AudioSourceOptions {
+            echo_cancellation: false,
+            noise_suppression,
+            auto_gain_control: false,
+        },
+        sample_rate,
+        1,
+        0,
+    );
+    let task = spawn_capture_task(rx, source.clone(), ns_flag, sample_rate);
+    let mic = LocalAudioTrack::create_audio_track("mic", RtcAudioSource::Native(source));
+
+    Ok((
+        mic,
+        Capture {
+            _stream: Box::new(stream),
+            _task: task,
+        },
+    ))
+}
+
+/// Builds the cpal data callback: converts each buffer to mono i16 and queues
+/// it for the consumer task. The callback reads the sample format from the
+/// buffer itself, so it works for any device sample format.
+fn capture_callback(
+    tx: mpsc::Sender<Vec<i16>>,
+    channels: u16,
+) -> impl FnMut(&cpal::Data, &cpal::InputCallbackInfo) + Send + 'static {
+    let channels = channels as usize;
+    move |data: &cpal::Data, _info: &cpal::InputCallbackInfo| {
+        let mono: Vec<i16> = match data.sample_format() {
+            cpal::SampleFormat::I16 => match data.as_slice::<i16>() {
+                Some(src) => downmix(src, channels),
+                None => return,
+            },
+            cpal::SampleFormat::F32 => match data.as_slice::<f32>() {
+                Some(src) => downmix_f32(src, channels),
+                None => return,
+            },
+            // Other formats are not expected from a microphone; skip them.
+            _ => return,
+        };
+        if !mono.is_empty() {
+            // Drop this buffer if the queue is full so the capture thread never
+            // blocks; the consumer catches up on the next buffers.
+            let _ = tx.try_send(mono);
+        }
+    }
+}
+
+/// Averages interleaved i16 samples down to mono.
+fn downmix(src: &[i16], channels: usize) -> Vec<i16> {
+    if channels <= 1 {
+        return src.to_vec();
+    }
+    src.chunks(channels)
+        .map(|frame| {
+            let sum: i32 = frame.iter().map(|&s| s as i32).sum();
+            (sum / channels as i32) as i16
+        })
+        .collect()
+}
+
+/// Converts f32 samples to i16 and averages interleaved samples down to mono.
+fn downmix_f32(src: &[f32], channels: usize) -> Vec<i16> {
+    let scale = i16::MAX as f32;
+    if channels <= 1 {
+        return src
+            .iter()
+            .map(|&s| (s.clamp(-1.0, 1.0) * scale) as i16)
+            .collect();
+    }
+    src.chunks(channels)
+        .map(|frame| {
+            let sum: f32 = frame.iter().map(|&s| s.clamp(-1.0, 1.0)).sum();
+            (sum / channels as f32 * scale) as i16
+        })
+        .collect()
+}
+
+/// Runs captured buffers through the WebRTC audio processing module and into
+/// the native source. Noise suppression is applied here, before the audio is
+/// sent; the [`AtomicBool`] flag lets the user toggle it mid-call by rebuilding
+/// the processing module.
+fn spawn_capture_task(
+    mut rx: mpsc::Receiver<Vec<i16>>,
+    source: NativeAudioSource,
+    ns_flag: Arc<AtomicBool>,
+    sample_rate: u32,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // The audio processing module only supports a fixed set of rates; for
+        // anything else the audio passes through unprocessed.
+        let apm_supported = matches!(sample_rate, 8000 | 16000 | 32000 | 48000);
+        let mut current_ns = ns_flag.load(Ordering::Relaxed);
+        let mut apm = if apm_supported {
+            Some(create_apm(false, false, true, current_ns))
+        } else {
+            None
+        };
+        let frame_len = frame_samples(sample_rate);
+        // Samples that are not yet a whole 10 ms frame.
+        let mut pending: Vec<i16> = Vec::new();
+
+        while let Some(chunk) = rx.recv().await {
+            // Rebuild the processing module when the noise suppression flag
+            // flips, so the change takes effect mid-call.
+            let want_ns = ns_flag.load(Ordering::Relaxed);
+            if want_ns != current_ns {
+                current_ns = want_ns;
+                if apm_supported {
+                    apm = Some(create_apm(false, false, true, want_ns));
+                }
+            }
+
+            pending.extend_from_slice(&chunk);
+
+            // Process and send whole 10 ms frames.
+            while pending.len() >= frame_len {
+                let frame_in: Vec<i16> = pending.drain(..frame_len).collect();
+                let mut frame_out = vec![0i16; frame_len];
+                let mut processed = false;
+                if let Some(apm) = apm.as_mut().and_then(|ptr| ptr.as_mut()) {
+                    let rc = unsafe {
+                        apm.process_stream(
+                            frame_in.as_ptr(),
+                            frame_len,
+                            frame_out.as_mut_ptr(),
+                            frame_len,
+                            sample_rate as i32,
+                            1,
+                        )
+                    };
+                    processed = rc == 0;
+                }
+                if !processed {
+                    frame_out = frame_in;
+                }
+
+                let frame = AudioFrame {
+                    data: Cow::Owned(frame_out),
+                    sample_rate,
+                    num_channels: 1,
+                    samples_per_channel: frame_len as u32,
+                };
+                if source.capture_frame(&frame).await.is_err() {
+                    return;
+                }
+            }
+        }
     })
 }
 
@@ -446,4 +765,110 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
     }
     state.participants = participants;
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic pseudo-random samples, so the tests are reproducible.
+    fn noise_samples(n: usize, seed: &mut u32) -> Vec<i16> {
+        (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((*seed >> 16) as i16 % 4_000) - 2_000
+            })
+            .collect()
+    }
+
+    /// Runs `signal` through the audio processing module with noise suppression
+    /// on or off, in 10 ms frames like the capture task does.
+    fn process(signal: &[i16], noise_suppression: bool, rate: u32) -> Vec<i16> {
+        let frame_len = frame_samples(rate);
+        let mut apm = create_apm(false, false, true, noise_suppression);
+        let mut out = Vec::with_capacity(signal.len());
+        for chunk in signal.chunks(frame_len) {
+            let mut frame_out = vec![0i16; frame_len];
+            let rc = unsafe {
+                apm.as_mut().unwrap().process_stream(
+                    chunk.as_ptr(),
+                    chunk.len(),
+                    frame_out.as_mut_ptr(),
+                    frame_len,
+                    rate as i32,
+                    1,
+                )
+            };
+            assert_eq!(rc, 0, "audio processing module failed");
+            out.extend_from_slice(&frame_out);
+        }
+        out
+    }
+
+    fn rms(samples: &[i16]) -> f64 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        (sum / samples.len() as f64).sqrt()
+    }
+
+    /// Steady background noise (a fan or a hiss) is clearly reduced for
+    /// listeners when noise suppression is on, while speech stays intelligible.
+    #[test]
+    fn noise_suppression_reduces_background_noise_and_keeps_speech() {
+        let rate = 48_000u32;
+        let mut seed = 12_345u32;
+
+        // 2 s of steady hiss, then 1 s of speech-like sound: a tone whose
+        // amplitude rises and falls, so it is not steady like the noise.
+        let hiss = 2 * rate as usize;
+        let mut signal = noise_samples(hiss, &mut seed);
+        for (i, tone) in noise_samples(rate as usize, &mut seed)
+            .into_iter()
+            .enumerate()
+        {
+            let t = i as f64 / rate as f64;
+            let envelope = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * 3.0 * t).sin();
+            let sample = (2.0 * std::f64::consts::PI * 220.0 * t).sin() * 8_000.0 * envelope;
+            signal.push((sample + tone as f64 * 0.1) as i16);
+        }
+
+        // Both runs process the same signal in one pass, like the capture task.
+        let hiss_on = &process(&signal, true, rate)[..hiss];
+        let hiss_off = &process(&signal, false, rate)[..hiss];
+        let speech_on = &process(&signal, true, rate)[hiss..];
+        let speech_off = &process(&signal, false, rate)[hiss..];
+
+        // The steady noise is clearly quieter with suppression on.
+        assert!(
+            rms(hiss_on) < rms(hiss_off) * 0.5,
+            "steady noise not reduced: on {:.1}, off {:.1}",
+            rms(hiss_on),
+            rms(hiss_off)
+        );
+        // Speech is not silenced: most of its level survives.
+        assert!(
+            rms(speech_on) > rms(speech_off) * 0.5,
+            "speech attenuated too much: on {:.1}, off {:.1}",
+            rms(speech_on),
+            rms(speech_off)
+        );
+    }
+
+    /// The capture pipeline works in 10 ms frames.
+    #[test]
+    fn frame_is_ten_milliseconds() {
+        assert_eq!(frame_samples(48_000), 480);
+        assert_eq!(frame_samples(16_000), 160);
+    }
+
+    /// Interleaved device buffers are averaged down to the mono the audio
+    /// processing module and the native source expect.
+    #[test]
+    fn downmix_averages_channels() {
+        assert_eq!(downmix(&[1_000, -1_000, 2_000, 0], 2), vec![0, 1_000]);
+        assert_eq!(downmix_f32(&[1.0, -1.0], 2), vec![0]);
+        assert_eq!(downmix_f32(&[0.5], 1), vec![i16::MAX / 2]);
+    }
 }

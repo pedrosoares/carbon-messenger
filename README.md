@@ -26,7 +26,9 @@ sample-bot/       example bot (echo bot) using the Developer API
 - Rust 1.95 or newer (the workspace uses edition 2024 features via dependencies).
 - No system SQLite needed: `sqlx` builds the bundled SQLite engine.
 - On Linux, a C toolchain and `pkg-config` for the build scripts
-  (`build-essential` on Debian/Ubuntu).
+  (`build-essential` on Debian/Ubuntu), plus the ALSA development headers for
+  the client's microphone capture (`libasound2-dev` on Debian/Ubuntu,
+  `alsa-lib-devel` on Fedora).
 
 ### The `carbonis-ui` widget crate
 
