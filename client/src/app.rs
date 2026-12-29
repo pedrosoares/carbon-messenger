@@ -5552,17 +5552,20 @@ impl App {
                         if !event.description.is_empty() {
                             ui.add(egui::Label::new(RichText::new(&event.description)).wrap());
                         }
-                        // Where: the channel it points at, or the free-text place.
-                        let where_text = match event.channel_id {
-                            Some(cid) => channels
+                        // Where: the channel it points at, the free-text
+                        // place, or both when each is set.
+                        let channel_text = event.channel_id.and_then(|cid| {
+                            channels
                                 .iter()
                                 .find(|c| c.id == cid)
                                 .map(|c| format!("#{}", c.name))
-                                .unwrap_or_else(|| "a channel".to_string()),
-                            None => event
-                                .place
-                                .clone()
-                                .unwrap_or_else(|| "somewhere".to_string()),
+                        });
+                        let place_text = event.place.clone().filter(|p| !p.is_empty());
+                        let where_text = match (channel_text, place_text) {
+                            (Some(channel), Some(place)) => format!("{channel} at {place}"),
+                            (Some(channel), None) => channel,
+                            (None, Some(place)) => place,
+                            (None, None) => "somewhere".to_string(),
                         };
                         ui.label(RichText::new(format!("Where: {where_text}")).small().weak());
                         ui.label(
@@ -5632,12 +5635,7 @@ impl App {
                     return;
                 };
                 let description = editor.description.trim().to_string();
-                let place = editor.place.trim();
-                let place = if place.is_empty() {
-                    None
-                } else {
-                    Some(place.to_string())
-                };
+                let place = editor.place.trim().to_string();
                 match editor.id {
                     Some(event_id) => {
                         // An absent `channel_id` means "keep", so clearing the
@@ -5649,7 +5647,9 @@ impl App {
                             starts_at: Some(starts_at),
                             channel_id: editor.channel_id,
                             clear_channel,
-                            place,
+                            // An empty string clears the place; an absent
+                            // `place` keeps the current one.
+                            place: Some(place),
                         };
                         self.net.send(Command::UpdateEvent {
                             server_id: server.id,
@@ -5663,7 +5663,7 @@ impl App {
                             description,
                             starts_at,
                             channel_id: editor.channel_id,
-                            place,
+                            place: if place.is_empty() { None } else { Some(place) },
                         };
                         self.net.send(Command::CreateEvent {
                             server_id: server.id,
