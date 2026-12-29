@@ -101,6 +101,18 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/events/{event_id}/interest",
             put(set_event_interest),
         )
+        .route(
+            "/api/servers/{id}/onboarding",
+            get(crate::onboarding::get_onboarding).post(crate::onboarding::create_question),
+        )
+        .route(
+            "/api/servers/{id}/onboarding/{question_id}",
+            delete(crate::onboarding::delete_question),
+        )
+        .route(
+            "/api/servers/{id}/onboarding/complete",
+            post(crate::onboarding::complete_onboarding),
+        )
         .route("/api/servers/{id}/roles", get(list_roles).post(create_role))
         .route(
             "/api/servers/{id}/channels/{channel_id}/overrides",
@@ -611,6 +623,9 @@ async fn server_detail(
 
     // Hide the channels the member is denied View Channel on (ticket #44).
     // The owner sees every channel; `visible_channels` returns them all.
+    // Per-role overrides can hide a channel (or reveal one) on top of the
+    // server-wide permissions, so a channel unlocked by a role granted
+    // through onboarding appears right away (ticket #32).
     let ctx = permissions::role_context(&state, user.id, server_id).await?;
     let channels = match ctx {
         Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,
@@ -2287,7 +2302,8 @@ async fn join_by_invite(
     }
 
     // The joiner only gets the channels they are allowed to see (ticket
-    // #44); the owner sees every channel.
+    // #44); the owner sees every channel. A channel locked to a role they do
+    // not hold yet stays hidden until onboarding grants it (ticket #32).
     let ctx = permissions::role_context(&state, user.id, server_id).await?;
     let channels = match ctx {
         Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,

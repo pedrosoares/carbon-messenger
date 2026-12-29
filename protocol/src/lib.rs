@@ -1061,6 +1061,61 @@ pub struct Webhook {
     pub token: Option<String>,
 }
 
+/// One answer option of an onboarding question. Picking it grants `role_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingOption {
+    pub id: Uuid,
+    pub label: String,
+    /// The role the option grants. Always a role without management or
+    /// moderation permissions.
+    pub role_id: Uuid,
+}
+
+/// An onboarding question the server owner set up. A new member answers every
+/// question on joining and receives the roles of the chosen options.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingQuestion {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub prompt: String,
+    pub options: Vec<OnboardingOption>,
+}
+
+/// The onboarding of a server as the calling member sees it: the questions
+/// and whether the member has already been through them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OnboardingStatus {
+    pub completed: bool,
+    pub questions: Vec<OnboardingQuestion>,
+}
+
+/// One option of a new onboarding question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateOnboardingOptionRequest {
+    pub label: String,
+    pub role_id: Uuid,
+}
+
+/// The body for creating an onboarding question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateOnboardingQuestionRequest {
+    pub prompt: String,
+    pub options: Vec<CreateOnboardingOptionRequest>,
+}
+
+/// One answer: the option the member picked for a question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OnboardingAnswer {
+    pub question_id: Uuid,
+    pub option_id: Uuid,
+}
+
+/// The body for completing the onboarding: one answer per question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompleteOnboardingRequest {
+    pub answers: Vec<OnboardingAnswer>,
+}
+
 /// The body posted to a webhook address.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WebhookMessageRequest {
@@ -1298,6 +1353,11 @@ pub enum ServerEvent {
     EventStarting {
         server_id: Uuid,
         event: ScheduledEvent,
+    },
+    /// The server's onboarding questions changed. Sent to every member of
+    /// the server so clients refresh their onboarding screen.
+    OnboardingUpdated {
+        server_id: Uuid,
     },
     /// The stage state of a stage channel changed: who is on stage, who has
     /// their hand raised, and the current topic. Sent to every member who can
