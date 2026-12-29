@@ -410,8 +410,10 @@ pub enum Event {
         prepend: bool,
     },
     /// A file upload finished; the attachment is ready to be attached to a
-    /// message (ticket #21).
-    AttachmentUploaded(Attachment),
+    /// message in `channel_id` (ticket #21). The channel id lets the UI drop
+    /// the result when the user has since switched channels, so a file picked
+    /// in one channel never rides into another channel's composer.
+    AttachmentUploaded(Uuid, Attachment),
     /// An attachment's image was downloaded and decoded to RGBA, ready to be
     /// shown as an inline preview (ticket #21).
     AttachmentImage {
@@ -825,7 +827,7 @@ async fn handle_command(
                 return;
             };
             match upload_attachment_file(state, server_id, channel_id, &path, &token).await {
-                Ok(attachment) => send(Event::AttachmentUploaded(attachment)),
+                Ok(attachment) => send(Event::AttachmentUploaded(channel_id, attachment)),
                 Err(e) => send(Event::Error(e)),
             }
         }

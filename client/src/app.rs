@@ -753,8 +753,14 @@ impl App {
                 self.voice.join(url, token, name, channel_id);
             }
             // A file upload finished: show it as a pending attachment in the
-            // composer, and fetch a preview if it is an image.
-            Event::AttachmentUploaded(attachment) => {
+            // composer, and fetch a preview if it is an image. The upload may
+            // have finished after the user switched channels; a file picked in
+            // one channel must never ride into another channel's composer, so
+            // only accept the result for the channel it was uploaded to.
+            Event::AttachmentUploaded(channel_id, attachment) => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale: the user left the channel while it uploaded
+                }
                 self.pending_attachments.push(attachment.clone());
                 if self.is_image(&attachment) {
                     self.net
