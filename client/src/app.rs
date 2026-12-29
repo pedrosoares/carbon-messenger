@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use carbonis_protocol::{
     invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, ChannelOverride,
-    CreateEventRequest, ForumPost, Invite, InvokeCommandRequest, Member, Message, OverrideState,
-    Permissions, ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server,
-    ServerDetail, ServerEvent, SlashCommand, UpdateEventRequest, UpdateWelcomeRequest, User,
-    VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
-    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
+    Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite, InvokeCommandRequest,
+    Member, Message, OverrideState, Permissions, ReplyReference, Role, ScheduledEvent, SearchHit,
+    SearchPlace, Server, ServerDetail, ServerEvent, SlashCommand, UpdateEventRequest,
+    UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen, WelcomeSuggestion,
+    CHANNEL_PERMISSION_BITS, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE,
+    PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -334,6 +335,15 @@ pub struct App {
     /// The message whose emoji picker is currently open, if any.
     emoji_picker_for: Option<i64>,
 
+    // direct messages and group chats (ticket #47)
+    /// The conversation open in the main panel, if any. While it is set the
+    /// conversation view replaces the channel view.
+    open_conversation: Option<Conversation>,
+    /// The messages of [`Self::open_conversation`], oldest first.
+    dm_messages: Vec<ConversationMessage>,
+    /// The text in the conversation composer.
+    dm_input: String,
+
     // file attachments (ticket #21)
     /// Files uploaded to the current channel that are waiting to be sent with
     /// the next message. Cleared once the message is sent or the channel
@@ -492,6 +502,9 @@ impl App {
             replying_to: None,
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
+            open_conversation: None,
+            dm_messages: Vec::new(),
+            dm_input: String::new(),
             pending_attachments: Vec::new(),
             attachment_images: std::collections::HashMap::new(),
             search_query: String::new(),
@@ -749,6 +762,44 @@ impl App {
                 self.search_results = results;
                 self.search_ran = true;
                 self.search_busy = false;
+            }
+            // A DM was started (or reused): open the conversation view and
+            // load its history (ticket #47).
+            Event::DmOpened(conversation) => {
+                self.open_conversation = Some(conversation.clone());
+                self.dm_messages = Vec::new();
+                self.dm_input = String::new();
+                self.net.send(Command::OpenConversation {
+                    conversation_id: conversation.id,
+                });
+            }
+            Event::ConversationMessages {
+                conversation_id,
+                messages,
+                prepend,
+                ..
+            } => {
+                if self
+                    .open_conversation
+                    .as_ref()
+                    .map(|c| c.id)
+                    .is_none_or(|id| id != conversation_id)
+                {
+                    return; // stale
+                }
+                if prepend {
+                    // Older history: put it before what we have, no duplicates.
+                    let existing_first = self.dm_messages.first().map(|m| m.id);
+                    for m in messages.into_iter().rev() {
+                        if existing_first.is_none_or(|first| m.id < first) {
+                            self.dm_messages.insert(0, m);
+                        }
+                    }
+                } else if self.dm_messages.is_empty() {
+                    self.dm_messages = messages;
+                } else {
+                    self.append_dm_messages(messages);
+                }
             }
             // A window of messages centred on a search result: replace the
             // current channel's list and scroll to the target once rendered.
@@ -1041,13 +1092,25 @@ impl App {
                     &event.name,
                 )));
             }
-            // Direct messages arrive over the socket, but the DM screens are
-            // a separate ticket; nothing to do with them yet.
+            // Direct messages arrive over the socket: show them in the open
+            // conversation, if that is the one they belong to (ticket #47).
+            ServerEvent::DmMessageCreated {
+                conversation_id,
+                message,
+            } => {
+                if self
+                    .open_conversation
+                    .as_ref()
+                    .map(|c| c.id)
+                    .is_some_and(|id| id == conversation_id)
+                {
+                    self.append_dm_messages(vec![message]);
+                }
+            }
             // Channel permission overrides are enforced server-side; the
             // client applies them live in handle_live (ticket #43).
             // Command invocations are only sent to bots.
-            ServerEvent::DmMessageCreated { .. }
-            | ServerEvent::CommandInvoked { .. }
+            ServerEvent::CommandInvoked { .. }
             | ServerEvent::MessageDeleted { .. }
             | ServerEvent::Ready => {}
         }
@@ -1059,6 +1122,10 @@ impl App {
             self.welcome = None;
             self.welcome_editor = None;
         }
+        // Opening a server returns to its channel view (ticket #47).
+        self.open_conversation = None;
+        self.dm_messages.clear();
+        self.dm_input = String::new();
         self.current_server = Some(detail.server.clone());
         self.channels = detail.channels;
         self.members = detail.members;
@@ -1212,6 +1279,18 @@ impl App {
         self.request_missing_previews();
     }
 
+    /// Append conversation messages, keeping the list sorted and free of
+    /// duplicates (ticket #47).
+    fn append_dm_messages(&mut self, mut messages: Vec<ConversationMessage>) {
+        messages.sort_by_key(|m| m.id);
+        let last = self.dm_messages.last().map(|m| m.id).unwrap_or(0);
+        for m in messages {
+            if m.id > last {
+                self.dm_messages.push(m);
+            }
+        }
+    }
+
     /// Whether an attachment's content type is an image we can preview.
     fn is_image(&self, attachment: &Attachment) -> bool {
         attachment.content_type.starts_with("image/")
@@ -1248,6 +1327,10 @@ impl App {
         self.follow_editor = None;
         self.follows.clear();
         self.clear_forum();
+        // Choosing a channel leaves any open conversation (ticket #47).
+        self.open_conversation = None;
+        self.dm_messages.clear();
+        self.dm_input = String::new();
         if let Some(server) = &self.current_server {
             self.net.send(Command::SelectChannel {
                 server_id: server.id,
@@ -1934,6 +2017,22 @@ impl App {
         }
     }
 
+    /// Send the composer's text in the open conversation (ticket #47). The
+    /// message comes back over the WebSocket like every other message.
+    fn send_dm_message(&mut self) {
+        let content = self.dm_input.trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        if let Some(conversation) = &self.open_conversation {
+            self.net.send(Command::SendDmMessage {
+                conversation_id: conversation.id,
+                content,
+            });
+            self.dm_input.clear();
+        }
+    }
+
     /// Open the native file picker and upload the chosen file(s) to the
     /// current channel. Each upload becomes a pending attachment that rides
     /// along with the next sent message.
@@ -2138,13 +2237,18 @@ impl App {
 
         // Message view (fills the rest, shown last)
         egui::CentralPanel::default().show(ui, |ui| {
-            match self.view {
-                MainView::Chat => self.ui_messages(ui),
-                MainView::Roles => self.ui_roles(ui),
-                MainView::Events => self.ui_events(ui),
-                MainView::Search => self.ui_search(ui),
-                MainView::Settings => self.ui_server_settings(ui),
-                MainView::ChannelOverrides => self.ui_channel_overrides(ui),
+            // An open conversation replaces the channel view (ticket #47).
+            if self.open_conversation.is_some() {
+                self.ui_conversation(ui);
+            } else {
+                match self.view {
+                    MainView::Chat => self.ui_messages(ui),
+                    MainView::Roles => self.ui_roles(ui),
+                    MainView::Events => self.ui_events(ui),
+                    MainView::Search => self.ui_search(ui),
+                    MainView::Settings => self.ui_server_settings(ui),
+                    MainView::ChannelOverrides => self.ui_channel_overrides(ui),
+                }
             }
             self.ui_dialogs(ui);
         });
@@ -2394,6 +2498,8 @@ impl App {
         // Which member's moderation action was clicked, if any. Collected here
         // and applied after the loop, because the row closures borrow `self`.
         let mut action: Option<(Uuid, bool)> = None;
+        // Which member was chosen for a direct message (ticket #47).
+        let mut dm_target: Option<Uuid> = None;
         for (_position, member) in &ranked {
             let roles = self.role_names_for(member);
             let timed_out = member.timeout_until.is_some();
@@ -2448,6 +2554,15 @@ impl App {
                         }
                     }
                 });
+                // Everyone else can be messaged directly (ticket #47).
+                if Some(member.user_id) != me
+                    && ui
+                        .add(IconButton::new(icon::MAIL, "Message"))
+                        .on_hover_text(format!("Message @{}", member.username))
+                        .clicked()
+                {
+                    dm_target = Some(member.user_id);
+                }
                 // Moderators get one affordance per member they may act on:
                 // start a timeout, or end the running one early.
                 if can_timeout {
@@ -2485,6 +2600,10 @@ impl App {
                 self.timeout_target = Some(user_id);
                 self.timeout_duration_secs = DEFAULT_TIMEOUT_SECS;
             }
+        }
+        // Open a direct message with the chosen member (ticket #47).
+        if let Some(user_id) = dm_target {
+            self.net.send(Command::StartDm { user_id });
         }
     }
 
@@ -2716,6 +2835,106 @@ impl App {
                 self.scroll_pending = false;
             }
         });
+    }
+
+    /// The conversation view: a direct message with the recipient's name,
+    /// the history and a composer (ticket #47). Shown in place of the
+    /// channel view while [`Self::open_conversation`] is set.
+    fn ui_conversation(&mut self, ui: &mut Ui) {
+        let Some(conversation) = self.open_conversation.clone() else {
+            return;
+        };
+        let title = conversation
+            .name
+            .clone()
+            .or_else(|| conversation.recipient.as_ref().map(|u| u.username.clone()))
+            .unwrap_or_else(|| "Conversation".to_string());
+
+        // Header: a way back to the channel and who the conversation is with.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(IconButton::new(icon::ARROW_BACK, "Back to the channel"))
+                .on_hover_text("Back to the channel")
+                .clicked()
+            {
+                self.close_conversation();
+            }
+            ui.label(
+                RichText::new(format!("Direct message — @{title}"))
+                    .heading()
+                    .size(18.0),
+            );
+        });
+        ui.separator();
+
+        // The composer is pinned to the bottom of the message area, like the
+        // channel view's.
+        egui::Panel::bottom("dm_input")
+            .exact_size(64.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    // The Send button is added first so it keeps its width;
+                    // the field fills the rest.
+                    let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
+                    let field =
+                        TextField::new(&mut self.dm_input, "").hint(format!("Message @{title}"));
+                    let response = ui.add(field);
+                    // A single-line field gives up focus on Enter, so that is
+                    // the frame to look for; take the focus back afterwards.
+                    let entered = response.lost_focus() && ctx_input_enter(ui);
+                    if entered {
+                        response.request_focus();
+                    }
+                    if entered || send_clicked {
+                        self.send_dm_message();
+                    }
+                });
+            });
+
+        // The history fills the space above the composer.
+        scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
+            if self.dm_messages.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.label("No messages yet. Say hello!");
+                });
+                return;
+            }
+            let messages = self.dm_messages.clone();
+            for message in &messages {
+                ui.horizontal_top(|ui| {
+                    avatar_circle(
+                        ui,
+                        &message.sender_name,
+                        24.0,
+                        colors_surface(ui),
+                        Color32::WHITE,
+                    );
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&message.sender_name).strong());
+                            ui.label(
+                                RichText::new(format_time(message.created_at))
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+                        ui.label(&message.content);
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    /// Leave the open conversation and return to the channel view
+    /// (ticket #47).
+    fn close_conversation(&mut self) {
+        self.open_conversation = None;
+        self.dm_messages.clear();
+        self.dm_input = String::new();
     }
 
     /// Render one pending attachment as a chip in the composer: a small image
