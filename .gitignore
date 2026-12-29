@@ -4,3 +4,6 @@
 *.db-shm
 *.db-wal
 uploads/
+# deployment secrets and local backups
+.env
+backups/
