@@ -384,6 +384,11 @@ pub struct App {
     posting: bool,
     /// A search jump into a forum: the post to open once the list arrives.
     pending_post_message: Option<i64>,
+    /// The replies of the open post, oldest first (ticket #58). The post's
+    /// own text is the first message of the discussion and is shown above.
+    post_replies: Vec<Message>,
+    /// The reply being composed in the open post.
+    post_reply_draft: String,
 
     // threads (ticket #20)
     /// The current channel's threads, newest activity first.
@@ -539,6 +544,8 @@ impl App {
         }
 
         let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone(), ptt.clone());
+        // Show the persisted noise suppression choice before the first join.
+        voice.init_noise_suppression(session.noise_suppression);
         let (net, evt_rx) = net::spawn(cc.egui_ctx.clone(), session.clone(), handle);
 
         // If we have a stored token, start on the main screen and validate it
@@ -596,6 +603,8 @@ impl App {
             post_draft: None,
             posting: false,
             pending_post_message: None,
+            post_replies: Vec::new(),
+            post_reply_draft: String::new(),
 
             // threads (ticket #20)
             threads: Vec::new(),
@@ -704,6 +713,12 @@ impl App {
             Event::ServerDetail(detail) => {
                 self.apply_server_detail(detail);
             }
+            // The channel list was re-fetched after overrides or roles
+            // changed (ticket #44): swap it in without disturbing the open
+            // channel unless that channel is no longer visible.
+            Event::ServerDetailRefreshed(detail) => {
+                self.apply_server_detail_refreshed(detail);
+            }
             Event::Roles(roles) => {
                 self.roles = sort_roles(roles);
                 // Drop the editor if the role it was editing went away.
@@ -779,7 +794,10 @@ impl App {
                 }
                 self.posts = posts;
                 if let Some(target) = self.pending_post_message.take() {
-                    self.open_post = self.posts.iter().find(|p| p.message_id == target).cloned();
+                    if let Some(post) = self.posts.iter().find(|p| p.message_id == target).cloned()
+                    {
+                        self.show_post(post);
+                    }
                 }
             }
             Event::PostCreated(post) => {
@@ -792,6 +810,12 @@ impl App {
             Event::PostFailed(msg) => {
                 self.posting = false;
                 self.toasts.add(Toast::new(msg));
+            }
+            // The replies of the post being read, oldest first (ticket #58).
+            Event::PostReplies { post_id, messages } => {
+                if self.open_post.as_ref().map(|p| p.id) == Some(post_id) {
+                    self.post_replies = messages;
+                }
             }
             Event::Threads {
                 channel_id,
@@ -842,7 +866,14 @@ impl App {
                     .as_ref()
                     .map(|u| u.username.clone())
                     .unwrap_or_default();
-                self.voice.join(url, token, name, channel_id, can_publish);
+                self.voice.join(
+                    url,
+                    token,
+                    name,
+                    channel_id,
+                    self.session.noise_suppression,
+                    can_publish,
+                );
             }
             // The live state of a stage channel changed (ticket #11). Update
             // the panel, and if the local user's speaker status changed while
@@ -1029,6 +1060,22 @@ impl App {
                     self.add_post(post);
                 }
             }
+            // A reply arrives live for everyone reading the post (ticket
+            // #58); it belongs to that post alone.
+            ServerEvent::PostReplyCreated {
+                server_id,
+                channel_id,
+                post_id,
+                message,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                    && self.open_post.as_ref().map(|p| p.id) == Some(post_id)
+                    && !self.post_replies.iter().any(|m| m.id == message.id)
+                {
+                    self.post_replies.push(message);
+                }
+            }
             // A new thread appears in the channel's thread list live
             // (ticket #20).
             ServerEvent::ThreadCreated {
@@ -1132,6 +1179,11 @@ impl App {
                     if let Some(member) = self.members.iter_mut().find(|m| m.user_id == user_id) {
                         member.role_ids = role_ids;
                     }
+                    // The signed-in user's own roles changed, so their channel
+                    // visibility may have changed too (ticket #44).
+                    if self.session.user.as_ref().map(|u| u.id) == Some(user_id) {
+                        self.net.send(Command::RefreshServerDetail { server_id });
+                    }
                 }
             }
             // A member was timed out: record until when so the member list can
@@ -1183,11 +1235,19 @@ impl App {
                             self.roles = sort_roles(std::mem::take(&mut self.roles));
                         }
                     }
+                    // A role's permissions changed, so channel visibility may
+                    // have changed too (ticket #44).
+                    self.net.send(Command::RefreshServerDetail { server_id });
                 }
             }
             ServerEvent::RoleDeleted { server_id, role_id } => {
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
                     self.roles.retain(|r| r.id != role_id);
+                    // A stale id here would be sent back with the member's
+                    // next role assignment, which the server refuses.
+                    for member in &mut self.members {
+                        member.role_ids.retain(|id| *id != role_id);
+                    }
                     if self
                         .role_editor
                         .as_ref()
@@ -1205,11 +1265,15 @@ impl App {
                 channel_id,
                 overrides,
             } => {
-                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
-                    && self.channel_overrides_editor.as_ref().map(|e| e.channel_id)
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    if self.channel_overrides_editor.as_ref().map(|e| e.channel_id)
                         == Some(channel_id)
-                {
-                    self.apply_channel_overrides(&overrides);
+                    {
+                        self.apply_channel_overrides(&overrides);
+                    }
+                    // The channel list may have changed: channels appear and
+                    // disappear without reconnecting (ticket #44).
+                    self.net.send(Command::RefreshServerDetail { server_id });
                 }
             }
             ServerEvent::MessageReactionsUpdated {
@@ -1402,6 +1466,44 @@ impl App {
         }
     }
 
+    /// Apply a re-fetched server detail (ticket #44): swap in the new channel
+    /// list so channels appear and disappear without reconnecting. If the open
+    /// channel is no longer visible, clear its state and switch to another
+    /// channel.
+    fn apply_server_detail_refreshed(&mut self, detail: ServerDetail) {
+        if self.current_server.as_ref().map(|s| s.id) != Some(detail.server.id) {
+            return; // stale: the user moved to another server meanwhile
+        }
+        self.channels = detail.channels;
+        let lost = self
+            .current_channel
+            .as_ref()
+            .is_some_and(|open| !self.channels.iter().any(|c| c.id == open.id));
+        if !lost {
+            return;
+        }
+        // The open channel is hidden now: drop its state and move on.
+        self.messages.clear();
+        self.has_more = false;
+        self.replying_to = None;
+        self.pending_attachments.clear();
+        self.message_rects.clear();
+        self.scroll_to_message = None;
+        self.scroll_pending = false;
+        self.clear_forum();
+        self.clear_threads();
+        // A voice channel is joined, not opened, so it is never the fallback.
+        let next = self
+            .channels
+            .iter()
+            .find(|c| c.kind != ChannelKind::Voice)
+            .cloned();
+        match next {
+            Some(channel) => self.select_channel(channel),
+            None => self.current_channel = None,
+        }
+    }
+
     /// Open `channel` and load a window of messages centred on `message_id`,
     /// then scroll to it. Used by the search jump.
     fn open_channel_around(
@@ -1494,6 +1596,22 @@ impl App {
         self.post_draft = None;
         self.posting = false;
         self.pending_post_message = None;
+        self.post_replies.clear();
+        self.post_reply_draft.clear();
+    }
+
+    /// Open a post for reading and load its replies (ticket #58).
+    fn show_post(&mut self, post: ForumPost) {
+        self.open_post = Some(post.clone());
+        self.post_replies.clear();
+        self.post_reply_draft.clear();
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadPostReplies {
+                server_id: server.id,
+                channel_id: post.channel_id,
+                post_id: post.id,
+            });
+        }
     }
 
     /// Forget the current channel's threads (ticket #20).
@@ -1687,6 +1805,8 @@ impl App {
                         .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
                 );
             }
+            // The setting can be changed before joining as well; it is kept.
+            self.ui_noise_suppression(ui, state.noise_suppression);
             return;
         };
         let channel_name = self
@@ -1753,6 +1873,11 @@ impl App {
             {
                 self.voice.set_deafened(!state.deafened);
             }
+            // Noise suppression is applied to the user's microphone before it
+            // is sent, so listeners hear the difference right away. The choice
+            // is kept between restarts.
+            let enabled = state.noise_suppression;
+            self.ui_noise_suppression(ui, enabled);
         });
         if ui.small_button("Disconnect").clicked() {
             self.voice.leave();
@@ -1963,6 +2088,27 @@ impl App {
             if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
                 hotkeys.clear();
             }
+        }
+    }
+
+    /// The noise suppression toggle. It is applied to the user's microphone
+    /// before the audio is sent, so listeners hear the difference immediately,
+    /// and the choice is kept between restarts.
+    fn ui_noise_suppression(&mut self, ui: &mut Ui, enabled: bool) {
+        let label = if enabled {
+            "Noise suppression: on"
+        } else {
+            "Noise suppression: off"
+        };
+        if ui
+            .small_button(label)
+            .on_hover_text("Reduce background noise on your microphone")
+            .clicked()
+        {
+            let next = !enabled;
+            self.voice.set_noise_suppression(next);
+            self.session.noise_suppression = next;
+            self.session.save();
         }
     }
 
@@ -3893,19 +4039,91 @@ impl App {
         };
 
         if let Some(post) = self.open_post.clone() {
-            if ui.add(Button::text("Back to posts")).clicked() {
-                self.open_post = None;
-                return;
-            }
-            scroll_area(ui.ctx())
-                .id_salt(post.id)
-                .auto_shrink([false, false])
+            let post_id = post.id;
+            let opening_id = post.message_id;
+
+            // The reply composer is pinned to the bottom, like the channel and
+            // thread views. The server enforces Post Message and the timeout;
+            // the client only swaps the box for a note when it would be refused.
+            let can_reply = self.my_permissions().implies(Permissions::POST_MESSAGE);
+            let timed_out = self.my_timeout_until();
+            egui::Panel::bottom("post_reply_input")
+                .exact_size(64.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(&post.title).heading());
-                    ui.label(RichText::new(post_byline(&post)).small().weak());
-                    ui.add_space(8.0);
-                    ui.label(&post.content);
+                    ui.add_space(6.0);
+                    if !can_reply {
+                        ui.label(
+                            RichText::new("You do not have permission to reply here.")
+                                .small()
+                                .weak(),
+                        );
+                    } else if let Some(until) = timed_out {
+                        ui.label(
+                            RichText::new(format!(
+                                "You are timed out until {}",
+                                format_local_time(until)
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                        );
+                    } else {
+                        let mut send = false;
+                        ui.horizontal(|ui| {
+                            // The Reply button is added first so it keeps its
+                            // width; the field fills the rest.
+                            let reply_clicked =
+                                ui.add(Button::filled("Reply").min_width(72.0)).clicked();
+                            let response =
+                                ui.add(TextField::new(&mut self.post_reply_draft, "Write a reply"));
+                            let entered = response.lost_focus() && ctx_input_enter(ui);
+                            send = reply_clicked || entered;
+                        });
+                        if send {
+                            let content = self.post_reply_draft.trim().to_string();
+                            if !content.is_empty() {
+                                if let Some(server) = &self.current_server {
+                                    self.net.send(Command::SendPostReply {
+                                        server_id: server.id,
+                                        channel_id: post.channel_id,
+                                        post_id,
+                                        content,
+                                    });
+                                    self.post_reply_draft.clear();
+                                }
+                            }
+                        }
+                    }
                 });
+
+            scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
+                if ui.add(Button::text("← Back to posts")).clicked() {
+                    self.open_post = None;
+                    self.post_replies.clear();
+                    self.post_reply_draft.clear();
+                }
+                ui.label(RichText::new(&post.title).heading());
+                ui.label(RichText::new(post_byline(&post)).small().weak());
+                ui.add_space(8.0);
+                ui.label(&post.content);
+                ui.add_space(8.0);
+                ui.separator();
+                // The replies, oldest first. The post's own text is the first
+                // message of the discussion and is shown above, so it is left
+                // out here.
+                let me = self.user.as_ref().map(|u| u.id);
+                let replies: Vec<Message> = self
+                    .post_replies
+                    .iter()
+                    .filter(|m| m.id != opening_id)
+                    .cloned()
+                    .collect();
+                if replies.is_empty() {
+                    ui.label(RichText::new("No replies yet.").weak());
+                }
+                for message in &replies {
+                    self.ui_message(ui, message, me, false);
+                }
+            });
             return;
         }
 
@@ -3972,8 +4190,8 @@ impl App {
                     ui.add_space(4.0);
                 }
             });
-        if open.is_some() {
-            self.open_post = open;
+        if let Some(post) = open {
+            self.show_post(post);
         }
     }
 
@@ -5812,19 +6030,15 @@ impl App {
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| "this role".to_string());
             let mut open = true;
-            let mut confirmed = false;
-            Dialog::new(&mut open, "Delete role")
+            let confirmed = Dialog::new(&mut open, "Delete role")
                 .message(format!(
                     "Delete \"{role_name}\"? Members will lose it, and the change reaches \
                      them without reconnecting."
                 ))
                 .action("Delete", ())
                 .cancel("Keep")
-                .show_with(ui, |ui| {
-                    if ui.add(Button::filled("Delete role")).clicked() {
-                        confirmed = true;
-                    }
-                });
+                .show(ui)
+                .is_some();
             if confirmed {
                 self.confirm_delete_role = None;
                 if let Some(server) = &self.current_server {

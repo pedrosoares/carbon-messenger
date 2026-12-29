@@ -10,7 +10,9 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use carbonis_protocol::{CreateForumPostRequest, ForumPost, ForumPostsResponse, ServerEvent};
+use carbonis_protocol::{
+    CreateForumPostRequest, ForumPost, ForumPostsResponse, Message, MessagesResponse, ServerEvent,
+};
 use sqlx::{sqlite::SqliteRow, Row};
 use uuid::Uuid;
 
@@ -40,6 +42,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}",
             get(read_post),
+        )
+        .route(
+            "/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages",
+            get(list_replies).post(create_reply),
         )
         .with_state(state)
 }
@@ -210,4 +216,127 @@ async fn read_post(
     .await?;
     require_forum(&state, channel_id).await?;
     Ok(Json(fetch_post(&state, channel_id, post_id).await?))
+}
+
+/// The replies of one post, oldest first (ticket #58). The post's own text is
+/// the first message carrying its `post_id`, so it comes back here too and
+/// the client can render the whole discussion in order.
+async fn list_replies(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((server_id, channel_id, post_id)): Path<(String, String, String)>,
+) -> Result<Json<MessagesResponse>> {
+    let server_id = routes::parse_uuid(&server_id)?;
+    let channel_id = routes::parse_uuid(&channel_id)?;
+    let post_id = routes::parse_uuid(&post_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    require_forum(&state, channel_id).await?;
+    // The post must exist and belong to this channel, so a reply can never be
+    // read through another channel's post id.
+    fetch_post(&state, channel_id, post_id).await?;
+
+    let rows = sqlx::query(&format!(
+        "{} WHERE m.post_id = ? ORDER BY m.id ASC",
+        routes::MESSAGE_SELECT
+    ))
+    .bind(post_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in &rows {
+        messages.push(routes::row_to_message(row)?);
+    }
+    routes::attach_reactions(&state, &mut messages).await?;
+    routes::attach_attachments(&state, &mut messages).await?;
+    Ok(Json(MessagesResponse {
+        messages,
+        has_more: false,
+    }))
+}
+
+/// Post a reply inside a forum post (ticket #58). The reply is a message
+/// carrying the post's id, so it belongs to that post alone, and it goes
+/// through the same checks as sending a message: Post Message, the timeout,
+/// the server's verification level and AutoMod.
+async fn create_reply(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((server_id, channel_id, post_id)): Path<(String, String, String)>,
+    Json(request): Json<CreateForumPostRequest>,
+) -> Result<StatusCode> {
+    let server_id = routes::parse_uuid(&server_id)?;
+    let channel_id = routes::parse_uuid(&channel_id)?;
+    let post_id = routes::parse_uuid(&post_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::PostMessage,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    require_forum(&state, channel_id).await?;
+    // The post must exist and belong to this channel.
+    fetch_post(&state, channel_id, post_id).await?;
+    permissions::require_not_timed_out(&state, user.id, server_id).await?;
+    crate::verification::check_can_post(&state, server_id, user.id).await?;
+
+    let content = request.content.trim().to_string();
+    if content.is_empty() || content.chars().count() > routes::MAX_MESSAGE_LEN {
+        return Err(AppError::BadRequest(format!(
+            "message must be 1-{} characters",
+            routes::MAX_MESSAGE_LEN
+        )));
+    }
+    crate::automod::check_message(&state, server_id, user.id, &content).await?;
+
+    let now = now_ms();
+    let result = sqlx::query(
+        "INSERT INTO messages (channel_id, author_id, content, created_at, post_id)
+         VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(channel_id.to_string())
+    .bind(user.id.to_string())
+    .bind(&content)
+    .bind(now)
+    .bind(post_id.to_string())
+    .execute(&state.db)
+    .await?;
+    let message_id = result.last_insert_rowid();
+
+    let message = Message {
+        id: message_id,
+        channel_id,
+        author_id: user.id,
+        author_name: user.username.clone(),
+        content,
+        created_at: now,
+        reply_to: None,
+        reactions: Vec::new(),
+        via_webhook: false,
+        forwarded_from: None,
+        attachments: Vec::new(),
+    };
+    // Live for everyone reading the post; the channel fan-out already filters
+    // by View Channel, so the reply reaches no one else.
+    permissions::send_to_channel(
+        &state,
+        server_id,
+        channel_id,
+        ServerEvent::PostReplyCreated {
+            server_id,
+            channel_id,
+            post_id,
+            message,
+        },
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
 }
