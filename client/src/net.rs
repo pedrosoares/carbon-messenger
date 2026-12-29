@@ -49,6 +49,11 @@ pub enum Command {
     OpenServer {
         server_id: Uuid,
     },
+    /// Re-fetch a server's detail (channel list) without disturbing the open
+    /// channel, e.g. after overrides or roles changed (ticket #44).
+    RefreshServerDetail {
+        server_id: Uuid,
+    },
     SelectChannel {
         server_id: Uuid,
         channel_id: Uuid,
@@ -142,6 +147,20 @@ pub enum Command {
         server_id: Uuid,
         channel_id: Uuid,
         title: String,
+        content: String,
+    },
+    /// The replies of one forum post, oldest first (ticket #58).
+    LoadPostReplies {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
+    },
+    /// Post a reply inside a forum post (ticket #58). The reply arrives live
+    /// through the socket, so a successful send needs no event.
+    SendPostReply {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
         content: String,
     },
     /// The threads of a channel, newest activity first (ticket #20).
@@ -368,6 +387,9 @@ pub enum Event {
     AuthFailed(String),
     Servers(Vec<Server>),
     ServerDetail(ServerDetail),
+    /// A re-fetch of the open server's detail (ticket #44): the channel list
+    /// may have changed because overrides or roles changed.
+    ServerDetailRefreshed(ServerDetail),
     /// A page of the current channel. `prepend` means older history
     /// (pagination); otherwise it is the latest page or a catch-up.
     Messages {
@@ -395,6 +417,11 @@ pub enum Event {
     },
     /// The caller's new post was stored.
     PostCreated(ForumPost),
+    /// The replies of one forum post, oldest first (ticket #58).
+    PostReplies {
+        post_id: Uuid,
+        messages: Vec<Message>,
+    },
     /// The caller's new post was refused; the draft is kept.
     PostFailed(String),
     /// The threads of a channel, newest activity first (ticket #20).
@@ -760,6 +787,20 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::RefreshServerDetail { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // Re-fetch the server's channel list without disturbing the open
+            // channel (ticket #44): the UI decides what to do if the open
+            // channel is no longer visible.
+            let path = format!("/api/servers/{server_id}");
+            match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(detail) => send(Event::ServerDetailRefreshed(detail)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
         Command::SelectChannel {
             server_id,
             channel_id,
@@ -944,6 +985,58 @@ async fn handle_command(
             {
                 Ok(post) => send(Event::PostCreated(post)),
                 Err(e) => send(Event::PostFailed(e)),
+            }
+        }
+        Command::LoadPostReplies {
+            server_id,
+            channel_id,
+            post_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path =
+                format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::PostReplies {
+                    post_id,
+                    messages: page.messages,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SendPostReply {
+            server_id,
+            channel_id,
+            post_id,
+            content,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // The title is only meaningful for a new post; a reply carries
+            // just its text.
+            let body = CreateForumPostRequest {
+                title: String::new(),
+                content,
+            };
+            let path =
+                format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
+            match post_json::<_, serde::de::IgnoredAny>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                // The reply itself arrives over the WebSocket, so a successful
+                // send needs no event.
+                Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
             }
         }
         Command::LoadThreads {

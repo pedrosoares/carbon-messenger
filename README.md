@@ -26,7 +26,9 @@ sample-bot/       example bot (echo bot) using the Developer API
 - Rust 1.95 or newer (the workspace uses edition 2024 features via dependencies).
 - No system SQLite needed: `sqlx` builds the bundled SQLite engine.
 - On Linux, a C toolchain and `pkg-config` for the build scripts
-  (`build-essential` on Debian/Ubuntu).
+  (`build-essential` on Debian/Ubuntu), plus the ALSA development headers for
+  the client's microphone capture (`libasound2-dev` on Debian/Ubuntu,
+  `alsa-lib-devel` on Fedora).
 
 ### The `carbonis-ui` widget crate
 
@@ -51,6 +53,39 @@ Binaries land in `target/debug/` or `target/release/`:
 
 - server: `carbonis-server`
 - client: `carbonis-client`
+
+### Windows installer
+
+`scripts/build-windows-installer.ps1` is the repeatable command that produces
+a Windows installer (MSI) for the desktop client from a clean checkout:
+
+```powershell
+./scripts/build-windows-installer.ps1
+```
+
+Run it on Windows with:
+
+- Rust and the MSVC toolchain (rustup plus the Visual Studio Build Tools
+  "Desktop development with C++" workload),
+- .NET SDK 8 or newer — the script installs the WiX v6 toolset and its UI
+  extension (wizard dialogs) with it when they are missing. WiX v7 is
+  avoided because it requires accepting the Open Source Maintenance Fee
+  EULA before it will run.
+
+The script builds the release client with a statically linked C runtime (so
+the installed app starts on machines without the Visual C++ redistributable),
+then compiles `packaging/windows/carbonis.wxs` into
+`target/installer/Carbonis-<version>-<arch>.msi`.
+
+The installer is per-user (no administrator rights needed), creates a
+**Carbonis** Start menu entry and is removed from Settings → Apps; uninstalling
+removes the app and its Start menu entry. The server address is not baked into
+the package: the app asks for it on the sign-in screen and remembers it per
+user, so each install can point at any server.
+
+The installer is **not code signed** (no certificate has been provided), so
+Windows SmartScreen may warn on first run. Sign the MSI with `signtool` once a
+certificate is available.
 
 ## Run
 
@@ -418,6 +453,10 @@ The client is a native Windows app (the gallery example this is based on sets
 on Windows from this environment; the `carbonis-ui` path in `client/Cargo.toml`
 would also need to point at a Windows-accessible checkout. The server is
 platform-independent Rust and should build on Windows unchanged.
+
+To package the client as a Windows installer (MSI with Start menu entry and
+uninstall), run `./scripts/build-windows-installer.ps1` — see
+[Windows installer](#windows-installer) above.
 
 ## Security model
 

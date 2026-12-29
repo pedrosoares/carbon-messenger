@@ -609,6 +609,14 @@ async fn server_detail(
         channels.push(row_to_channel(row)?);
     }
 
+    // Hide the channels the member is denied View Channel on (ticket #44).
+    // The owner sees every channel; `visible_channels` returns them all.
+    let ctx = permissions::role_context(&state, user.id, server_id).await?;
+    let channels = match ctx {
+        Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,
+        None => Vec::new(),
+    };
+
     let members = members_with_roles(&state, server_id).await?;
     let roles = roles_of(&state, server_id).await?;
 
@@ -2277,6 +2285,14 @@ async fn join_by_invite(
     for row in &channel_rows {
         channels.push(row_to_channel(row)?);
     }
+
+    // The joiner only gets the channels they are allowed to see (ticket
+    // #44); the owner sees every channel.
+    let ctx = permissions::role_context(&state, user.id, server_id).await?;
+    let channels = match ctx {
+        Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,
+        None => Vec::new(),
+    };
 
     let members = members_with_roles(&state, server_id).await?;
     let roles = roles_of(&state, server_id).await?;
