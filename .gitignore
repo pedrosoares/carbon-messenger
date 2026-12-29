@@ -2,4 +2,5 @@
 **/*.rs.bk
 *.db
 *.db-shm
+*.db-waluploads/
 *.db-wal
