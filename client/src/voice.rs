@@ -133,6 +133,62 @@ struct Session {
     last_loud: HashMap<ParticipantIdentity, Instant>,
 }
 
+/// Connect to the media server with a freshly issued token and wire the new
+/// session into the shared state.
+///
+/// Shared by the first join and a rejoin: when a member's role in a stage
+/// channel changes (invited on stage, or moved back to the audience), the UI
+/// asks for a new token and rejoins, so the media server enforces the new
+/// publish permission. Re-applying the mute/deafen flags keeps the user's
+/// choice across the reconnect.
+#[allow(clippy::too_many_arguments)]
+async fn do_join(
+    session: &mut Option<Session>,
+    muted: bool,
+    deafened: bool,
+    state: &Arc<Mutex<VoiceState>>,
+    ctx: &egui::Context,
+    url: &str,
+    token: &str,
+    display_name: &str,
+    channel_id: uuid::Uuid,
+) {
+    {
+        let mut s = state.lock().unwrap();
+        s.status = VoiceStatus::Connecting;
+        s.error = None;
+    }
+    ctx.request_repaint();
+    match connect(url, token, display_name).await {
+        Ok(sess) => {
+            *session = Some(sess);
+            {
+                let mut s = state.lock().unwrap();
+                s.status = VoiceStatus::Connected;
+                s.channel_id = Some(channel_id);
+                s.muted = muted;
+                s.deafened = deafened;
+            }
+            ctx.request_repaint();
+            // Re-apply the user's flags to the fresh room.
+            if let Some(sess) = session.as_mut() {
+                apply_mute(&sess.room, muted);
+                apply_deafen(&sess.room, deafened);
+                refresh_participants(sess, state);
+                ctx.request_repaint();
+            }
+        }
+        Err(err) => {
+            let mut s = state.lock().unwrap();
+            s.status = VoiceStatus::Disconnected;
+            s.channel_id = None;
+            s.participants.clear();
+            s.error = Some(format!("Could not connect: {err}"));
+        }
+    }
+    ctx.request_repaint();
+}
+
 async fn run(
     rx: &mut mpsc::UnboundedReceiver<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
@@ -158,40 +214,18 @@ async fn run(
                         display_name,
                         channel_id,
                     } => {
-                        {
-                            let mut s = state.lock().unwrap();
-                            s.status = VoiceStatus::Connecting;
-                            s.error = None;
-                        }
-                        ctx.request_repaint();
-                        match connect(&url, &token, &display_name).await {
-                            Ok(sess) => {
-                                session = Some(sess);
-                                {
-                                    let mut s = state.lock().unwrap();
-                                    s.status = VoiceStatus::Connected;
-                                    s.channel_id = Some(channel_id);
-                                    s.muted = muted;
-                                    s.deafened = deafened;
-                                }
-                                ctx.request_repaint();
-                                // Re-apply the user's flags to the fresh room.
-                                if let Some(sess) = session.as_mut() {
-                                    apply_mute(&sess.room, muted);
-                                    apply_deafen(&sess.room, deafened);
-                                    refresh_participants(sess, &state);
-                                    ctx.request_repaint();
-                                }
-                            }
-                            Err(err) => {
-                                let mut s = state.lock().unwrap();
-                                s.status = VoiceStatus::Disconnected;
-                                s.channel_id = None;
-                                s.participants.clear();
-                                s.error = Some(format!("Could not connect: {err}"));
-                            }
-                        }
-                        ctx.request_repaint();
+                        do_join(
+                            &mut session,
+                            muted,
+                            deafened,
+                            &state,
+                            &ctx,
+                            &url,
+                            &token,
+                            &display_name,
+                            channel_id,
+                        )
+                        .await;
                     }
                     VoiceCommand::Leave => {}
                     VoiceCommand::SetMuted(m) => muted = m,
@@ -261,11 +295,31 @@ async fn run(
                                 apply_deafen(&sess.room, d);
                                 state.lock().unwrap().deafened = d;
                             }
-                            VoiceCommand::Join { .. } => {
-                                // Already in a channel; joining another one
-                                // leaves first.
+                            VoiceCommand::Join {
+                                url,
+                                token,
+                                display_name,
+                                channel_id,
+                            } => {
+                                // Rejoin (e.g. moved between speaker and
+                                // audience in a stage channel): leave the old
+                                // room, then connect with the fresh token the
+                                // server just issued, so the media server
+                                // enforces the new publish permission.
                                 let _ = sess.room.close().await;
                                 session = None;
+                                do_join(
+                                    &mut session,
+                                    muted,
+                                    deafened,
+                                    &state,
+                                    &ctx,
+                                    &url,
+                                    &token,
+                                    &display_name,
+                                    channel_id,
+                                )
+                                .await;
                             }
                         }
                         ctx.request_repaint();

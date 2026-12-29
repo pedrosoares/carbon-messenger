@@ -60,6 +60,9 @@ pub enum Action {
     Connect,
     /// Speak in a voice channel (publish audio).
     Speak,
+    /// Manage a stage channel: invite speakers, move them back to the
+    /// audience, and start or end the stage with a topic (ticket #11).
+    ManageStage,
 }
 
 impl Action {
@@ -80,6 +83,7 @@ impl Action {
             Action::ManageAutoMod => Permissions::MANAGE_AUTOMOD,
             Action::Connect => Permissions::CONNECT,
             Action::Speak => Permissions::SPEAK,
+            Action::ManageStage => Permissions::MANAGE_STAGE,
         }
     }
 }

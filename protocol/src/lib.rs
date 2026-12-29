@@ -67,6 +67,10 @@ pub enum ChannelKind {
     Announcement,
     /// A forum channel: members create titled posts instead of chatting.
     Forum,
+    /// A stage channel: a larger-talk format where only invited speakers
+    /// publish audio and the audience listens. Audience members raise a hand
+    /// to be invited on stage (ticket #11).
+    Stage,
 }
 
 /// A titled post in a forum channel.
@@ -285,6 +289,9 @@ impl Permissions {
     pub const POST_ANNOUNCEMENTS: Self = Self(1u64 << 17);
     /// Create, edit and delete the server's AutoMod message filters.
     pub const MANAGE_AUTOMOD: Self = Self(1u64 << 18);
+    /// Manage a stage channel: invite speakers, move them back to the
+    /// audience, and start or end the stage with a topic (ticket #11).
+    pub const MANAGE_STAGE: Self = Self(1u64 << 19);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -359,6 +366,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::MANAGE_WEBHOOKS, "Manage Webhooks"),
     (Permissions::POST_ANNOUNCEMENTS, "Post Announcements"),
     (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
+    (Permissions::MANAGE_STAGE, "Manage Stage"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -1209,6 +1217,47 @@ pub enum ServerEvent {
         server_id: Uuid,
         event: ScheduledEvent,
     },
+    /// The stage state of a stage channel changed: who is on stage, who has
+    /// their hand raised, and the current topic. Sent to every member who can
+    /// view the channel (ticket #11).
+    StageState {
+        server_id: Uuid,
+        channel_id: Uuid,
+        state: StageState,
+    },
+}
+
+/// The live state of a stage channel (ticket #11).
+///
+/// Speakers publish audio; audience members only listen. The server is the
+/// source of truth: a member who is not in `speakers` cannot publish, even if
+/// their client is told to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageState {
+    pub channel_id: Uuid,
+    /// The members on stage, in the order they were invited.
+    pub speakers: Vec<Uuid>,
+    /// The audience members with a raised hand, oldest first.
+    pub raised_hands: Vec<Uuid>,
+    /// The topic the stage is running with, once started.
+    pub topic: Option<String>,
+    /// Whether the stage is currently started.
+    pub started: bool,
+}
+
+/// Inviting a member on stage or moving them back to the audience.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StageSpeakerRequest {
+    pub user_id: Uuid,
+    /// `true` invites the member on stage, `false` moves them back.
+    pub speak: bool,
+}
+
+/// Starting or ending the stage with a topic.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StageStartRequest {
+    /// The topic of the talk, 1-200 characters.
+    pub topic: String,
 }
 
 /// A scheduled event in a server.
