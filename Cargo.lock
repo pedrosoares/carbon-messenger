@@ -825,6 +825,7 @@ dependencies = [
  "base64 0.22.1",
  "carbonis-protocol",
  "futures-util",
+ "hex",
  "hmac",
  "rand 0.9.5",
  "reqwest",
