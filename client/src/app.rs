@@ -698,6 +698,12 @@ impl App {
             Event::ServerDetail(detail) => {
                 self.apply_server_detail(detail);
             }
+            // The channel list was re-fetched after overrides or roles
+            // changed (ticket #44): swap it in without disturbing the open
+            // channel unless that channel is no longer visible.
+            Event::ServerDetailRefreshed(detail) => {
+                self.apply_server_detail_refreshed(detail);
+            }
             Event::Roles(roles) => {
                 self.roles = sort_roles(roles);
                 // Drop the editor if the role it was editing went away.
@@ -1119,6 +1125,11 @@ impl App {
                     if let Some(member) = self.members.iter_mut().find(|m| m.user_id == user_id) {
                         member.role_ids = role_ids;
                     }
+                    // The signed-in user's own roles changed, so their channel
+                    // visibility may have changed too (ticket #44).
+                    if self.session.user.as_ref().map(|u| u.id) == Some(user_id) {
+                        self.net.send(Command::RefreshServerDetail { server_id });
+                    }
                 }
             }
             // A member was timed out: record until when so the member list can
@@ -1170,6 +1181,9 @@ impl App {
                             self.roles = sort_roles(std::mem::take(&mut self.roles));
                         }
                     }
+                    // A role's permissions changed, so channel visibility may
+                    // have changed too (ticket #44).
+                    self.net.send(Command::RefreshServerDetail { server_id });
                 }
             }
             ServerEvent::RoleDeleted { server_id, role_id } => {
@@ -1192,11 +1206,15 @@ impl App {
                 channel_id,
                 overrides,
             } => {
-                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
-                    && self.channel_overrides_editor.as_ref().map(|e| e.channel_id)
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    if self.channel_overrides_editor.as_ref().map(|e| e.channel_id)
                         == Some(channel_id)
-                {
-                    self.apply_channel_overrides(&overrides);
+                    {
+                        self.apply_channel_overrides(&overrides);
+                    }
+                    // The channel list may have changed: channels appear and
+                    // disappear without reconnecting (ticket #44).
+                    self.net.send(Command::RefreshServerDetail { server_id });
                 }
             }
             ServerEvent::MessageReactionsUpdated {
@@ -1373,6 +1391,44 @@ impl App {
             self.select_channel(first);
         } else {
             self.current_channel = None;
+        }
+    }
+
+    /// Apply a re-fetched server detail (ticket #44): swap in the new channel
+    /// list so channels appear and disappear without reconnecting. If the open
+    /// channel is no longer visible, clear its state and switch to another
+    /// channel.
+    fn apply_server_detail_refreshed(&mut self, detail: ServerDetail) {
+        if self.current_server.as_ref().map(|s| s.id) != Some(detail.server.id) {
+            return; // stale: the user moved to another server meanwhile
+        }
+        self.channels = detail.channels;
+        let lost = self
+            .current_channel
+            .as_ref()
+            .is_some_and(|open| !self.channels.iter().any(|c| c.id == open.id));
+        if !lost {
+            return;
+        }
+        // The open channel is hidden now: drop its state and move on.
+        self.messages.clear();
+        self.has_more = false;
+        self.replying_to = None;
+        self.pending_attachments.clear();
+        self.message_rects.clear();
+        self.scroll_to_message = None;
+        self.scroll_pending = false;
+        self.clear_forum();
+        self.clear_threads();
+        // A voice channel is joined, not opened, so it is never the fallback.
+        let next = self
+            .channels
+            .iter()
+            .find(|c| c.kind != ChannelKind::Voice)
+            .cloned();
+        match next {
+            Some(channel) => self.select_channel(channel),
+            None => self.current_channel = None,
         }
     }
 

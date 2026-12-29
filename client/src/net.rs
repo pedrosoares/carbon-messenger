@@ -49,6 +49,11 @@ pub enum Command {
     OpenServer {
         server_id: Uuid,
     },
+    /// Re-fetch a server's detail (channel list) without disturbing the open
+    /// channel, e.g. after overrides or roles changed (ticket #44).
+    RefreshServerDetail {
+        server_id: Uuid,
+    },
     SelectChannel {
         server_id: Uuid,
         channel_id: Uuid,
@@ -339,6 +344,9 @@ pub enum Event {
     AuthFailed(String),
     Servers(Vec<Server>),
     ServerDetail(ServerDetail),
+    /// A re-fetch of the open server's detail (ticket #44): the channel list
+    /// may have changed because overrides or roles changed.
+    ServerDetailRefreshed(ServerDetail),
     /// A page of the current channel. `prepend` means older history
     /// (pagination); otherwise it is the latest page or a catch-up.
     Messages {
@@ -722,6 +730,20 @@ async fn handle_command(
             match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
             {
                 Ok(detail) => send(Event::ServerDetail(detail)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::RefreshServerDetail { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // Re-fetch the server's channel list without disturbing the open
+            // channel (ticket #44): the UI decides what to do if the open
+            // channel is no longer visible.
+            let path = format!("/api/servers/{server_id}");
+            match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(detail) => send(Event::ServerDetailRefreshed(detail)),
                 Err(e) => send(Event::Error(e)),
             }
         }
