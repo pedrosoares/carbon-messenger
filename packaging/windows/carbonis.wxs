@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Carbonis Windows installer (MSI), authored for the WiX toolset v5/v6.
+
+  Built by scripts/build-windows-installer.ps1, which stages the release
+  client binary and the icon into target/installer/staging and passes:
+
+    -d SourceDir=<absolute staging directory>
+    -d ProductVersion=<x.y.z.w>   (four-part MSI version)
+
+  The installer is per-user (no administrator rights needed), puts a
+  Carbonis entry in the Start menu, and is removable from
+  Settings > Apps (or the shortcut's Uninstall). Upgrades replace the
+  previous version in place. The server address is not baked in: the app
+  asks for it on the sign-in screen and remembers it per user.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Carbonis"
+           Manufacturer="Carbonis"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="d669163d-a591-4eb3-b97e-348c0b01292e"
+           Language="1033"
+           Scope="perUser">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Carbonis is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Standard wizard: welcome, choose install folder, install, finish. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+
+    <Feature Id="Main" Title="Carbonis" Level="1" ConfigurableDirectory="INSTALLFOLDER">
+      <ComponentGroupRef Id="AppComponents" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <!-- Per-user install location: %LocalAppData%\Carbonis. -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Carbonis" />
+    </StandardDirectory>
+  </Fragment>
+
+  <Fragment>
+    <Icon Id="AppIcon" SourceFile="$(var.SourceDir)/app.ico" />
+
+    <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="59617b19-0a1e-4a0c-a25f-0b9709026017">
+        <File Id="CarbonisExe"
+              Source="$(var.SourceDir)/carbonis-client.exe"
+              KeyPath="yes" />
+
+        <!-- Start menu entry; the target comes from the key path above. -->
+        <Shortcut Id="StartMenuShortcut"
+                  Directory="ProgramMenuFolder"
+                  Name="Carbonis"
+                  Description="Carbonis chat client"
+                  Icon="AppIcon"
+                  Advertise="yes" />
+
+        <!-- Remove the (possibly custom) install folder on uninstall. -->
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
