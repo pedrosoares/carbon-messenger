@@ -1503,6 +1503,18 @@ impl App {
         theirs < self.my_highest_position()
     }
 
+    /// The signed-in user's own timeout on the current server, if it is still
+    /// running. A `timeout_until` in the past counts as no timeout.
+    fn my_timeout_until(&self) -> Option<i64> {
+        let me = self.user.as_ref()?.id;
+        let until = self
+            .members
+            .iter()
+            .find(|m| m.user_id == me)
+            .and_then(|m| m.timeout_until)?;
+        active_timeout(until)
+    }
+
     /// Whether the caller may create and edit events on the current server.
     /// Gating the event controls here keeps the 403s the server returns out of
     /// the interface; the server still decides.
@@ -1865,6 +1877,11 @@ impl App {
     }
 
     fn send_message(&mut self) {
+        // A timed-out member cannot send; the server would refuse anyway, and
+        // the typed text is kept so nothing is lost.
+        if self.my_timeout_until().is_some() {
+            return;
+        }
         if self.run_slash_command() {
             return;
         }
@@ -1982,6 +1999,21 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+
+        // When a timeout expires while the app sits idle, repaint at that
+        // moment so the notices and the member list marker clear without any
+        // input. A `timeout_until` in the past already counts as no timeout.
+        let now = now_ms();
+        if let Some(until) = self
+            .members
+            .iter()
+            .filter_map(|m| m.timeout_until)
+            .filter(|t| *t > now)
+            .min()
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis((until - now) as u64));
+        }
 
         match self.screen {
             Screen::Auth => self.ui_auth(ui),
@@ -2373,7 +2405,8 @@ impl App {
         let mut dm_target: Option<Uuid> = None;
         for (_position, member) in &ranked {
             let roles = self.role_names_for(member);
-            let timed_out = member.timeout_until.is_some();
+            // A timeout that has already ended counts as no timeout.
+            let timed_out = member.timeout_until.and_then(active_timeout).is_some();
             let can_timeout = self.can_timeout(member);
             ui.horizontal_top(|ui| {
                 avatar_circle(
@@ -2401,10 +2434,17 @@ impl App {
                     });
                     // A timed-out member is marked, and told until when the
                     // mute lifts. The server enforces it; this only tells the
-                    // member (and moderators) what is going on.
-                    if let Some(until) = member.timeout_until {
+                    // member (and moderators) what is going on. Timeouts can
+                    // last up to 28 days, so the date is shown when the end
+                    // is not today.
+                    if let Some(until) = member.timeout_until.and_then(active_timeout) {
+                        let when = if same_local_day(until, now_ms()) {
+                            format_time(until)
+                        } else {
+                            format_local_time(until)
+                        };
                         ui.label(
-                            RichText::new(format!("TIMED OUT until {}", format_time(until)))
+                            RichText::new(format!("TIMED OUT until {when}"))
                                 .small()
                                 .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
                         );
@@ -2581,13 +2621,27 @@ impl App {
         // their own row above the field.
         let replying = self.replying_to.is_some();
         let has_pending = !self.pending_attachments.is_empty();
+        // A timed-out member is told when the mute lifts and cannot send;
+        // anything already typed is kept.
+        let timed_out_until = self.my_timeout_until();
         self.sync_slash_commands();
-        let panel_height =
-            (if replying { 92.0 } else { 64.0 }) + if has_pending { 48.0 } else { 0.0 };
+        let panel_height = (if replying { 92.0 } else { 64.0 })
+            + if has_pending { 48.0 } else { 0.0 }
+            + if timed_out_until.is_some() { 28.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
             .exact_size(panel_height)
             .show(ui, |ui| {
                 ui.add_space(6.0);
+                if let Some(until) = timed_out_until {
+                    ui.label(
+                        RichText::new(format!(
+                            "You are timed out until {}",
+                            format_local_time(until)
+                        ))
+                        .small()
+                        .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                    );
+                }
                 if let Some(reply) = self.replying_to.clone() {
                     let who = reply
                         .author_name
@@ -4865,6 +4919,36 @@ fn format_duration(secs: i64) -> String {
     parts.join(" ")
 }
 
+/// The current time as Unix milliseconds.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// A timeout end time that is still in the future, or `None` when it has
+/// already passed: a `timeout_until` in the past counts as no timeout.
+fn active_timeout(until: i64) -> Option<i64> {
+    (until > now_ms()).then_some(until)
+}
+
+/// Whether two Unix-millisecond timestamps fall on the same local calendar
+/// day.
+fn same_local_day(a: i64, b: i64) -> bool {
+    use chrono::{Local, TimeZone};
+    let day = |ms: i64| {
+        Local
+            .timestamp_millis_opt(ms)
+            .single()
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+    };
+    match (day(a), day(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// Format a Unix-millisecond timestamp as local HH:MM.
 fn format_time(ms: i64) -> String {
     use chrono::{Local, TimeZone};
@@ -4940,4 +5024,28 @@ fn quote_excerpt(text: &str) -> String {
 /// True on the frame the Enter key is pressed.
 fn ctx_input_enter(ui: &Ui) -> bool {
     ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn past_timeout_counts_as_no_timeout() {
+        assert_eq!(active_timeout(now_ms() - 1_000), None);
+    }
+
+    #[test]
+    fn future_timeout_is_kept() {
+        let until = now_ms() + 60_000;
+        assert_eq!(active_timeout(until), Some(until));
+    }
+
+    #[test]
+    fn same_local_day_compares_calendar_days() {
+        let now = now_ms();
+        assert!(same_local_day(now, now));
+        // More than 24 hours ahead is always a different local day.
+        assert!(!same_local_day(now, now + 25 * 3_600 * 1_000));
+    }
 }
