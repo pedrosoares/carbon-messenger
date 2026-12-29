@@ -7,11 +7,12 @@
 
 use carbonis_protocol::{
     invite_code_from_input, Activity, Attachment, AuditLogResponse, AuthResponse, Channel,
-    ChannelFollow, ChannelKind, ChannelOverride, ClientEvent, Conversation, ConversationMessage,
-    ConversationMessagesResponse, CreateChannelRequest, CreateEventRequest, CreateForumPostRequest,
-    CreateRoleRequest, CreateServerRequest, CreateThreadRequest, ErrorBody, FollowChannelRequest,
-    ForumPost, ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message,
-    MessagesResponse, ModerationRequest, Permissions, RegisterRequest, Role, RunningActivity,
+    ChannelFollow, ChannelKind, ChannelOverride, ClientEvent, CompleteOnboardingRequest,
+    Conversation, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
+    CreateEventRequest, CreateForumPostRequest, CreateOnboardingQuestionRequest, CreateRoleRequest,
+    CreateServerRequest, CreateThreadRequest, ErrorBody, FollowChannelRequest, ForumPost,
+    ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse,
+    ModerationRequest, OnboardingStatus, Permissions, RegisterRequest, Role, RunningActivity,
     ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
     SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, SlashCommand,
     StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse,
@@ -305,6 +306,31 @@ pub enum Command {
         event_id: Uuid,
         interested: bool,
     },
+
+    // ------------------------------------------------------------------
+    // member onboarding
+    // ------------------------------------------------------------------
+    /// The onboarding of a server as the caller sees it: the questions and
+    /// whether the caller has completed them.
+    LoadOnboarding {
+        server_id: Uuid,
+    },
+    /// Create an onboarding question (needs MANAGE_ROLES).
+    CreateOnboardingQuestion {
+        server_id: Uuid,
+        request: CreateOnboardingQuestionRequest,
+    },
+    /// Delete an onboarding question (needs MANAGE_ROLES).
+    DeleteOnboardingQuestion {
+        server_id: Uuid,
+        question_id: Uuid,
+    },
+    /// Answer the onboarding questions and receive the chosen roles.
+    CompleteOnboarding {
+        server_id: Uuid,
+        request: CompleteOnboardingRequest,
+    },
+
     /// Full-text search over the messages the caller may see (ticket #6).
     SearchMessages {
         query: String,
@@ -474,6 +500,11 @@ pub enum Event {
     },
     /// The server's upcoming events, soonest first.
     Events(Vec<ScheduledEvent>),
+    /// The server's onboarding questions and whether the caller completed them.
+    Onboarding {
+        server_id: Uuid,
+        status: OnboardingStatus,
+    },
     /// Message search results, newest first (ticket #6).
     SearchResults(Vec<SearchHit>),
     /// A window of messages centred on a target, for jumping to a search
@@ -1857,6 +1888,118 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        // -------------------------------------------------------------------
+        // member onboarding
+        // -------------------------------------------------------------------
+        Command::LoadOnboarding { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/onboarding");
+            match get_json::<OnboardingStatus>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(status) => send(Event::Onboarding { server_id, status }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateOnboardingQuestion { server_id, request } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/onboarding");
+            match post_json::<_, serde_json::Value>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // question list is authoritative.
+                    if let Ok(status) = get_json::<OnboardingStatus>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Onboarding { server_id, status });
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::DeleteOnboardingQuestion {
+            server_id,
+            question_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/onboarding/{question_id}");
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(()) => {
+                    let path = format!("/api/servers/{server_id}/onboarding");
+                    if let Ok(status) = get_json::<OnboardingStatus>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Onboarding { server_id, status });
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CompleteOnboarding { server_id, request } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/onboarding/complete");
+            match post_json::<_, serde_json::Value>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // The new roles reach everyone over the WebSocket; reload
+                    // the onboarding status and the server detail so the
+                    // channels the roles unlock appear right away.
+                    let path = format!("/api/servers/{server_id}/onboarding");
+                    if let Ok(status) = get_json::<OnboardingStatus>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Onboarding { server_id, status });
+                    }
+                    let path = format!("/api/servers/{server_id}");
+                    if let Ok(detail) =
+                        get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token))
+                            .await
+                    {
+                        send(Event::ServerDetailRefreshed(detail));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+
         Command::SearchMessages { query } => {
             let Some(token) = state.token.clone() else {
                 return;
