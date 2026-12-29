@@ -16,8 +16,9 @@ use carbonis_protocol::{
     CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
     ModerationAction, ModerationRequest, OverrideState, Permissions, Reaction, RegisterRequest,
     ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server, ServerDetail,
-    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, StartDmRequest,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User, VoiceTokenResponse,
+    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, StageSpeakerRequest,
+    StageStartRequest, StageState, StartDmRequest, TimeoutMemberRequest, UpdateEventRequest,
+    UpdateRoleRequest, User, VoiceTokenResponse,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -60,6 +61,28 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/servers/{id}/channels/{channel_id}/voice-token",
             post(voice_token),
+        )
+        // Stage channels (ticket #11): the live state, raising a hand, and
+        // the moderator actions (invite / move back / start / end).
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage",
+            get(get_stage_state),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage/hand",
+            put(set_stage_hand),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage/speakers",
+            put(set_stage_speaker),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage/start",
+            post(start_stage),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/stage/end",
+            post(end_stage),
         )
         .route(
             "/api/servers/{id}/channels/{channel_id}/messages/{message_id}/reactions/{emoji}",
@@ -175,6 +198,7 @@ fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> Result<Channel> {
             "voice" => ChannelKind::Voice,
             "announcement" => ChannelKind::Announcement,
             "forum" => ChannelKind::Forum,
+            "stage" => ChannelKind::Stage,
             other => {
                 return Err(AppError::Internal(sqlx::Error::Protocol(format!(
                     "unknown channel kind {other}"
@@ -648,6 +672,7 @@ async fn create_channel(
             ChannelKind::Voice => "voice",
             ChannelKind::Announcement => "announcement",
             ChannelKind::Forum => "forum",
+            ChannelKind::Stage => "stage",
         })
         .bind(channel.position)
         .bind(channel.created_at)
@@ -695,7 +720,7 @@ async fn voice_token(
     // A timed-out member cannot speak (ticket #7).
     permissions::require_not_timed_out(&state, user.id, server_id).await?;
 
-    // The channel must exist in this server and be a voice channel.
+    // The channel must exist in this server and be a voice or stage channel.
     let row = sqlx::query("SELECT kind FROM channels WHERE id = ? AND server_id = ?")
         .bind(channel_id.to_string())
         .bind(server_id.to_string())
@@ -703,9 +728,9 @@ async fn voice_token(
         .await?
         .ok_or(AppError::NotFound)?;
     let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
-    if kind != "voice" {
+    if kind != "voice" && kind != "stage" {
         return Err(AppError::BadRequest(
-            "channel is not a voice channel".into(),
+            "channel is not a voice or stage channel".into(),
         ));
     }
 
@@ -716,6 +741,16 @@ async fn voice_token(
             .await
             .is_ok();
 
+    // Stage channels (ticket #11): the server is the source of truth for who
+    // may talk. Audience members get a listen-only token even when they hold
+    // Speak, so the media server — not just the UI — stops them from
+    // publishing audio. Only invited speakers publish.
+    let can_publish = if kind == "stage" {
+        crate::stage::is_speaker(&state, channel_id, user.id).await?
+    } else {
+        can_publish
+    };
+
     let token = state.voice.access_token(&ParticipantGrant {
         identity: user.id.to_string(),
         display_name: user.username.clone(),
@@ -725,7 +760,107 @@ async fn voice_token(
     Ok(Json(VoiceTokenResponse {
         url: state.voice.url().to_string(),
         token,
+        can_publish,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// stage channels (ticket #11)
+// ---------------------------------------------------------------------------
+
+/// GET /api/servers/{id}/channels/{channel_id}/stage
+///
+/// The live state of a stage channel: speakers, raised hands and topic. Any
+/// member who can view the channel may read it.
+async fn get_stage_state(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Json<StageState>> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    crate::stage::require_stage_channel(&state, server_id, channel_id).await?;
+    Ok(Json(crate::stage::load_state(&state, channel_id).await?))
+}
+
+/// PUT /api/servers/{id}/channels/{channel_id}/stage/hand
+///
+/// Raise or lower the caller's own hand. Audience members only.
+async fn set_stage_hand(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    let raised = body
+        .get("raised")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| AppError::BadRequest("missing 'raised'".into()))?;
+    crate::stage::set_hand(&state, server_id, channel_id, user.id, raised).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// PUT /api/servers/{id}/channels/{channel_id}/stage/speakers
+///
+/// Invite a member on stage or move them back to the audience. Requires the
+/// Manage Stage permission; the server refuses everyone else (NFR-2).
+async fn set_stage_speaker(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+    Json(body): Json<StageSpeakerRequest>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    crate::stage::set_speaker(
+        &state,
+        server_id,
+        channel_id,
+        user.id,
+        body.user_id,
+        body.speak,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/servers/{id}/channels/{channel_id}/stage/start
+///
+/// Start the stage with a topic. Requires the Manage Stage permission.
+async fn start_stage(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+    Json(body): Json<StageStartRequest>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    crate::stage::start(&state, server_id, channel_id, user.id, &body.topic).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/servers/{id}/channels/{channel_id}/stage/end
+///
+/// End the stage. Requires the Manage Stage permission.
+async fn end_stage(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    crate::stage::end(&state, server_id, channel_id, user.id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------

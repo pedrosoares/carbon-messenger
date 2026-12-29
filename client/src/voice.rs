@@ -60,12 +60,16 @@ pub struct VoiceState {
 /// Commands from the UI to the voice task.
 pub enum VoiceCommand {
     /// Connect to a voice channel with a token the server issued after
-    /// checking join permission.
+    /// checking join permission. `can_publish` comes from the server's token
+    /// response: when false (a stage audience member) the microphone is not
+    /// published at all, because the media server would reject the publish
+    /// and fail the whole connection.
     Join {
         url: String,
         token: String,
         display_name: String,
         channel_id: uuid::Uuid,
+        can_publish: bool,
     },
     Leave,
     SetMuted(bool),
@@ -157,12 +161,20 @@ impl VoiceManager {
         self.state.lock().unwrap().clone()
     }
 
-    pub fn join(&self, url: String, token: String, display_name: String, channel_id: uuid::Uuid) {
+    pub fn join(
+        &self,
+        url: String,
+        token: String,
+        display_name: String,
+        channel_id: uuid::Uuid,
+        can_publish: bool,
+    ) {
         let _ = self.tx.send(VoiceCommand::Join {
             url,
             token,
             display_name,
             channel_id,
+            can_publish,
         });
     }
 
@@ -189,6 +201,64 @@ struct Session {
     level_poll: tokio::time::Interval,
     /// When each participant's audio was last above [`SPEAKING_LEVEL`].
     last_loud: HashMap<ParticipantIdentity, Instant>,
+}
+
+/// Connect to the media server with a freshly issued token and wire the new
+/// session into the shared state.
+///
+/// Shared by the first join and a rejoin: when a member's role in a stage
+/// channel changes (invited on stage, or moved back to the audience), the UI
+/// asks for a new token and rejoins, so the media server enforces the new
+/// publish permission. Re-applying the mute/deafen flags keeps the user's
+/// choice across the reconnect.
+#[allow(clippy::too_many_arguments)]
+async fn do_join(
+    session: &mut Option<Session>,
+    muted: bool,
+    deafened: bool,
+    ptt: PttState,
+    can_publish: bool,
+    state: &Arc<Mutex<VoiceState>>,
+    ctx: &egui::Context,
+    url: &str,
+    token: &str,
+    display_name: &str,
+    channel_id: uuid::Uuid,
+) {
+    {
+        let mut s = state.lock().unwrap();
+        s.status = VoiceStatus::Connecting;
+        s.error = None;
+    }
+    ctx.request_repaint();
+    match connect(url, token, display_name, can_publish).await {
+        Ok(sess) => {
+            *session = Some(sess);
+            {
+                let mut s = state.lock().unwrap();
+                s.status = VoiceStatus::Connected;
+                s.channel_id = Some(channel_id);
+                s.muted = muted;
+                s.deafened = deafened;
+            }
+            ctx.request_repaint();
+            // Re-apply the user's flags to the fresh room.
+            if let Some(sess) = session.as_mut() {
+                apply_mute(sess, muted, ptt);
+                apply_deafen(&sess.room, deafened);
+                refresh_participants(sess, state);
+                ctx.request_repaint();
+            }
+        }
+        Err(err) => {
+            let mut s = state.lock().unwrap();
+            s.status = VoiceStatus::Disconnected;
+            s.channel_id = None;
+            s.participants.clear();
+            s.error = Some(format!("Could not connect: {err}"));
+        }
+    }
+    ctx.request_repaint();
 }
 
 async fn run(
@@ -219,41 +289,25 @@ async fn run(
                         token,
                         display_name,
                         channel_id,
+                        can_publish,
                     } => {
-                        {
-                            let mut s = state.lock().unwrap();
-                            s.status = VoiceStatus::Connecting;
-                            s.error = None;
-                        }
-                        ctx.request_repaint();
-                        match connect(&url, &token, &display_name).await {
-                            Ok(sess) => {
-                                session = Some(sess);
-                                {
-                                    let mut s = state.lock().unwrap();
-                                    s.status = VoiceStatus::Connected;
-                                    s.channel_id = Some(channel_id);
-                                    s.muted = muted;
-                                    s.deafened = deafened;
-                                }
-                                ctx.request_repaint();
-                                // Re-apply the user's flags to the fresh room.
-                                if let Some(sess) = session.as_mut() {
-                                    apply_mute(sess, muted, *ptt_rx.borrow());
-                                    apply_deafen(&sess.room, deafened);
-                                    refresh_participants(sess, &state);
-                                    ctx.request_repaint();
-                                }
-                            }
-                            Err(err) => {
-                                let mut s = state.lock().unwrap();
-                                s.status = VoiceStatus::Disconnected;
-                                s.channel_id = None;
-                                s.participants.clear();
-                                s.error = Some(format!("Could not connect: {err}"));
-                            }
-                        }
-                        ctx.request_repaint();
+                        // Copy the PTT state out first: the borrow guard must
+                        // not live across the await below.
+                        let ptt = *ptt_rx.borrow();
+                        do_join(
+                            &mut session,
+                            muted,
+                            deafened,
+                            ptt,
+                            can_publish,
+                            &state,
+                            &ctx,
+                            &url,
+                            &token,
+                            &display_name,
+                            channel_id,
+                        )
+                        .await;
                     }
                     VoiceCommand::Leave => {}
                     VoiceCommand::SetMuted(m) => muted = m,
@@ -329,11 +383,37 @@ async fn run(
                                 apply_deafen(&sess.room, d);
                                 state.lock().unwrap().deafened = d;
                             }
-                            VoiceCommand::Join { .. } => {
-                                // Already in a channel; joining another one
-                                // leaves first.
+                            VoiceCommand::Join {
+                                url,
+                                token,
+                                display_name,
+                                channel_id,
+                                can_publish,
+                            } => {
+                                // Rejoin (e.g. moved between speaker and
+                                // audience in a stage channel): leave the old
+                                // room, then connect with the fresh token the
+                                // server just issued, so the media server
+                                // enforces the new publish permission.
                                 let _ = sess.room.close().await;
                                 session = None;
+                                // Copy the PTT state out first: the borrow
+                                // guard must not live across the await below.
+                                let ptt = *ptt_rx.borrow();
+                                do_join(
+                                    &mut session,
+                                    muted,
+                                    deafened,
+                                    ptt,
+                                    can_publish,
+                                    &state,
+                                    &ctx,
+                                    &url,
+                                    &token,
+                                    &display_name,
+                                    channel_id,
+                                )
+                                .await;
                             }
                         }
                         ctx.request_repaint();
@@ -349,23 +429,37 @@ async fn run(
     }
 }
 
-/// Connects to the media server and publishes the microphone.
+/// Connects to the media server, publishing the microphone only when the
+/// token allows it.
 ///
 /// The display name travels in the token's `name` claim, which the media
 /// server applies at join; no metadata update is needed (and the token does
 /// not grant one).
-async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session, String> {
+///
+/// `can_publish` is the server's verdict on whether this member may send
+/// audio (ticket #11): a stage audience member holds a listen-only token,
+/// and publishing the microphone with it would make the media server reject
+/// the publish and fail the entire connection. Such members connect without
+/// publishing anything and simply listen.
+async fn connect(
+    url: &str,
+    token: &str,
+    _display_name: &str,
+    can_publish: bool,
+) -> Result<Session, String> {
     let audio = PlatformAudio::new().map_err(|e| format!("audio device: {e}"))?;
-    let mic = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
 
     let mut options = RoomOptions::default();
-    // The media server only detects active speakers on tracks marked as a
-    // microphone; without the source nobody is ever shown as speaking.
-    let publish = TrackPublishOptions {
-        source: TrackSource::Microphone,
-        ..Default::default()
-    };
-    options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
+    if can_publish {
+        let mic = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
+        // The media server only detects active speakers on tracks marked as a
+        // microphone; without the source nobody is ever shown as speaking.
+        let publish = TrackPublishOptions {
+            source: TrackSource::Microphone,
+            ..Default::default()
+        };
+        options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
+    }
 
     let (room, events) = Room::connect(url, token, options)
         .await
