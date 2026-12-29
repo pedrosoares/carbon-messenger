@@ -13,10 +13,10 @@ use carbonis_protocol::{
     ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse,
     ModerationRequest, Permissions, RegisterRequest, Role, ScheduledEvent, SearchHit,
     SendMessageRequest, Server, ServerDetail, ServerEvent, SetChannelOverridesRequest,
-    SetInterestRequest, SetMemberRolesRequest, SlashCommand, StartDmRequest, Thread,
-    ThreadsResponse, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
-    UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse,
-    WelcomeScreen,
+    SetInterestRequest, SetMemberRolesRequest, SlashCommand, StageSpeakerRequest,
+    StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, VoiceTokenResponse, WelcomeScreen,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -47,6 +47,11 @@ pub enum Command {
     Logout,
     RefreshServers,
     OpenServer {
+        server_id: Uuid,
+    },
+    /// Re-fetch a server's detail (channel list) without disturbing the open
+    /// channel, e.g. after overrides or roles changed (ticket #44).
+    RefreshServerDetail {
         server_id: Uuid,
     },
     SelectChannel {
@@ -303,6 +308,35 @@ pub enum Command {
         server_id: Uuid,
         channel_id: Uuid,
     },
+    /// Load the live state of a stage channel (ticket #11).
+    LoadStage {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Raise or lower the caller's hand in a stage channel (ticket #11).
+    SetStageHand {
+        server_id: Uuid,
+        channel_id: Uuid,
+        raised: bool,
+    },
+    /// Invite a member on stage or move them back to the audience (ticket #11).
+    SetStageSpeaker {
+        server_id: Uuid,
+        channel_id: Uuid,
+        user_id: Uuid,
+        speak: bool,
+    },
+    /// Start the stage with a topic (ticket #11).
+    StartStage {
+        server_id: Uuid,
+        channel_id: Uuid,
+        topic: String,
+    },
+    /// End the stage (ticket #11).
+    EndStage {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
     /// Start (or reuse) the direct-message conversation with `user_id` and
     /// open it (ticket #47).
     StartDm {
@@ -339,6 +373,9 @@ pub enum Event {
     AuthFailed(String),
     Servers(Vec<Server>),
     ServerDetail(ServerDetail),
+    /// A re-fetch of the open server's detail (ticket #44): the channel list
+    /// may have changed because overrides or roles changed.
+    ServerDetailRefreshed(ServerDetail),
     /// A page of the current channel. `prepend` means older history
     /// (pagination); otherwise it is the latest page or a catch-up.
     Messages {
@@ -409,11 +446,17 @@ pub enum Event {
         channels: Vec<Channel>,
     },
     /// A voice access token for the requested channel, ready to connect.
+    /// `can_publish` says whether the token allows publishing audio; a stage
+    /// audience member gets false and connects listen-only (ticket #11).
     VoiceTokenReady {
         channel_id: Uuid,
         url: String,
         token: String,
+        can_publish: bool,
     },
+    /// The live state of a stage channel (ticket #11): speakers, raised
+    /// hands and topic. Sent after loading and after every change.
+    Stage(StageState),
     /// The direct-message conversation with another member was started (or
     /// reused); the UI should open it (ticket #47).
     DmOpened(Conversation),
@@ -722,6 +765,20 @@ async fn handle_command(
             match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
             {
                 Ok(detail) => send(Event::ServerDetail(detail)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::RefreshServerDetail { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // Re-fetch the server's channel list without disturbing the open
+            // channel (ticket #44): the UI decides what to do if the open
+            // channel is no longer visible.
+            let path = format!("/api/servers/{server_id}");
+            match get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token)).await
+            {
+                Ok(detail) => send(Event::ServerDetailRefreshed(detail)),
                 Err(e) => send(Event::Error(e)),
             }
         }
@@ -1759,7 +1816,91 @@ async fn handle_command(
                     channel_id,
                     url: resp.url,
                     token: resp.token,
+                    can_publish: resp.can_publish,
                 }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadStage {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage");
+            match get_json::<StageState>(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(stage) => send(Event::Stage(stage)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SetStageHand {
+            server_id,
+            channel_id,
+            raised,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage/hand");
+            let body = serde_json::json!({ "raised": raised });
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => reload_stage(state, evt_tx, ctx, server_id, channel_id).await,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SetStageSpeaker {
+            server_id,
+            channel_id,
+            user_id,
+            speak,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage/speakers");
+            let body = StageSpeakerRequest { user_id, speak };
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => reload_stage(state, evt_tx, ctx, server_id, channel_id).await,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::StartStage {
+            server_id,
+            channel_id,
+            topic,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage/start");
+            let body = StageStartRequest { topic };
+            match post_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => reload_stage(state, evt_tx, ctx, server_id, channel_id).await,
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::EndStage {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage/end");
+            match post_json::<_, ()>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &serde_json::Value::Null,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(()) => reload_stage(state, evt_tx, ctx, server_id, channel_id).await,
                 Err(e) => send(Event::Error(e)),
             }
         }
@@ -2034,6 +2175,27 @@ fn rewrite_scheme(url: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 // tiny REST helpers
 // ---------------------------------------------------------------------------
+
+/// Re-fetch the live state of a stage channel after a change and push it to
+/// the UI, so the panel updates even if the WebSocket broadcast is delayed.
+async fn reload_stage(
+    state: &State,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    ctx: &egui::Context,
+    server_id: Uuid,
+    channel_id: Uuid,
+) {
+    let Some(token) = state.token.clone() else {
+        return;
+    };
+    let path = format!("/api/servers/{server_id}/channels/{channel_id}/stage");
+    if let Ok(stage) =
+        get_json::<StageState>(&state.http, &state.base_url, &path, Some(&token)).await
+    {
+        ctx.request_repaint();
+        let _ = evt_tx.send(Event::Stage(stage));
+    }
+}
 
 async fn get_json<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,

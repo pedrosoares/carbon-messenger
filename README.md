@@ -54,6 +54,39 @@ Binaries land in `target/debug/` or `target/release/`:
 - server: `carbonis-server`
 - client: `carbonis-client`
 
+### Windows installer
+
+`scripts/build-windows-installer.ps1` is the repeatable command that produces
+a Windows installer (MSI) for the desktop client from a clean checkout:
+
+```powershell
+./scripts/build-windows-installer.ps1
+```
+
+Run it on Windows with:
+
+- Rust and the MSVC toolchain (rustup plus the Visual Studio Build Tools
+  "Desktop development with C++" workload),
+- .NET SDK 8 or newer — the script installs the WiX v6 toolset and its UI
+  extension (wizard dialogs) with it when they are missing. WiX v7 is
+  avoided because it requires accepting the Open Source Maintenance Fee
+  EULA before it will run.
+
+The script builds the release client with a statically linked C runtime (so
+the installed app starts on machines without the Visual C++ redistributable),
+then compiles `packaging/windows/carbonis.wxs` into
+`target/installer/Carbonis-<version>-<arch>.msi`.
+
+The installer is per-user (no administrator rights needed), creates a
+**Carbonis** Start menu entry and is removed from Settings → Apps; uninstalling
+removes the app and its Start menu entry. The server address is not baked into
+the package: the app asks for it on the sign-in screen and remembers it per
+user, so each install can point at any server.
+
+The installer is **not code signed** (no certificate has been provided), so
+Windows SmartScreen may warn on first run. Sign the MSI with `signtool` once a
+certificate is available.
+
 ## Run
 
 ### Server
@@ -93,6 +126,24 @@ On the sign-in screen, point **Server address** at your server (for example
 `http://localhost:8080`), then register or sign in. The session (server URL +
 token) is stored in the per-user config directory, so restarting the app keeps
 you signed in.
+
+### Linux package (AppImage)
+
+A repeatable command builds an installable Linux package of the client:
+
+```sh
+scripts/package-linux.sh
+```
+
+It produces `dist/Carbonis-<arch>.AppImage` (for example
+`dist/Carbonis-x86_64.AppImage`). The package carries the Carbonis name and
+menu icon, and the client inside it is the same app: on the sign-in screen you
+set which server it connects to with **Server address**.
+
+Requirements: a Rust toolchain and `curl` to build it. The packaging tools
+(`linuxdeploy`, `appimagetool`) are downloaded on first run and cached in
+`target/package-tools`, so re-runs are fast. No FUSE is needed to build the
+package; running the AppImage on a desktop uses the usual AppImage runtime.
 
 ## Self-hosted deployment
 
@@ -402,6 +453,10 @@ The client is a native Windows app (the gallery example this is based on sets
 on Windows from this environment; the `carbonis-ui` path in `client/Cargo.toml`
 would also need to point at a Windows-accessible checkout. The server is
 platform-independent Rust and should build on Windows unchanged.
+
+To package the client as a Windows installer (MSI with Start menu entry and
+uninstall), run `./scripts/build-windows-installer.ps1` — see
+[Windows installer](#windows-installer) above.
 
 ## Security model
 

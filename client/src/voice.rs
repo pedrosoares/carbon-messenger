@@ -69,7 +69,10 @@ pub struct VoiceState {
 /// Commands from the UI to the voice task.
 pub enum VoiceCommand {
     /// Connect to a voice channel with a token the server issued after
-    /// checking join permission.
+    /// checking join permission. `can_publish` comes from the server's token
+    /// response: when false (a stage audience member) the microphone is not
+    /// published at all, because the media server would reject the publish
+    /// and fail the whole connection.
     Join {
         url: String,
         token: String,
@@ -77,6 +80,7 @@ pub enum VoiceCommand {
         channel_id: uuid::Uuid,
         /// Whether microphone noise suppression should be applied.
         noise_suppression: bool,
+        can_publish: bool,
     },
     Leave,
     SetMuted(bool),
@@ -178,6 +182,7 @@ impl VoiceManager {
         display_name: String,
         channel_id: uuid::Uuid,
         noise_suppression: bool,
+        can_publish: bool,
     ) {
         let _ = self.tx.send(VoiceCommand::Join {
             url,
@@ -185,6 +190,7 @@ impl VoiceManager {
             display_name,
             channel_id,
             noise_suppression,
+            can_publish,
         });
     }
 
@@ -252,6 +258,66 @@ fn frame_samples(sample_rate: u32) -> usize {
     (sample_rate / 100) as usize
 }
 
+/// Connect to the media server with a freshly issued token and wire the new
+/// session into the shared state.
+///
+/// Shared by the first join and a rejoin: when a member's role in a stage
+/// channel changes (invited on stage, or moved back to the audience), the UI
+/// asks for a new token and rejoins, so the media server enforces the new
+/// publish permission. Re-applying the mute/deafen flags keeps the user's
+/// choice across the reconnect.
+#[allow(clippy::too_many_arguments)]
+async fn do_join(
+    session: &mut Option<Session>,
+    muted: bool,
+    deafened: bool,
+    ptt: PttState,
+    noise_suppression: bool,
+    can_publish: bool,
+    state: &Arc<Mutex<VoiceState>>,
+    ctx: &egui::Context,
+    url: &str,
+    token: &str,
+    display_name: &str,
+    channel_id: uuid::Uuid,
+) {
+    {
+        let mut s = state.lock().unwrap();
+        s.status = VoiceStatus::Connecting;
+        s.error = None;
+    }
+    ctx.request_repaint();
+    match connect(url, token, display_name, noise_suppression, can_publish).await {
+        Ok(sess) => {
+            *session = Some(sess);
+            {
+                let mut s = state.lock().unwrap();
+                s.status = VoiceStatus::Connected;
+                s.channel_id = Some(channel_id);
+                s.muted = muted;
+                s.deafened = deafened;
+                s.noise_suppression = noise_suppression;
+            }
+            ctx.request_repaint();
+            // Re-apply the user's flags to the fresh room.
+            if let Some(sess) = session.as_mut() {
+                apply_mute(sess, muted, ptt);
+                apply_deafen(&sess.room, deafened);
+                refresh_participants(sess, state);
+                ctx.request_repaint();
+            }
+        }
+        Err(err) => {
+            let mut s = state.lock().unwrap();
+            s.status = VoiceStatus::Disconnected;
+            s.channel_id = None;
+            s.participants.clear();
+            s.error = Some(format!("Could not connect: {err}"));
+        }
+    }
+    ctx.request_repaint();
+}
+
 async fn run(
     rx: &mut mpsc::UnboundedReceiver<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
@@ -281,42 +347,26 @@ async fn run(
                         display_name,
                         channel_id,
                         noise_suppression: ns,
+                        can_publish,
                     } => {
-                        {
-                            let mut s = state.lock().unwrap();
-                            s.status = VoiceStatus::Connecting;
-                            s.error = None;
-                        }
-                        ctx.request_repaint();
-                        match connect(&url, &token, &display_name, ns).await {
-                            Ok(sess) => {
-                                session = Some(sess);
-                                {
-                                    let mut s = state.lock().unwrap();
-                                    s.status = VoiceStatus::Connected;
-                                    s.channel_id = Some(channel_id);
-                                    s.muted = muted;
-                                    s.deafened = deafened;
-                                    s.noise_suppression = ns;
-                                }
-                                ctx.request_repaint();
-                                // Re-apply the user's flags to the fresh room.
-                                if let Some(sess) = session.as_mut() {
-                                    apply_mute(sess, muted, *ptt_rx.borrow());
-                                    apply_deafen(&sess.room, deafened);
-                                    refresh_participants(sess, &state);
-                                    ctx.request_repaint();
-                                }
-                            }
-                            Err(err) => {
-                                let mut s = state.lock().unwrap();
-                                s.status = VoiceStatus::Disconnected;
-                                s.channel_id = None;
-                                s.participants.clear();
-                                s.error = Some(format!("Could not connect: {err}"));
-                            }
-                        }
-                        ctx.request_repaint();
+                        // Copy the PTT state out first: the borrow guard must
+                        // not live across the await below.
+                        let ptt = *ptt_rx.borrow();
+                        do_join(
+                            &mut session,
+                            muted,
+                            deafened,
+                            ptt,
+                            ns,
+                            can_publish,
+                            &state,
+                            &ctx,
+                            &url,
+                            &token,
+                            &display_name,
+                            channel_id,
+                        )
+                        .await;
                     }
                     VoiceCommand::Leave => {}
                     VoiceCommand::SetMuted(m) => muted = m,
@@ -404,11 +454,39 @@ async fn run(
                                 sess.ns_flag.store(ns, Ordering::Relaxed);
                                 state.lock().unwrap().noise_suppression = ns;
                             }
-                            VoiceCommand::Join { .. } => {
-                                // Already in a channel; joining another one
-                                // leaves first.
+                            VoiceCommand::Join {
+                                url,
+                                token,
+                                display_name,
+                                channel_id,
+                                noise_suppression: ns,
+                                can_publish,
+                            } => {
+                                // Rejoin (e.g. moved between speaker and
+                                // audience in a stage channel): leave the old
+                                // room, then connect with the fresh token the
+                                // server just issued, so the media server
+                                // enforces the new publish permission.
                                 let _ = sess.room.close().await;
                                 session = None;
+                                // Copy the PTT state out first: the borrow
+                                // guard must not live across the await below.
+                                let ptt = *ptt_rx.borrow();
+                                do_join(
+                                    &mut session,
+                                    muted,
+                                    deafened,
+                                    ptt,
+                                    ns,
+                                    can_publish,
+                                    &state,
+                                    &ctx,
+                                    &url,
+                                    &token,
+                                    &display_name,
+                                    channel_id,
+                                )
+                                .await;
                             }
                         }
                         ctx.request_repaint();
@@ -424,7 +502,8 @@ async fn run(
     }
 }
 
-/// Connects to the media server and publishes the microphone.
+/// Connects to the media server, publishing the microphone only when the
+/// token allows it.
 ///
 /// The display name travels in the token's `name` claim, which the media
 /// server applies at join; no metadata update is needed (and the token does
@@ -434,11 +513,18 @@ async fn run(
 /// WebRTC source, so noise suppression is applied to the user's audio before
 /// it is sent. If the client-side pipeline cannot start, the platform audio
 /// device is used instead: audio still works, but noise suppression does not.
+///
+/// `can_publish` is the server's verdict on whether this member may send
+/// audio (ticket #11): a stage audience member holds a listen-only token,
+/// and publishing the microphone with it would make the media server reject
+/// the publish and fail the entire connection. Such members connect without
+/// publishing anything and simply listen.
 async fn connect(
     url: &str,
     token: &str,
     _display_name: &str,
     noise_suppression: bool,
+    can_publish: bool,
 ) -> Result<Session, String> {
     let ns_flag = Arc::new(AtomicBool::new(noise_suppression));
 
@@ -449,28 +535,34 @@ async fn connect(
     // this alive does not compete with the client-side capture.
     let audio = PlatformAudio::new().map_err(|e| format!("audio device: {e}"))?;
 
-    // The client-side capture pipeline is preferred: it is the only way to get
-    // noise suppression on desktop, where the platform audio processing is a
-    // no-op. Fall back to the platform audio device if it cannot start.
-    let (mic, capture) = match start_capture(noise_suppression, ns_flag.clone()) {
-        Ok((mic, capture)) => (mic, Some(capture)),
-        Err(err) => {
-            tracing::warn!(%err, "client-side microphone capture unavailable; using the platform audio device");
-            (
-                LocalAudioTrack::create_audio_track("mic", audio.rtc_source()),
-                None,
-            )
-        }
-    };
-
     let mut options = RoomOptions::default();
-    // The media server only detects active speakers on tracks marked as a
-    // microphone; without the source nobody is ever shown as speaking.
-    let publish = TrackPublishOptions {
-        source: TrackSource::Microphone,
-        ..Default::default()
-    };
-    options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
+    // A listen-only member publishes nothing: the media server would reject
+    // the publish and fail the whole connection.
+    let mut capture = None;
+    if can_publish {
+        // The client-side capture pipeline is preferred: it is the only way to
+        // get noise suppression on desktop, where the platform audio
+        // processing is a no-op. Fall back to the platform audio device if it
+        // cannot start.
+        let (mic, cap) = match start_capture(noise_suppression, ns_flag.clone()) {
+            Ok((mic, cap)) => (mic, Some(cap)),
+            Err(err) => {
+                tracing::warn!(%err, "client-side microphone capture unavailable; using the platform audio device");
+                (
+                    LocalAudioTrack::create_audio_track("mic", audio.rtc_source()),
+                    None,
+                )
+            }
+        };
+        // The media server only detects active speakers on tracks marked as a
+        // microphone; without the source nobody is ever shown as speaking.
+        let publish = TrackPublishOptions {
+            source: TrackSource::Microphone,
+            ..Default::default()
+        };
+        options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
+        capture = cap;
+    }
 
     let (room, events) = Room::connect(url, token, options)
         .await
