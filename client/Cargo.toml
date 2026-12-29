@@ -31,6 +31,7 @@ webrtc-sys = "0.4.2"
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 cpal = "0.18.2"
+global-hotkey = "0.11.0"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

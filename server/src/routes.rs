@@ -14,15 +14,16 @@ use carbonis_protocol::{
     Conversation, ConversationMember, ConversationMessage, ConversationMessagesResponse,
     CreateChannelRequest, CreateEventRequest, CreateGroupRequest, CreateRoleRequest,
     CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
-    OverrideState, Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
-    SendMessageRequest, Server, ServerDetail, SetChannelOverridesRequest, SetInterestRequest,
-    SetMemberRolesRequest, StartDmRequest, TimeoutMemberRequest, UpdateEventRequest,
-    UpdateRoleRequest, User, VoiceTokenResponse,
+    ModerationAction, ModerationRequest, OverrideState, Permissions, Reaction, RegisterRequest,
+    ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server, ServerDetail,
+    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, StartDmRequest,
+    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, User, VoiceTokenResponse,
 };
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::{
+    audit,
     auth::{self, now_ms, AuthUser},
     error::{AppError, Result},
     permissions::{self, Action},
@@ -119,6 +120,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ws", get(ws::ws_handler))
         .with_state(state.clone())
         .merge(crate::announcements::router(state.clone()))
+        .merge(crate::audit::router(state.clone()))
         .merge(crate::forum::router(state.clone()))
         .merge(crate::threads::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
@@ -1729,6 +1731,8 @@ async fn timeout_member(
         )));
     }
 
+    let reason = audit::clean_reason(body.reason)?;
+
     // The target must be a member of the server.
     sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
@@ -1738,6 +1742,7 @@ async fn timeout_member(
         .ok_or(AppError::NotFound)?;
 
     let now = now_ms();
+    let mut tx = state.db.begin().await?;
     let expires_at = now + body.duration_secs * 1000;
     sqlx::query(
         "INSERT INTO member_timeouts (server_id, user_id, expires_at, actor_id, created_at)
@@ -1752,8 +1757,18 @@ async fn timeout_member(
     .bind(expires_at)
     .bind(user.id.to_string())
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    audit::record(
+        &mut tx,
+        server_id,
+        ModerationAction::Timeout,
+        user.id,
+        target_id,
+        reason.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
 
     // Tell everyone the member is muted until `expires_at`.
     let member_ids = permissions::member_ids(&state, server_id).await;
@@ -1785,16 +1800,35 @@ async fn remove_timeout(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, target_id)): Path<(String, String)>,
+    body: Option<Json<ModerationRequest>>,
 ) -> Result<StatusCode> {
     let server_id = parse_uuid(&id)?;
     let target_id = parse_uuid(&target_id)?;
     permissions::require_can_timeout(&state, user.id, server_id, target_id).await?;
+    let reason = audit::clean_reason(body.and_then(|Json(b)| b.reason))?;
 
-    sqlx::query("DELETE FROM member_timeouts WHERE server_id = ? AND user_id = ?")
-        .bind(server_id.to_string())
-        .bind(target_id.to_string())
-        .execute(&state.db)
+    // Only ending a running timeout is an action to log.
+    let mut tx = state.db.begin().await?;
+    let result = sqlx::query(
+        "DELETE FROM member_timeouts WHERE server_id = ? AND user_id = ? AND expires_at > ?",
+    )
+    .bind(server_id.to_string())
+    .bind(target_id.to_string())
+    .bind(now_ms())
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() > 0 {
+        audit::record(
+            &mut tx,
+            server_id,
+            ModerationAction::TimeoutRemoval,
+            user.id,
+            target_id,
+            reason.as_deref(),
+        )
         .await?;
+    }
+    tx.commit().await?;
 
     // Tell everyone the member is no longer muted.
     let member_ids = permissions::member_ids(&state, server_id).await;
@@ -1851,10 +1885,12 @@ async fn ban_member(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, target_id)): Path<(String, String)>,
+    body: Option<Json<ModerationRequest>>,
 ) -> Result<StatusCode> {
     let server_id = parse_uuid(&id)?;
     let target_id = parse_uuid(&target_id)?;
     permissions::require_can_ban(&state, user.id, server_id, target_id).await?;
+    let reason = audit::clean_reason(body.and_then(|Json(b)| b.reason))?;
 
     // The target must be a member of the server.
     sqlx::query("SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?")
@@ -1865,6 +1901,7 @@ async fn ban_member(
         .ok_or(AppError::NotFound)?;
 
     let now = now_ms();
+    let mut tx = state.db.begin().await?;
     sqlx::query(
         "INSERT INTO server_bans (server_id, user_id, actor_id, created_at)
          VALUES (?, ?, ?, ?)
@@ -1876,20 +1913,31 @@ async fn ban_member(
     .bind(target_id.to_string())
     .bind(user.id.to_string())
     .bind(now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     // Remove the membership and role assignments: the member is gone at once.
     sqlx::query("DELETE FROM member_roles WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
         .bind(target_id.to_string())
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM server_members WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
         .bind(target_id.to_string())
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+
+    audit::record(
+        &mut tx,
+        server_id,
+        ModerationAction::Ban,
+        user.id,
+        target_id,
+        reason.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
 
     // Stop the banned user's live connections: their sockets stop receiving
     // server events at once.
@@ -1917,19 +1965,32 @@ async fn unban_member(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, target_id)): Path<(String, String)>,
+    body: Option<Json<ModerationRequest>>,
 ) -> Result<StatusCode> {
     let server_id = parse_uuid(&id)?;
     let target_id = parse_uuid(&target_id)?;
     permissions::require_ban_permission(&state, user.id, server_id).await?;
+    let reason = audit::clean_reason(body.and_then(|Json(b)| b.reason))?;
 
+    let mut tx = state.db.begin().await?;
     let result = sqlx::query("DELETE FROM server_bans WHERE server_id = ? AND user_id = ?")
         .bind(server_id.to_string())
         .bind(target_id.to_string())
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
+    audit::record(
+        &mut tx,
+        server_id,
+        ModerationAction::Unban,
+        user.id,
+        target_id,
+        reason.as_deref(),
+    )
+    .await?;
+    tx.commit().await?;
 
     // Tell the members the ban was lifted.
     let member_ids = permissions::member_ids(&state, server_id).await;

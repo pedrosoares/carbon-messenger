@@ -18,10 +18,14 @@ pub struct Session {
     /// Kept client-side so it works with any media backend. Defaults to on.
     #[serde(default = "default_noise_suppression")]
     pub noise_suppression: bool,
-}
-
-fn default_noise_suppression() -> bool {
-    true
+    /// Push-to-talk mode: the microphone is only sent while the bound key is
+    /// held. `#[serde(default)]` keeps older session files loadable.
+    #[serde(default)]
+    pub voice_ptt_enabled: bool,
+    /// The push-to-talk key as a hotkey string, e.g. `control+KeyB`. Empty
+    /// means no key is bound yet.
+    #[serde(default)]
+    pub voice_ptt_key: String,
 }
 
 impl Session {
@@ -60,8 +64,14 @@ impl Session {
             token: None,
             user: None,
             noise_suppression: default_noise_suppression(),
+            voice_ptt_enabled: false,
+            voice_ptt_key: String::new(),
         }
     }
+}
+
+fn default_noise_suppression() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -86,6 +96,8 @@ mod tests {
                 token: Some("t".to_string()),
                 user: None,
                 noise_suppression: enabled,
+                voice_ptt_enabled: false,
+                voice_ptt_key: String::new(),
             };
             let json = serde_json::to_string(&session).unwrap();
             let loaded: Session = serde_json::from_str(&json).unwrap();

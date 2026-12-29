@@ -5,13 +5,13 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, Channel, ChannelFollow, ChannelKind, ChannelOverride,
-    Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite, InvokeCommandRequest,
-    Member, Message, OverrideState, Permissions, ReplyReference, Role, ScheduledEvent, SearchHit,
-    SearchPlace, Server, ServerDetail, ServerEvent, SlashCommand, Thread, UpdateEventRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen, WelcomeSuggestion,
-    CHANNEL_PERMISSION_BITS, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE,
-    PERMISSION_BITS,
+    invite_code_from_input, Attachment, AuditLogEntry, Channel, ChannelFollow, ChannelKind,
+    ChannelOverride, Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite,
+    InvokeCommandRequest, Member, Message, ModerationAction, OverrideState, Permissions,
+    ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
+    ServerEvent, SlashCommand, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
+    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -22,8 +22,9 @@ use uuid::Uuid;
 
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
+use crate::ptt::{self, PttHotkeys};
 use crate::slash;
-use crate::voice::{VoiceManager, VoiceStatus};
+use crate::voice::{PttControl, VoiceManager, VoiceStatus};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -461,10 +462,34 @@ pub struct App {
     timeout_target: Option<Uuid>,
     /// The duration picked in the timeout dialog, in seconds.
     timeout_duration_secs: i64,
+    /// The member whose timeout is about to be ended early.
+    end_timeout_target: Option<Uuid>,
+    /// The reason typed in either timeout dialog, for the audit log.
+    moderation_reason: String,
+
+    // moderation: audit log
+    /// The loaded entries of the current server's audit log, newest first.
+    audit_entries: Vec<AuditLogEntry>,
+    /// Whether the server has entries older than those loaded.
+    audit_has_more: bool,
 
     // status
     ws_connected: bool,
     toasts: Toasts<()>,
+
+    // push-to-talk (ticket #26)
+    /// The push-to-talk state shared with the voice task and the global-hotkey
+    /// listener.
+    ptt: PttControl,
+    /// The system-wide hotkey registration, when the platform allows it.
+    ptt_hotkeys: Option<PttHotkeys>,
+    /// Why the global hotkey could not be registered, shown in the voice
+    /// settings dialog.
+    ptt_error: Option<String>,
+    /// The voice settings dialog is open.
+    voice_settings_open: bool,
+    /// The dialog is waiting for the next key press to bind.
+    ptt_capturing: bool,
 }
 
 impl App {
@@ -477,7 +502,39 @@ impl App {
 
         let session = Session::load();
         let server_url = session.server_url.clone();
-        let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone());
+
+        // Push-to-talk (ticket #26): restore the stored mode and key, then
+        // register the key system-wide so it works while the app is not
+        // focused. On Wayland the registration fails; the UI says so.
+        let ptt = PttControl::new();
+        ptt.set_enabled(session.voice_ptt_enabled);
+        let mut ptt_hotkeys = None;
+        let mut ptt_error = None;
+        match PttHotkeys::new() {
+            Ok(mut hotkeys) => {
+                ptt::spawn_event_loop(ptt.clone(), hotkeys.current_id());
+                if !session.voice_ptt_key.is_empty() {
+                    match session
+                        .voice_ptt_key
+                        .parse::<global_hotkey::hotkey::HotKey>()
+                    {
+                        Ok(hotkey) => {
+                            if let Err(e) = hotkeys.set_key(hotkey) {
+                                ptt_error = Some(e);
+                            }
+                        }
+                        Err(_) => {
+                            ptt_error =
+                                Some("The stored push-to-talk key is not valid.".to_string());
+                        }
+                    }
+                }
+                ptt_hotkeys = Some(hotkeys);
+            }
+            Err(e) => ptt_error = Some(e),
+        }
+
+        let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone(), ptt.clone());
         // Show the persisted noise suppression choice before the first join.
         voice.init_noise_suppression(session.noise_suppression);
         let (net, evt_rx) = net::spawn(cc.egui_ctx.clone(), session.clone(), handle);
@@ -571,8 +628,17 @@ impl App {
             confirm_delete_role: None,
             timeout_target: None,
             timeout_duration_secs: DEFAULT_TIMEOUT_SECS,
+            end_timeout_target: None,
+            moderation_reason: String::new(),
+            audit_entries: Vec::new(),
+            audit_has_more: false,
             ws_connected: false,
             toasts: Toasts::default(),
+            ptt,
+            ptt_hotkeys,
+            ptt_error,
+            voice_settings_open: false,
+            ptt_capturing: false,
         }
     }
 
@@ -644,6 +710,24 @@ impl App {
                         }
                     }
                 }
+            }
+            Event::AuditLog {
+                server_id,
+                before,
+                page,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) != Some(server_id) {
+                    return; // stale
+                }
+                match before {
+                    None => self.audit_entries = page.entries,
+                    // Only extend the list the page was asked for.
+                    Some(before) if self.audit_entries.last().map(|e| e.id) == Some(before) => {
+                        self.audit_entries.extend(page.entries);
+                    }
+                    Some(_) => return,
+                }
+                self.audit_has_more = page.has_more;
             }
             // The stored overrides of the channel whose settings are open
             // (ticket #43): build or refresh the editor.
@@ -756,8 +840,14 @@ impl App {
                     .join(url, token, name, channel_id, self.session.noise_suppression);
             }
             // A file upload finished: show it as a pending attachment in the
-            // composer, and fetch a preview if it is an image.
-            Event::AttachmentUploaded(attachment) => {
+            // composer, and fetch a preview if it is an image. The upload may
+            // have finished after the user switched channels; a file picked in
+            // one channel must never ride into another channel's composer, so
+            // only accept the result for the channel it was uploaded to.
+            Event::AttachmentUploaded(channel_id, attachment) => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale: the user left the channel while it uploaded
+                }
                 self.pending_attachments.push(attachment.clone());
                 if self.is_image(&attachment) {
                     self.net
@@ -897,6 +987,19 @@ impl App {
     }
 
     fn handle_live(&mut self, event: ServerEvent) {
+        // A moderation action adds to the audit log: refresh it when shown.
+        if let ServerEvent::MemberTimedOut { server_id, .. }
+        | ServerEvent::MemberTimeoutRemoved { server_id, .. }
+        | ServerEvent::MemberBanned { server_id, .. }
+        | ServerEvent::MemberUnbanned { server_id, .. } = &event
+        {
+            if self.view == MainView::Settings
+                && self.current_server.as_ref().map(|s| s.id) == Some(*server_id)
+                && self.can_view_audit_log()
+            {
+                self.load_audit_log(None);
+            }
+        }
         match event {
             ServerEvent::MessageCreated {
                 server_id,
@@ -1611,6 +1714,213 @@ impl App {
         if ui.small_button("Disconnect").clicked() {
             self.voice.leave();
         }
+
+        // Push-to-talk hint (ticket #26): tell the user the key is live while
+        // the mode is on, so they know the microphone is gated by the key.
+        if self.ptt.state().enabled {
+            let key_label = if self.session.voice_ptt_key.is_empty() {
+                "no key bound".to_string()
+            } else {
+                ptt::format_hotkey(&self.session.voice_ptt_key)
+            };
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Push-to-talk: hold {key_label} to talk"))
+                    .small()
+                    .weak(),
+            );
+        }
+    }
+
+    /// Handles push-to-talk input (ticket #26).
+    ///
+    /// Two jobs:
+    /// - While the voice settings dialog is capturing a key, bind the next key
+    ///   press to it.
+    /// - When the system does not allow global hotkeys (Wayland), fall back to
+    ///   watching the app's own key events, so push-to-talk still works while
+    ///   the window is focused.
+    fn handle_ptt_input(&mut self, ctx: &egui::Context) {
+        // Collect this frame's key events once.
+        let events: Vec<egui::Event> = ctx.input(|i| i.events.clone());
+
+        if self.ptt_capturing {
+            for event in &events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if *key == egui::Key::Escape {
+                        // Escape cancels the capture.
+                        self.ptt_capturing = false;
+                        return;
+                    }
+                    if ptt::is_modifier_key(*key) {
+                        // A bare modifier cannot be the key; wait for a real
+                        // key press (its modifiers are picked up below).
+                        continue;
+                    }
+                    let Some(code) = ptt::egui_key_to_code(*key) else {
+                        self.toasts
+                            .add(Toast::new("That key cannot be used for push-to-talk."));
+                        continue;
+                    };
+                    let hotkey =
+                        global_hotkey::hotkey::HotKey::new(ptt::egui_modifiers(*modifiers), code);
+                    // Register system-wide when the platform allows it.
+                    let mut registered = true;
+                    if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
+                        match hotkeys.set_key(hotkey) {
+                            Ok(()) => self.ptt_error = None,
+                            Err(e) => {
+                                self.ptt_error = Some(e);
+                                registered = false;
+                            }
+                        }
+                    }
+                    if registered {
+                        self.session.voice_ptt_key = hotkey.to_string();
+                        self.session.save();
+                    }
+                    self.ptt_capturing = false;
+                    return;
+                }
+            }
+            return;
+        }
+
+        // Fallback for platforms without global hotkeys (Wayland): watch the
+        // app's own key events while push-to-talk is on.
+        if self.ptt_hotkeys.is_some() || !self.ptt.state().enabled {
+            return;
+        }
+        let Ok(bound) = self
+            .session
+            .voice_ptt_key
+            .parse::<global_hotkey::hotkey::HotKey>()
+        else {
+            return;
+        };
+        for event in &events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+            {
+                let physical = physical_key.unwrap_or(*key);
+                if ptt::egui_key_to_code(physical) == Some(bound.key)
+                    && ptt::egui_modifiers(*modifiers).unwrap_or_default() == bound.mods
+                {
+                    self.ptt.set_pressed(*pressed);
+                }
+            }
+        }
+    }
+
+    /// The voice settings dialog (ticket #26): push-to-talk mode and its key.
+    fn ui_voice_settings(&mut self, ui: &mut Ui) {
+        let mut open = self.voice_settings_open;
+        let mut set_enabled = None;
+        let mut start_capture = false;
+        let mut clear_key = false;
+        let answer = Dialog::new(&mut open, "Voice settings")
+            .action("Done", ())
+            .show_with(ui, |ui| {
+                ui.add_space(4.0);
+
+                // Push-to-talk mode toggle.
+                let mut enabled = self.session.voice_ptt_enabled;
+                if ui
+                    .add(Checkbox::new(
+                        &mut enabled,
+                        "Push-to-talk (send my microphone only while the key is held)",
+                    ))
+                    .changed()
+                {
+                    set_enabled = Some(enabled);
+                }
+
+                ui.add_space(8.0);
+
+                // The bound key.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Push-to-talk key:").strong());
+                    let key_label = if self.session.voice_ptt_key.is_empty() {
+                        "Not set".to_string()
+                    } else {
+                        ptt::format_hotkey(&self.session.voice_ptt_key)
+                    };
+                    ui.label(RichText::new(key_label).monospace());
+                    let capture_label = if self.ptt_capturing {
+                        "Press a key… (Esc cancels)"
+                    } else {
+                        "Change key"
+                    };
+                    if ui.add(Button::tonal(capture_label)).clicked() {
+                        start_capture = true;
+                    }
+                    if !self.session.voice_ptt_key.is_empty()
+                        && ui
+                            .add(Button::text("Clear"))
+                            .on_hover_text("Remove the push-to-talk key")
+                            .clicked()
+                    {
+                        clear_key = true;
+                    }
+                });
+
+                // Platform note: global hotkeys may not be available under
+                // some Wayland compositors. Say so where that is the case.
+                if self.ptt_hotkeys.is_none() {
+                    ui.add_space(8.0);
+                    let note = if ptt::is_wayland() {
+                        "This session runs under Wayland, which does not allow global hotkeys. \
+                         Push-to-talk only works while the Carbonis window is focused."
+                    } else {
+                        "The system does not allow global hotkeys here, so push-to-talk only \
+                         works while the Carbonis window is focused."
+                    };
+                    ui.colored_label(Color32::from_rgb(0xF2, 0xB8, 0xB5), note);
+                } else if let Some(err) = &self.ptt_error {
+                    ui.add_space(8.0);
+                    ui.colored_label(Color32::from_rgb(0xF2, 0xB8, 0xB5), err);
+                }
+            });
+        if answer.is_some() || !open {
+            self.voice_settings_open = false;
+            self.ptt_capturing = false;
+        }
+
+        if let Some(enabled) = set_enabled {
+            self.session.voice_ptt_enabled = enabled;
+            self.session.save();
+            self.ptt.set_enabled(enabled);
+            // With no key bound, turning the mode on would mute the
+            // microphone forever; say so.
+            if enabled && self.session.voice_ptt_key.is_empty() {
+                self.toasts.add(Toast::new(
+                    "Set a push-to-talk key below, or your microphone stays muted.",
+                ));
+            }
+        }
+        if start_capture {
+            self.ptt_capturing = true;
+        }
+        if clear_key {
+            self.session.voice_ptt_key.clear();
+            self.session.save();
+            if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
+                hotkeys.clear();
+            }
+        }
     }
 
     /// The noise suppression toggle. It is applied to the user's microphone
@@ -1736,6 +2046,19 @@ impl App {
     /// keeps the 403s the server returns out of the interface.
     fn can_manage_server(&self) -> bool {
         self.my_permissions().implies(Permissions::MANAGE_SERVER)
+    }
+
+    fn can_view_audit_log(&self) -> bool {
+        self.my_permissions().implies(Permissions::VIEW_AUDIT_LOG)
+    }
+
+    fn load_audit_log(&self, before: Option<i64>) {
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadAuditLog {
+                server_id: server.id,
+                before,
+            });
+        }
     }
 
     /// Whether the caller may time out `member`.
@@ -1972,6 +2295,11 @@ impl App {
             } else {
                 String::new()
             };
+        }
+        self.audit_entries.clear();
+        self.audit_has_more = false;
+        if self.can_view_audit_log() {
+            self.load_audit_log(None);
         }
     }
 
@@ -2322,6 +2650,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.handle_ptt_input(ui.ctx());
 
         // When a timeout expires while the app sits idle, repaint at that
         // moment so the notices and the member list marker clear without any
@@ -2659,10 +2988,12 @@ impl App {
                     }
                 }
 
-                // Server settings (verification level). Only shown when the caller
-                // holds MANAGE_SERVER, so the screen never offers an action the
-                // server would refuse.
-                if self.current_server.is_some() && self.can_manage_server() {
+                // Server settings (verification level and audit log). Only shown
+                // when the caller may use one of them, so the screen never offers
+                // something the server would refuse.
+                if self.current_server.is_some()
+                    && (self.can_manage_server() || self.can_view_audit_log())
+                {
                     ui.add_space(12.0);
                     ui.separator();
                     ui.add_space(6.0);
@@ -2686,8 +3017,16 @@ impl App {
                 avatar_circle(ui, &user.username, 28.0, BRAND, BRAND_ON);
                 ui.label(RichText::new(&user.username).strong());
             }
-            // Push the sign-out button to the right edge.
-            ui.add_space((ui.available_width() - 40.0).max(0.0));
+            // Push the buttons to the right edge.
+            ui.add_space((ui.available_width() - 80.0).max(0.0));
+            // Voice settings (ticket #26): push-to-talk mode and its key.
+            if ui
+                .add(IconButton::new(icon::SETTINGS, "Voice settings"))
+                .on_hover_text("Voice settings")
+                .clicked()
+            {
+                self.voice_settings_open = true;
+            }
             if ui.add(IconButton::new(icon::LOGOUT, "Sign out")).clicked() {
                 self.net.send(Command::Logout);
             }
@@ -2822,15 +3161,9 @@ impl App {
 
         // Apply the moderation action chosen above.
         if let Some((user_id, timed_out)) = action {
+            self.moderation_reason.clear();
             if timed_out {
-                self.net.send(Command::RemoveTimeout {
-                    server_id: self
-                        .current_server
-                        .as_ref()
-                        .map(|s| s.id)
-                        .unwrap_or_default(),
-                    user_id,
-                });
+                self.end_timeout_target = Some(user_id);
             } else {
                 self.timeout_target = Some(user_id);
                 self.timeout_duration_secs = DEFAULT_TIMEOUT_SECS;
@@ -4108,17 +4441,18 @@ impl App {
 
     // -- server settings --------------------------------------------------
 
-    /// The server-settings screen: the verification level new members must
-    /// meet before they may post. Only the owner (or a member holding
-    /// MANAGE_SERVER) may change it, and the screen gates that so the 403 the
-    /// server returns stays out of the interface.
+    /// The server-settings screen: the verification level (owner or
+    /// MANAGE_SERVER) and the audit log (View Audit Log). Each section is
+    /// gated so the 403 the server returns stays out of the interface.
     fn ui_server_settings(&mut self, ui: &mut Ui) {
         let Some(server) = self.current_server.clone() else {
             self.back_to_chat();
             return;
         };
-        // The caller may have lost MANAGE_SERVER through a live change.
-        if !self.can_manage_server() {
+        // The caller may have lost their permissions through a live change.
+        let can_manage = self.can_manage_server();
+        let can_audit = self.can_view_audit_log();
+        if !can_manage && !can_audit {
             self.back_to_chat();
             return;
         }
@@ -4136,11 +4470,21 @@ impl App {
         ui.add_space(6.0);
 
         scroll_area(ui.ctx()).show(ui, |ui| {
-            self.ui_verification_settings(ui, &server);
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(6.0);
-            self.ui_welcome_settings(ui, &server);
+            if can_manage {
+                self.ui_verification_settings(ui, &server);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(6.0);
+                self.ui_welcome_settings(ui, &server);
+            }
+            if can_audit {
+                if can_manage {
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                self.ui_audit_log(ui);
+            }
         });
     }
 
@@ -4225,6 +4569,46 @@ impl App {
                     duration_secs,
                 });
                 self.toasts.add(Toast::new("Verification level updated."));
+            }
+        }
+    }
+
+    /// The moderation actions taken on the server, newest first.
+    fn ui_audit_log(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Audit log").heading().size(16.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Refresh")).clicked() {
+                self.load_audit_log(None);
+            }
+        });
+        if self.audit_entries.is_empty() {
+            ui.label(RichText::new("No moderation actions recorded.").weak());
+        }
+        for entry in &self.audit_entries {
+            ui.add_space(6.0);
+            let action = match entry.action {
+                ModerationAction::Timeout => "timed out",
+                ModerationAction::TimeoutRemoval => "ended the timeout of",
+                ModerationAction::Ban => "banned",
+                ModerationAction::Unban => "unbanned",
+            };
+            let line = format!("{} {action} {}", entry.actor_name, entry.target_name);
+            ui.add(egui::Label::new(RichText::new(line)).wrap());
+            ui.label(
+                RichText::new(format_local_time(entry.created_at))
+                    .small()
+                    .weak(),
+            );
+            if let Some(reason) = &entry.reason {
+                let reason = RichText::new(format!("Reason: {reason}")).small();
+                ui.add(egui::Label::new(reason).wrap());
+            }
+        }
+        if self.audit_has_more {
+            ui.add_space(6.0);
+            if ui.add(Button::text("Load older entries")).clicked() {
+                self.load_audit_log(self.audit_entries.last().map(|e| e.id));
             }
         }
     }
@@ -4662,6 +5046,11 @@ impl App {
     fn ui_dialogs(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
 
+        // Voice settings (ticket #26): push-to-talk mode and its key.
+        if self.voice_settings_open {
+            self.ui_voice_settings(ui);
+        }
+
         // The welcome screen of a server just joined.
         if let Some(screen) = self.welcome.clone().filter(|w| w.show) {
             let name = self
@@ -4797,6 +5186,8 @@ impl App {
                             .small()
                             .weak(),
                     );
+                    ui.add_space(8.0);
+                    reason_field(ui, &mut self.moderation_reason);
                 });
             // Only close on an answer: `chosen` is `None` on every frame the
             // dialog is simply still open.
@@ -4808,11 +5199,40 @@ impl App {
                         server_id: server.id,
                         user_id: target,
                         duration_secs: self.timeout_duration_secs,
+                        reason: typed_reason(&self.moderation_reason),
                     });
                 }
                 self.timeout_target = None;
             } else if !open {
                 self.timeout_target = None;
+            }
+        }
+
+        // Ending a timeout early.
+        if let Some(target) = self.end_timeout_target {
+            let name = self
+                .members
+                .iter()
+                .find(|m| m.user_id == target)
+                .map(|m| m.username.clone())
+                .unwrap_or_else(|| "this member".into());
+            let mut open = true;
+            let chosen = Dialog::new(&mut open, format!("End the timeout of {name}"))
+                .message("They can post, react and speak again at once.")
+                .action("End timeout", ())
+                .cancel("Never mind")
+                .show_with(ui, |ui| reason_field(ui, &mut self.moderation_reason));
+            if chosen.is_some() {
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::RemoveTimeout {
+                        server_id: server.id,
+                        user_id: target,
+                        reason: typed_reason(&self.moderation_reason),
+                    });
+                }
+                self.end_timeout_target = None;
+            } else if !open {
+                self.end_timeout_target = None;
             }
         }
 
@@ -5547,6 +5967,16 @@ fn initials(name: &str) -> String {
         out.push('?');
     }
     out
+}
+
+/// The optional reason field of the moderation dialogs.
+fn reason_field(ui: &mut Ui, reason: &mut String) {
+    ui.add(TextField::new(reason, "Reason").hint("optional, shown in the audit log"));
+}
+
+/// The reason as sent to the server: none when the field was left blank.
+fn typed_reason(reason: &str) -> Option<String> {
+    Some(reason.trim().to_string()).filter(|r| !r.is_empty())
 }
 
 /// Format a duration in seconds the way the timeout dialog shows it.
