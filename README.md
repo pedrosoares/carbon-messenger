@@ -125,6 +125,24 @@ On the sign-in screen, point **Server address** at your server (for example
 token) is stored in the per-user config directory, so restarting the app keeps
 you signed in.
 
+### Linux package (AppImage)
+
+A repeatable command builds an installable Linux package of the client:
+
+```sh
+scripts/package-linux.sh
+```
+
+It produces `dist/Carbonis-<arch>.AppImage` (for example
+`dist/Carbonis-x86_64.AppImage`). The package carries the Carbonis name and
+menu icon, and the client inside it is the same app: on the sign-in screen you
+set which server it connects to with **Server address**.
+
+Requirements: a Rust toolchain and `curl` to build it. The packaging tools
+(`linuxdeploy`, `appimagetool`) are downloaded on first run and cached in
+`target/package-tools`, so re-runs are fast. No FUSE is needed to build the
+package; running the AppImage on a desktop uses the usual AppImage runtime.
+
 ## Self-hosted deployment
 
 The server, its SQLite database and the uploaded files run as containers on

@@ -7,6 +7,6 @@ uploads/
 # deployment secrets and local backups
 .env
 backups/
-
 # WiX toolset local extension cache
 .wix/
+dist/
