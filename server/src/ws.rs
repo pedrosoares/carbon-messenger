@@ -17,27 +17,27 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use uuid::Uuid;
 
-use crate::state::AppState;
+use crate::{activities, state::AppState};
 
-use carbonis_protocol::ServerEvent;
+use carbonis_protocol::{ClientEvent, ServerEvent};
 
 #[derive(serde::Deserialize)]
 pub struct WsQuery {
     pub token: Option<String>,
 }
 
-/// Authenticate the token from the query string. Returns the user id.
+/// Authenticate the token from the query string. Returns the user id and
+/// display name.
 ///
 /// Accepts session tokens and bot tokens alike: a bot's live connection is
 /// authenticated exactly like a user's, and every event it receives is still
 /// gated by the membership checks made when the event was produced.
-async fn authenticate(state: &AppState, token: Option<&str>) -> Option<Uuid> {
+async fn authenticate(state: &AppState, token: Option<&str>) -> Option<(Uuid, String)> {
     let token = token?;
     crate::auth::lookup_user_by_token(state, token)
         .await
         .ok()
         .flatten()
-        .map(|(id, _)| id)
 }
 
 pub async fn ws_handler(
@@ -45,8 +45,8 @@ pub async fn ws_handler(
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let user_id = match authenticate(&state, query.token.as_deref()).await {
-        Some(id) => id,
+    let (user_id, username) = match authenticate(&state, query.token.as_deref()).await {
+        Some(pair) => pair,
         None => {
             return (
                 StatusCode::UNAUTHORIZED,
@@ -57,10 +57,10 @@ pub async fn ws_handler(
                 .into_response()
         }
     };
-    ws.on_upgrade(move |socket| handle_socket(state, socket, user_id))
+    ws.on_upgrade(move |socket| handle_socket(state, socket, user_id, username))
 }
 
-async fn handle_socket(state: AppState, socket: WebSocket, user_id: Uuid) {
+async fn handle_socket(state: AppState, socket: WebSocket, user_id: Uuid, username: String) {
     let mut rx = state.hub.register(user_id).await;
 
     // Tell the client it is live; it may now rely on catch-up + events.
@@ -86,8 +86,14 @@ async fn handle_socket(state: AppState, socket: WebSocket, user_id: Uuid) {
             }
             msg = stream.next() => {
                 match msg {
-                    // Client-to-server messages are not used in this ticket;
-                    // any frame (including close) just keeps us reading.
+                    // The socket is push-only apart from the Activity relay
+                    // (ticket #17): a text frame carrying a `ClientEvent`
+                    // drives join/leave/message. Anything else is ignored.
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(event) = serde_json::from_str::<ClientEvent>(&text) {
+                            activities::handle_client_event(&state, user_id, &username, event).await;
+                        }
+                    }
                     Some(Ok(_)) => {}
                     // Closed or errored: the client is gone.
                     Some(Err(_)) | None => break,

@@ -11,6 +11,7 @@ pub mod error;
 pub mod events;
 pub mod forum;
 pub mod github;
+pub mod onboarding;
 pub mod permissions;
 pub mod routes;
 pub mod search;
@@ -23,5 +24,7 @@ pub mod voice;
 pub mod webhooks;
 pub mod welcome;
 pub mod ws;
+
+pub mod activities;
 
 pub use state::{open_db, AppState, Hub, SharedHub};

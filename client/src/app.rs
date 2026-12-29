@@ -5,11 +5,13 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, AuditLogEntry, Channel, ChannelFollow, ChannelKind,
-    ChannelOverride, Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite,
-    InvokeCommandRequest, Member, Message, ModerationAction, OverrideState, Permissions,
-    ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
-    ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    invite_code_from_input, Activity, Attachment, AuditLogEntry, Channel, ChannelFollow,
+    ChannelKind, ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
+    CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, ForumPost,
+    Invite, InvokeCommandRequest, Member, Message, ModerationAction, OnboardingAnswer,
+    OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, ReplyReference, Role,
+    RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail, ServerEvent,
+    SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
     VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
     INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
@@ -20,6 +22,7 @@ use carbonis_ui::{
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
 
+use crate::activity_window::{ActivityWindow, ActivityWindowEvent, WindowCommand};
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
@@ -86,10 +89,14 @@ enum MainView {
     Chat,
     Roles,
     Events,
+    Onboarding,
     Search,
     Settings,
     /// The per-channel permission overrides of one channel (ticket #43).
     ChannelOverrides,
+    /// The Activities (embedded games and apps) that can be run in the
+    /// current channel, and those already running in it (ticket #17).
+    Activities,
 }
 
 /// The role being edited in the role-management screen.
@@ -280,6 +287,36 @@ fn split_local_time(ms: i64) -> (String, String) {
     }
 }
 
+/// One option being edited in the question dialog: a label and the role it
+/// grants. A `None` role means the option is not finished yet.
+struct OptionEditor {
+    label: String,
+    role_id: Option<Uuid>,
+}
+
+/// The onboarding question being created in the question dialog.
+///
+/// Each option pairs a label with the role it grants. Only roles without
+/// management or moderation permissions may be picked; the server refuses the
+/// rest, and the dialog only offers the grantable ones.
+struct OnboardingQuestionEditor {
+    prompt: String,
+    options: Vec<OptionEditor>,
+}
+
+impl OnboardingQuestionEditor {
+    /// Start creating a question with one empty option.
+    fn new_question() -> Self {
+        Self {
+            prompt: String::new(),
+            options: vec![OptionEditor {
+                label: String::new(),
+                role_id: None,
+            }],
+        }
+    }
+}
+
 /// The answer to "which slash commands can I run here?".
 type CommandList = Result<Vec<SlashCommand>, String>;
 
@@ -406,6 +443,21 @@ pub struct App {
     /// (message id, title).
     new_thread: Option<(i64, String)>,
 
+    // activities (ticket #17)
+    /// The Activities registered on the server, offered in the channel's
+    /// activity picker.
+    activities: Vec<Activity>,
+    /// The Activities currently running in the current channel, with their
+    /// participants.
+    running_activities: Vec<RunningActivity>,
+    /// The Activity window currently open, if any. Dropping it closes the
+    /// window; the UI also sends [`Command::LeaveActivity`] so the server
+    /// drops the participant.
+    activity_window: Option<ActivityWindow>,
+    /// Events coming from the Activity window's webview (messages the web app
+    /// sent, and the window closing).
+    activity_out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ActivityWindowEvent>>,
+
     // role management
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
@@ -434,6 +486,20 @@ pub struct App {
     event_editor: Option<EventEditor>,
     /// The event awaiting confirmation before cancellation.
     confirm_delete_event: Option<Uuid>,
+
+    // member onboarding
+    /// The current server's onboarding: its questions and whether the caller
+    /// has completed them.
+    onboarding: Option<OnboardingStatus>,
+    /// The answers picked so far, question id to option id.
+    onboarding_answers: std::collections::HashMap<Uuid, Uuid>,
+    /// The question open in the create dialog.
+    onboarding_editor: Option<OnboardingQuestionEditor>,
+    /// The question awaiting confirmation before deletion.
+    confirm_delete_question: Option<Uuid>,
+    /// Whether the welcome screen (the onboarding dialog for new members) is
+    /// open.
+    show_welcome: bool,
 
     // dialogs
     show_add: bool,
@@ -613,6 +679,10 @@ impl App {
             thread_messages: Vec::new(),
             thread_input: String::new(),
             new_thread: None,
+            activities: Vec::new(),
+            running_activities: Vec::new(),
+            activity_window: None,
+            activity_out_rx: None,
             view: MainView::Chat,
             role_editor: None,
             channel_overrides_editor: None,
@@ -623,6 +693,11 @@ impl App {
             events: Vec::new(),
             event_editor: None,
             confirm_delete_event: None,
+            onboarding: None,
+            onboarding_answers: std::collections::HashMap::new(),
+            onboarding_editor: None,
+            confirm_delete_question: None,
+            show_welcome: false,
             show_add: false,
             show_create_server: false,
             create_server_name: String::new(),
@@ -786,6 +861,24 @@ impl App {
                             self.event_editor = None;
                         }
                     }
+                }
+            }
+            Event::Onboarding { server_id, status } => {
+                let in_current = self.current_server.as_ref().map(|s| s.id) == Some(server_id);
+                if !in_current {
+                    return; // stale: the user switched servers
+                }
+                self.onboarding = Some(status.clone());
+                // A new member who has not been through onboarding yet sees
+                // the welcome screen right away. The owner sets the questions
+                // up and is not a new member, so they are not prompted.
+                let is_owner = self
+                    .current_server
+                    .as_ref()
+                    .map(|s| self.user.as_ref().map(|u| u.id) == Some(s.owner_id))
+                    .unwrap_or(false);
+                if !status.completed && !status.questions.is_empty() && !is_owner {
+                    self.show_welcome = true;
                 }
             }
             Event::Posts { channel_id, posts } => {
@@ -1020,6 +1113,18 @@ impl App {
             Event::InviteCreated(invite) => {
                 self.invite = Some(invite);
                 self.show_invite = true;
+            }
+            Event::Activities(activities) => {
+                self.activities = activities;
+            }
+            Event::RunningActivities {
+                channel_id,
+                activities,
+            } => {
+                // Only apply if this is still the open channel.
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    self.running_activities = activities;
+                }
             }
             Event::LoggedOut => {
                 self.reset_to_auth();
@@ -1371,6 +1476,13 @@ impl App {
                     &event.name,
                 )));
             }
+            // The onboarding questions changed: reload them so the list stays
+            // in step without a manual refresh.
+            ServerEvent::OnboardingUpdated { server_id } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.net.send(Command::LoadOnboarding { server_id });
+                }
+            }
             // The stage state changed on the server (ticket #11). Update the
             // panel if this stage is the one open.
             ServerEvent::StageState {
@@ -1405,6 +1517,192 @@ impl App {
             ServerEvent::CommandInvoked { .. }
             | ServerEvent::MessageDeleted { .. }
             | ServerEvent::Ready => {}
+            // An Activity started in a channel, or its participant list
+            // changed (ticket #17). Keep the channel's running-activities
+            // list and the open window in sync.
+            ServerEvent::ActivityStarted {
+                channel_id,
+                activity,
+                participants,
+                ..
+            } => {
+                // If the open window is this Activity, refresh its
+                // participant list.
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity.id {
+                        window.send(WindowCommand::SetParticipants(participants.clone()));
+                    }
+                }
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    match self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity.id)
+                    {
+                        Some(running) => running.participants = participants,
+                        None => self.running_activities.push(RunningActivity {
+                            activity,
+                            participants,
+                        }),
+                    }
+                }
+            }
+            // A member joined an Activity that was already running (ticket
+            // #17).
+            ServerEvent::ActivityJoined {
+                channel_id,
+                activity_id,
+                participants,
+                ..
+            } => {
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity_id {
+                        window.send(WindowCommand::SetParticipants(participants.clone()));
+                    }
+                }
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    if let Some(running) = self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity_id)
+                    {
+                        running.participants = participants;
+                    }
+                }
+            }
+            // A member left an Activity (ticket #17).
+            ServerEvent::ActivityLeft {
+                channel_id,
+                activity_id,
+                user_id,
+                ..
+            } => {
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    if let Some(running) = self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity_id)
+                    {
+                        running.participants.retain(|p| p.user_id != user_id);
+                    }
+                }
+            }
+            // A message relayed between Activity participants (ticket #17).
+            // Forward it into the open window if it belongs to it.
+            ServerEvent::ActivityMessage {
+                channel_id,
+                activity_id,
+                from,
+                payload,
+                ..
+            } => {
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity_id {
+                        window.send(WindowCommand::RelayMessage {
+                            from: from.username,
+                            payload,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // -- activities (ticket #17) -----------------------------------------
+
+    /// Open the companion window for an Activity and join it. The first
+    /// member to join starts the Activity; later members join it. The server
+    /// checks that the caller may view the channel before adding them as a
+    /// participant (NFR-2).
+    fn start_activity(&mut self, activity: &Activity) {
+        let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
+            return;
+        };
+        // Close any window already open for another Activity.
+        self.close_activity_window();
+
+        let username = self
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_else(|| "you".to_string());
+        // The participants we know of: the running list for this Activity, or
+        // none. The server confirms with ActivityStarted/Joined.
+        let participants: Vec<carbonis_protocol::ActivityParticipant> = self
+            .running_activities
+            .iter()
+            .find(|r| r.activity.id == activity.id)
+            .map(|r| r.participants.clone())
+            .unwrap_or_default();
+
+        // Resolve the Activity URL: the example activity is served by the
+        // server at a relative path, so resolve it against the base URL.
+        let url = resolve_activity_url(&self.session.server_url, &activity.url);
+
+        let (window, out_rx) = ActivityWindow::open(
+            channel_id,
+            activity.id,
+            format!("{} — Carbonis", activity.name),
+            url,
+            username,
+            participants,
+        );
+        self.activity_window = Some(window);
+        self.activity_out_rx = Some(out_rx);
+
+        // Ask the server to add us as a participant.
+        self.net.send(Command::JoinActivity {
+            channel_id,
+            activity_id: activity.id,
+        });
+    }
+
+    /// Close the open Activity window and leave the Activity on the server.
+    fn close_activity_window(&mut self) {
+        if let Some(window) = self.activity_window.take() {
+            let channel_id = window.channel_id;
+            let activity_id = window.activity_id;
+            // Dropping the window asks the window thread to exit.
+            drop(window);
+            self.activity_out_rx = None;
+            // Tell the server to drop us as a participant.
+            self.net.send(Command::LeaveActivity {
+                channel_id,
+                activity_id,
+            });
+        }
+    }
+
+    /// Drain events from the Activity window's webview: messages the web app
+    /// sent are relayed to the other participants, and a closed window leaves
+    /// the Activity.
+    fn drain_activity_window(&mut self) {
+        let mut closed = false;
+        if let Some(rx) = &mut self.activity_out_rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    ActivityWindowEvent::Message(payload) => {
+                        if let (Some(window), Some(channel)) =
+                            (&self.activity_window, &self.current_channel)
+                        {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) {
+                                self.net.send(Command::SendActivityMessage {
+                                    channel_id: channel.id,
+                                    activity_id: window.activity_id,
+                                    payload: value,
+                                });
+                            }
+                        }
+                    }
+                    ActivityWindowEvent::Closed => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if closed {
+            self.close_activity_window();
         }
     }
 
@@ -1431,8 +1729,18 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        // Onboarding belongs to the server just opened too; drop the previous
+        // server's state and load the new one.
+        self.onboarding = None;
+        self.onboarding_answers.clear();
+        self.onboarding_editor = None;
+        self.confirm_delete_question = None;
+        self.show_welcome = false;
         if let Some(server) = &self.current_server {
             self.net.send(Command::LoadEvents {
+                server_id: server.id,
+            });
+            self.net.send(Command::LoadOnboarding {
                 server_id: server.id,
             });
             self.net.send(Command::LoadWelcome {
@@ -1475,6 +1783,10 @@ impl App {
             return; // stale: the user moved to another server meanwhile
         }
         self.channels = detail.channels;
+        // Keep the member list and roles in step too: onboarding grants a
+        // role and the member list must show it right away (ticket #32).
+        self.members = detail.members;
+        self.roles = sort_roles(detail.roles);
         let lost = self
             .current_channel
             .as_ref()
@@ -1749,6 +2061,13 @@ impl App {
         }
         self.load_posts();
         self.load_threads();
+        // Activities running in this channel, and the catalog of Activities
+        // that can be started here (ticket #17).
+        self.running_activities.clear();
+        self.net.send(Command::ListActivities);
+        self.net.send(Command::ListChannelActivities {
+            channel_id: channel.id,
+        });
     }
 
     /// Ask the server for a voice access token and connect to the media
@@ -2376,6 +2695,11 @@ impl App {
         self.events.clear();
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.onboarding = None;
+        self.onboarding_answers.clear();
+        self.onboarding_editor = None;
+        self.confirm_delete_question = None;
+        self.show_welcome = false;
         self.welcome = None;
         self.welcome_editor = None;
         self.follow_target_channels.clear();
@@ -2704,9 +3028,34 @@ impl App {
         }
     }
 
+    /// Open the onboarding screen.
+    fn open_onboarding(&mut self) {
+        self.view = MainView::Onboarding;
+        self.onboarding_editor = None;
+        self.confirm_delete_question = None;
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadOnboarding {
+                server_id: server.id,
+            });
+        }
+    }
+
     /// Open the message-search screen.
     fn open_search(&mut self) {
         self.view = MainView::Search;
+    }
+
+    /// Open the Activities screen for the current channel (ticket #17). It
+    /// shows the catalogue of Activities and those already running here.
+    fn open_activities(&mut self) {
+        self.view = MainView::Activities;
+        // Refresh the catalogue and the running list for this channel.
+        self.net.send(Command::ListActivities);
+        if let Some(channel) = &self.current_channel {
+            self.net.send(Command::ListChannelActivities {
+                channel_id: channel.id,
+            });
+        }
     }
 
     fn back_to_chat(&mut self) {
@@ -2715,6 +3064,8 @@ impl App {
         self.confirm_delete_role = None;
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.onboarding_editor = None;
+        self.confirm_delete_question = None;
         self.channel_overrides_editor = None;
     }
 
@@ -3029,7 +3380,16 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_activity_window();
         self.handle_ptt_input(ui.ctx());
+
+        // While an Activity window is open, keep polling its event channel so
+        // messages the web app sends are relayed promptly. The window thread
+        // wakes on its own ~30 ms cadence; match it here.
+        if self.activity_window.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
 
         // When a timeout expires while the app sits idle, repaint at that
         // moment so the notices and the member list marker clear without any
@@ -3180,9 +3540,11 @@ impl App {
                     MainView::Chat => self.ui_messages(ui),
                     MainView::Roles => self.ui_roles(ui),
                     MainView::Events => self.ui_events(ui),
+                    MainView::Onboarding => self.ui_onboarding(ui),
                     MainView::Search => self.ui_search(ui),
                     MainView::Settings => self.ui_server_settings(ui),
                     MainView::ChannelOverrides => self.ui_channel_overrides(ui),
+                    MainView::Activities => self.ui_activities(ui),
                 }
             }
             self.ui_dialogs(ui);
@@ -3383,6 +3745,36 @@ impl App {
                     let selected = self.view == MainView::Events;
                     if ui.add(Button::tonal("Events").full_width()).clicked() {
                         self.open_events();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Activities (embedded games and apps) for the current channel.
+                // Every member may see and join them; the server checks that the
+                // caller may view the channel before adding them as a
+                // participant (NFR-2).
+                if self.current_channel.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Activities;
+                    if ui.add(Button::tonal("Activities").full_width()).clicked() {
+                        self.open_activities();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Member onboarding. Every member may answer the questions; the
+                // screen itself gates the owner-only management controls.
+                if self.current_server.is_some() {
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Onboarding;
+                    if ui.add(Button::tonal("Onboarding").full_width()).clicked() {
+                        self.open_onboarding();
                     }
                     if selected {
                         ui.label(RichText::new("open").small().weak());
@@ -5239,6 +5631,179 @@ impl App {
         }
     }
 
+    /// The onboarding screen: the server's welcome questions. Members answer
+    /// them to receive roles; the owner (or anyone with MANAGE_ROLES) can also
+    /// manage the questions here.
+    fn ui_onboarding(&mut self, ui: &mut Ui) {
+        let Some(server) = self.current_server.clone() else {
+            self.back_to_chat();
+            return;
+        };
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Onboarding").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!("{} — welcome questions", server.name))
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        let can_manage = self.can_manage_roles();
+        // Snapshot what the UI reads so the answer form can borrow `self` mutably.
+        let status = self.onboarding.clone();
+
+        let mut action: Option<OnboardingAction> = None;
+
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            let Some(status) = &status else {
+                ui.label(RichText::new("Loading onboarding…").weak());
+                return;
+            };
+
+            if can_manage {
+                if ui.add(Button::filled("New question")).clicked() {
+                    action = Some(OnboardingAction::CreateQuestion);
+                }
+                ui.add_space(8.0);
+            }
+
+            if status.questions.is_empty() {
+                ui.label(RichText::new("No onboarding questions yet.").weak());
+            } else {
+                for question in &status.questions {
+                    self.ui_onboarding_question_card(ui, question, can_manage, &mut action);
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                if status.completed {
+                    ui.label(RichText::new("You have completed onboarding. Thank you!").strong());
+                } else {
+                    ui.label(RichText::new("Answer the questions to get your roles:").strong());
+                    self.ui_onboarding_answers(ui, &status.questions);
+                    ui.add_space(12.0);
+                    let all_answered = status
+                        .questions
+                        .iter()
+                        .all(|q| self.onboarding_answers.contains_key(&q.id));
+                    let button = Button::filled("Complete onboarding");
+                    if ui.add_enabled(all_answered, button).clicked() {
+                        let answers: Vec<OnboardingAnswer> = status
+                            .questions
+                            .iter()
+                            .map(|q| OnboardingAnswer {
+                                question_id: q.id,
+                                option_id: self.onboarding_answers[&q.id],
+                            })
+                            .collect();
+                        action = Some(OnboardingAction::Complete(answers));
+                    }
+                }
+            }
+        });
+
+        if let Some(action) = action {
+            self.apply_onboarding_action(&server, action);
+        }
+    }
+
+    /// Render the answer form: one row of option buttons per question. Picking
+    /// an option records it in `onboarding_answers`.
+    fn ui_onboarding_answers(&mut self, ui: &mut Ui, questions: &[OnboardingQuestion]) {
+        for question in questions {
+            ui.add_space(8.0);
+            ui.label(RichText::new(&question.prompt).strong());
+            ui.horizontal_wrapped(|ui| {
+                for option in &question.options {
+                    let selected = self.onboarding_answers.get(&question.id) == Some(&option.id);
+                    let label = if selected {
+                        format!("✓ {}", option.label)
+                    } else {
+                        option.label.clone()
+                    };
+                    let button = if selected {
+                        Button::filled(label)
+                    } else {
+                        Button::tonal(label)
+                    };
+                    if ui.add(button).clicked() {
+                        self.onboarding_answers.insert(question.id, option.id);
+                    }
+                }
+            });
+        }
+    }
+
+    /// One onboarding question card: the prompt and its options with the role
+    /// each grants, plus a delete button when the caller may manage questions.
+    fn ui_onboarding_question_card(
+        &mut self,
+        ui: &mut Ui,
+        question: &OnboardingQuestion,
+        can_manage: bool,
+        action: &mut Option<OnboardingAction>,
+    ) {
+        let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+        egui::Frame::default()
+            .fill(colors.surface)
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&question.prompt).strong());
+                    if can_manage {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(IconButton::new(icon::DELETE, "Delete question"))
+                                .clicked()
+                            {
+                                *action = Some(OnboardingAction::AskDeleteQuestion(question.id));
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                for option in &question.options {
+                    let role_name = self
+                        .roles
+                        .iter()
+                        .find(|r| r.id == option.role_id)
+                        .map(|r| r.name.as_str())
+                        .unwrap_or("unknown role");
+                    ui.label(RichText::new(format!("• {} → {}", option.label, role_name)).small());
+                }
+            });
+        ui.add_space(6.0);
+    }
+
+    /// Turn a UI action into the matching server command.
+    fn apply_onboarding_action(&mut self, server: &Server, action: OnboardingAction) {
+        match action {
+            OnboardingAction::CreateQuestion => {
+                self.onboarding_editor = Some(OnboardingQuestionEditor::new_question());
+            }
+            OnboardingAction::AskDeleteQuestion(question_id) => {
+                self.confirm_delete_question = Some(question_id);
+            }
+            OnboardingAction::Complete(answers) => {
+                self.net.send(Command::CompleteOnboarding {
+                    server_id: server.id,
+                    request: CompleteOnboardingRequest { answers },
+                });
+            }
+        }
+    }
+
     /// One event card: what it is, when it starts, where, who is going, and
     /// the management buttons when the caller may manage events.
     fn ui_event_card(
@@ -5267,17 +5832,20 @@ impl App {
                         if !event.description.is_empty() {
                             ui.add(egui::Label::new(RichText::new(&event.description)).wrap());
                         }
-                        // Where: the channel it points at, or the free-text place.
-                        let where_text = match event.channel_id {
-                            Some(cid) => channels
+                        // Where: the channel it points at, the free-text
+                        // place, or both when each is set.
+                        let channel_text = event.channel_id.and_then(|cid| {
+                            channels
                                 .iter()
                                 .find(|c| c.id == cid)
                                 .map(|c| format!("#{}", c.name))
-                                .unwrap_or_else(|| "a channel".to_string()),
-                            None => event
-                                .place
-                                .clone()
-                                .unwrap_or_else(|| "somewhere".to_string()),
+                        });
+                        let place_text = event.place.clone().filter(|p| !p.is_empty());
+                        let where_text = match (channel_text, place_text) {
+                            (Some(channel), Some(place)) => format!("{channel} at {place}"),
+                            (Some(channel), None) => channel,
+                            (None, Some(place)) => place,
+                            (None, None) => "somewhere".to_string(),
                         };
                         ui.label(RichText::new(format!("Where: {where_text}")).small().weak());
                         ui.label(
@@ -5347,12 +5915,7 @@ impl App {
                     return;
                 };
                 let description = editor.description.trim().to_string();
-                let place = editor.place.trim();
-                let place = if place.is_empty() {
-                    None
-                } else {
-                    Some(place.to_string())
-                };
+                let place = editor.place.trim().to_string();
                 match editor.id {
                     Some(event_id) => {
                         // An absent `channel_id` means "keep", so clearing the
@@ -5364,7 +5927,9 @@ impl App {
                             starts_at: Some(starts_at),
                             channel_id: editor.channel_id,
                             clear_channel,
-                            place,
+                            // An empty string clears the place; an absent
+                            // `place` keeps the current one.
+                            place: Some(place),
                         };
                         self.net.send(Command::UpdateEvent {
                             server_id: server.id,
@@ -5378,7 +5943,7 @@ impl App {
                             description,
                             starts_at,
                             channel_id: editor.channel_id,
-                            place,
+                            place: if place.is_empty() { None } else { Some(place) },
                         };
                         self.net.send(Command::CreateEvent {
                             server_id: server.id,
@@ -5399,6 +5964,140 @@ impl App {
                 });
             }
         }
+    }
+
+    // -- activities (ticket #17) ------------------------------------------
+
+    /// The Activities screen for the current channel: the Activities already
+    /// running here, and the catalogue of Activities that can be started. An
+    /// Activity is a web app run in a sandboxed companion window; the server
+    /// checks that the caller may view the channel before adding them as a
+    /// participant (NFR-2).
+    fn ui_activities(&mut self, ui: &mut Ui) {
+        let Some(channel) = self.current_channel.clone() else {
+            self.back_to_chat();
+            return;
+        };
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Activities").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!("#{} — embedded games and apps", channel.name))
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Snapshot what the UI reads so the buttons can borrow `self` mutably.
+        let running = self.running_activities.clone();
+        let catalogue = self.activities.clone();
+        let open_activity_id = self.activity_window.as_ref().map(|w| w.activity_id);
+
+        let mut action: Option<ActivityAction> = None;
+
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            // Activities already running in this channel.
+            ui.label(RichText::new("Running now").strong());
+            ui.add_space(4.0);
+            if running.is_empty() {
+                ui.label(RichText::new("Nothing is running in this channel yet.").weak());
+            }
+            for running_activity in &running {
+                let is_open = open_activity_id == Some(running_activity.activity.id);
+                self.ui_running_activity_card(ui, running_activity, is_open, &mut action);
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // The catalogue of Activities that can be started here.
+            ui.label(RichText::new("Available").strong());
+            ui.add_space(4.0);
+            if catalogue.is_empty() {
+                ui.label(RichText::new("No Activities are registered yet.").weak());
+            }
+            for activity in &catalogue {
+                self.ui_activity_card(ui, activity, &mut action);
+            }
+        });
+
+        if let Some(action) = action {
+            match action {
+                ActivityAction::Start(activity) => self.start_activity(&activity),
+            }
+        }
+    }
+
+    /// One card for an Activity already running in the channel: its name, who
+    /// is taking part, and a button to open (or re-open) its window.
+    fn ui_running_activity_card(
+        &mut self,
+        ui: &mut Ui,
+        running_activity: &RunningActivity,
+        is_open: bool,
+        action: &mut Option<ActivityAction>,
+    ) {
+        let activity = running_activity.activity.clone();
+        let participants = running_activity.participants.clone();
+        let names: Vec<String> = participants.iter().map(|p| p.username.clone()).collect();
+
+        Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&activity.name).strong());
+                    if !activity.description.is_empty() {
+                        ui.label(RichText::new(&activity.description).small().weak());
+                    }
+                    let who = if names.is_empty() {
+                        "no one yet".to_string()
+                    } else {
+                        names.join(", ")
+                    };
+                    ui.label(RichText::new(format!("Taking part: {who}")).small());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if is_open { "Open" } else { "Join" };
+                    if ui.add(Button::filled(label)).clicked() {
+                        *action = Some(ActivityAction::Start(activity.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// One card for a catalogue Activity: its name, description and a button
+    /// to start it in the channel.
+    fn ui_activity_card(
+        &mut self,
+        ui: &mut Ui,
+        activity: &Activity,
+        action: &mut Option<ActivityAction>,
+    ) {
+        Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&activity.name).strong());
+                    if !activity.description.is_empty() {
+                        ui.label(RichText::new(&activity.description).small().weak());
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::filled("Start")).clicked() {
+                        *action = Some(ActivityAction::Start(activity.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
     }
 
     // -- message search ---------------------------------------------------
@@ -6188,6 +6887,210 @@ impl App {
             }
         }
 
+        // The welcome screen: a new member who has not completed onboarding yet
+        // sees the questions right away and can answer them here.
+        if self.show_welcome {
+            let title = match &self.current_server {
+                Some(s) => format!("Welcome to {}!", s.name),
+                None => "Welcome!".to_string(),
+            };
+            let mut open = true;
+            let mut submit = false;
+            let status = self.onboarding.clone();
+            let questions: Vec<OnboardingQuestion> = status
+                .as_ref()
+                .map(|s| s.questions.clone())
+                .unwrap_or_default();
+            let all_answered = !questions.is_empty()
+                && questions
+                    .iter()
+                    .all(|q| self.onboarding_answers.contains_key(&q.id));
+            let chosen = Dialog::new(&mut open, title)
+                .message("Answer a few questions to get your roles and unlock channels.")
+                .action("Complete onboarding", ())
+                .cancel("Later")
+                .show_with(ui, |ui| {
+                    if questions.is_empty() {
+                        ui.label(RichText::new("No questions yet.").weak());
+                        return;
+                    }
+                    scroll_area(ui.ctx()).max_height(320.0).show(ui, |ui| {
+                        self.ui_onboarding_answers(ui, &questions);
+                    });
+                    ui.add_space(8.0);
+                    if !all_answered {
+                        ui.label(
+                            RichText::new("Answer every question to continue.")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                });
+            // The action button only makes sense once every question is
+            // answered; re-check here because the dialog cannot disable it.
+            // `show_with` returns the answer only in the frame the button is
+            // clicked, so submission happens on the click, not automatically.
+            if chosen.is_some() && all_answered {
+                submit = true;
+            }
+            self.show_welcome = open;
+            if submit {
+                if let Some(server) = &self.current_server {
+                    let answers: Vec<OnboardingAnswer> = questions
+                        .iter()
+                        .map(|q| OnboardingAnswer {
+                            question_id: q.id,
+                            option_id: self.onboarding_answers[&q.id],
+                        })
+                        .collect();
+                    self.net.send(Command::CompleteOnboarding {
+                        server_id: server.id,
+                        request: CompleteOnboardingRequest { answers },
+                    });
+                }
+            }
+        }
+
+        // Create an onboarding question. Each option pairs a label with the
+        // role it grants; only roles without management or moderation
+        // permissions may be picked.
+        let roles_for_editor = self.roles.clone();
+        let mut save_clicked = false;
+        let mut editor_open = false;
+        if let Some(editor) = self.onboarding_editor.as_mut() {
+            let grantable: Vec<Role> = roles_for_editor
+                .iter()
+                .filter(|r| !r.managed && !role_is_privileged(r.permissions))
+                .cloned()
+                .collect();
+            let mut open = true;
+            let mut remove_idx: Option<usize> = None;
+            let mut add_option = false;
+            let chosen = Dialog::new(&mut open, "New question")
+                .action("Save", ())
+                .cancel("Cancel")
+                .show_with(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_width(300.0);
+                        ui.add(
+                            TextField::new(&mut editor.prompt, "Question")
+                                .hint("Which game do you play?"),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("OPTIONS").small().weak());
+                    ui.add_space(2.0);
+                    for j in 0..editor.options.len() {
+                        // The label field wants the whole row, so the role
+                        // menu gets its own row: side by side, the field's
+                        // infinite desired width would squeeze the menu to
+                        // zero and make it unclickable.
+                        ui.horizontal(|ui| {
+                            ui.set_width(300.0);
+                            ui.add(
+                                TextField::new(&mut editor.options[j].label, "Option")
+                                    .hint("Valorant"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.set_width(300.0);
+                            // The remove button goes first so the menu gets
+                            // the space that is left of it.
+                            if ui
+                                .add(IconButton::new(icon::DELETE, "Remove option"))
+                                .clicked()
+                            {
+                                remove_idx = Some(j);
+                            }
+                            let mut select = Select::new(&mut editor.options[j].role_id, "Role");
+                            for role in &grantable {
+                                select = select.option(Some(role.id), role.name.clone());
+                            }
+                            ui.add(select);
+                        });
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(4.0);
+                    if ui.add(Button::text("Add option")).clicked() {
+                        add_option = true;
+                    }
+                });
+            editor_open = open;
+            save_clicked = chosen.is_some();
+            if add_option {
+                editor.options.push(OptionEditor {
+                    label: String::new(),
+                    role_id: None,
+                });
+            }
+            if let Some(j) = remove_idx {
+                if j < editor.options.len() {
+                    editor.options.remove(j);
+                }
+            }
+        }
+        if save_clicked {
+            if let Some(server) = &self.current_server {
+                // The Save button was clicked: take the half-finished editor,
+                // validate it and send the request.
+                if let Some(editor) = self.onboarding_editor.take() {
+                    let prompt = editor.prompt.trim().to_string();
+                    let options: Vec<CreateOnboardingOptionRequest> = editor
+                        .options
+                        .iter()
+                        .filter(|o| !o.label.trim().is_empty() && o.role_id.is_some())
+                        .map(|o| CreateOnboardingOptionRequest {
+                            label: o.label.trim().to_string(),
+                            role_id: o.role_id.unwrap_or_default(),
+                        })
+                        .collect();
+                    if prompt.is_empty() || options.is_empty() {
+                        self.toasts
+                            .add(Toast::new("Enter a question and at least one option."));
+                    } else {
+                        self.net.send(Command::CreateOnboardingQuestion {
+                            server_id: server.id,
+                            request: CreateOnboardingQuestionRequest { prompt, options },
+                        });
+                    }
+                }
+            }
+        } else if !editor_open {
+            // Closed with Cancel or the X: drop the half-finished editor.
+            self.onboarding_editor = None;
+        }
+
+        // Delete an onboarding question. Deleting removes it for everyone, so
+        // it asks first.
+        if let Some(question_id) = self.confirm_delete_question {
+            let prompt = self
+                .onboarding
+                .as_ref()
+                .and_then(|s| s.questions.iter().find(|q| q.id == question_id))
+                .map(|q| q.prompt.clone())
+                .unwrap_or_else(|| "this question".to_string());
+            let mut open = true;
+            let confirmed = Dialog::new(&mut open, "Delete question")
+                .message(format!(
+                    "Delete \"{prompt}\"? It will disappear from every member's onboarding."
+                ))
+                .destructive("Delete question", ())
+                .cancel("Keep")
+                .show(ui)
+                .is_some();
+            if confirmed {
+                self.confirm_delete_question = None;
+                if let Some(server) = &self.current_server {
+                    self.net.send(Command::DeleteOnboardingQuestion {
+                        server_id: server.id,
+                        question_id,
+                    });
+                }
+            } else if !open {
+                self.confirm_delete_question = None;
+            }
+        }
+
         // Toasts float above everything.
         self.toasts.show(ui);
     }
@@ -6199,6 +7102,22 @@ impl App {
 
 fn colors_surface(ui: &Ui) -> Color32 {
     carbonis_ui::current_theme(ui.ctx()).tokens().colors.surface
+}
+
+/// Whether a role carries management or moderation permissions, and so may
+/// not be granted by onboarding. Mirrors the server's `is_privileged` so the
+/// question dialog only offers roles the server would accept.
+fn role_is_privileged(permissions: Permissions) -> bool {
+    const PRIVILEGED: u64 = Permissions::ADMINISTRATOR.bits()
+        | Permissions::MANAGE_SERVER.bits()
+        | Permissions::MANAGE_ROLES.bits()
+        | Permissions::KICK_MEMBERS.bits()
+        | Permissions::BAN_MEMBERS.bits()
+        | Permissions::TIMEOUT_MEMBERS.bits()
+        | Permissions::MANAGE_EVENTS.bits()
+        | Permissions::MANAGE_WEBHOOKS.bits()
+        | Permissions::MANAGE_AUTOMOD.bits();
+    (permissions.bits() & PRIVILEGED) != 0
 }
 
 /// A round server button with the server's initials. Returns true when clicked.
@@ -6327,6 +7246,13 @@ enum RoleAction {
     },
 }
 
+/// What the user asked the Activities screen to do, collected during drawing
+/// and applied afterwards so the UI never borrows `self` twice.
+enum ActivityAction {
+    /// Start (or join) an Activity in the current channel.
+    Start(Activity),
+}
+
 /// What the user asked the events screen to do, collected during drawing and
 /// applied afterwards so the UI never borrows `self` twice.
 enum EventAction {
@@ -6336,6 +7262,17 @@ enum EventAction {
     AskDelete(Uuid),
     /// Mark or unmark the caller's interest in an event.
     ToggleInterest(Uuid, bool),
+}
+
+/// What the user asked the onboarding screen to do, collected during drawing
+/// and applied afterwards so the UI never borrows `self` twice.
+enum OnboardingAction {
+    /// Open the dialog for a new question.
+    CreateQuestion,
+    /// Ask before deleting a question.
+    AskDeleteQuestion(Uuid),
+    /// Answer every question and receive the chosen roles.
+    Complete(Vec<OnboardingAnswer>),
 }
 
 /// The buttons on one row of the role list.
@@ -6601,6 +7538,17 @@ fn quote_excerpt(text: &str) -> String {
 /// True on the frame the Enter key is pressed.
 fn ctx_input_enter(ui: &Ui) -> bool {
     ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+/// Resolve an Activity URL against the server's base URL. The built-in
+/// example activity is served by the server at a relative path, so it is
+/// resolved here; a registered Activity may already have an absolute URL.
+fn resolve_activity_url(base_url: &str, url: &str) -> String {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        url.to_string()
+    } else {
+        format!("{}{}", base_url.trim_end_matches('/'), url)
+    }
 }
 
 #[cfg(test)]
