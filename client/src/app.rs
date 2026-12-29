@@ -389,6 +389,11 @@ pub struct App {
     posting: bool,
     /// A search jump into a forum: the post to open once the list arrives.
     pending_post_message: Option<i64>,
+    /// The replies of the open post, oldest first (ticket #58). The post's
+    /// own text is the first message of the discussion and is shown above.
+    post_replies: Vec<Message>,
+    /// The reply being composed in the open post.
+    post_reply_draft: String,
 
     // threads (ticket #20)
     /// The current channel's threads, newest activity first.
@@ -616,6 +621,8 @@ impl App {
             post_draft: None,
             posting: false,
             pending_post_message: None,
+            post_replies: Vec::new(),
+            post_reply_draft: String::new(),
 
             // threads (ticket #20)
             threads: Vec::new(),
@@ -809,7 +816,10 @@ impl App {
                 }
                 self.posts = posts;
                 if let Some(target) = self.pending_post_message.take() {
-                    self.open_post = self.posts.iter().find(|p| p.message_id == target).cloned();
+                    if let Some(post) = self.posts.iter().find(|p| p.message_id == target).cloned()
+                    {
+                        self.show_post(post);
+                    }
                 }
             }
             Event::PostCreated(post) => {
@@ -822,6 +832,12 @@ impl App {
             Event::PostFailed(msg) => {
                 self.posting = false;
                 self.toasts.add(Toast::new(msg));
+            }
+            // The replies of the post being read, oldest first (ticket #58).
+            Event::PostReplies { post_id, messages } => {
+                if self.open_post.as_ref().map(|p| p.id) == Some(post_id) {
+                    self.post_replies = messages;
+                }
             }
             Event::Threads {
                 channel_id,
@@ -1069,6 +1085,22 @@ impl App {
                     && self.current_channel.as_ref().map(|c| c.id) == Some(post.channel_id)
                 {
                     self.add_post(post);
+                }
+            }
+            // A reply arrives live for everyone reading the post (ticket
+            // #58); it belongs to that post alone.
+            ServerEvent::PostReplyCreated {
+                server_id,
+                channel_id,
+                post_id,
+                message,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                    && self.open_post.as_ref().map(|p| p.id) == Some(post_id)
+                    && !self.post_replies.iter().any(|m| m.id == message.id)
+                {
+                    self.post_replies.push(message);
                 }
             }
             // A new thread appears in the channel's thread list live
@@ -1777,6 +1809,22 @@ impl App {
         self.post_draft = None;
         self.posting = false;
         self.pending_post_message = None;
+        self.post_replies.clear();
+        self.post_reply_draft.clear();
+    }
+
+    /// Open a post for reading and load its replies (ticket #58).
+    fn show_post(&mut self, post: ForumPost) {
+        self.open_post = Some(post.clone());
+        self.post_replies.clear();
+        self.post_reply_draft.clear();
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadPostReplies {
+                server_id: server.id,
+                channel_id: post.channel_id,
+                post_id: post.id,
+            });
+        }
     }
 
     /// Forget the current channel's threads (ticket #20).
@@ -4223,19 +4271,91 @@ impl App {
         };
 
         if let Some(post) = self.open_post.clone() {
-            if ui.add(Button::text("Back to posts")).clicked() {
-                self.open_post = None;
-                return;
-            }
-            scroll_area(ui.ctx())
-                .id_salt(post.id)
-                .auto_shrink([false, false])
+            let post_id = post.id;
+            let opening_id = post.message_id;
+
+            // The reply composer is pinned to the bottom, like the channel and
+            // thread views. The server enforces Post Message and the timeout;
+            // the client only swaps the box for a note when it would be refused.
+            let can_reply = self.my_permissions().implies(Permissions::POST_MESSAGE);
+            let timed_out = self.my_timeout_until();
+            egui::Panel::bottom("post_reply_input")
+                .exact_size(64.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(&post.title).heading());
-                    ui.label(RichText::new(post_byline(&post)).small().weak());
-                    ui.add_space(8.0);
-                    ui.label(&post.content);
+                    ui.add_space(6.0);
+                    if !can_reply {
+                        ui.label(
+                            RichText::new("You do not have permission to reply here.")
+                                .small()
+                                .weak(),
+                        );
+                    } else if let Some(until) = timed_out {
+                        ui.label(
+                            RichText::new(format!(
+                                "You are timed out until {}",
+                                format_local_time(until)
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                        );
+                    } else {
+                        let mut send = false;
+                        ui.horizontal(|ui| {
+                            // The Reply button is added first so it keeps its
+                            // width; the field fills the rest.
+                            let reply_clicked =
+                                ui.add(Button::filled("Reply").min_width(72.0)).clicked();
+                            let response =
+                                ui.add(TextField::new(&mut self.post_reply_draft, "Write a reply"));
+                            let entered = response.lost_focus() && ctx_input_enter(ui);
+                            send = reply_clicked || entered;
+                        });
+                        if send {
+                            let content = self.post_reply_draft.trim().to_string();
+                            if !content.is_empty() {
+                                if let Some(server) = &self.current_server {
+                                    self.net.send(Command::SendPostReply {
+                                        server_id: server.id,
+                                        channel_id: post.channel_id,
+                                        post_id,
+                                        content,
+                                    });
+                                    self.post_reply_draft.clear();
+                                }
+                            }
+                        }
+                    }
                 });
+
+            scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
+                if ui.add(Button::text("← Back to posts")).clicked() {
+                    self.open_post = None;
+                    self.post_replies.clear();
+                    self.post_reply_draft.clear();
+                }
+                ui.label(RichText::new(&post.title).heading());
+                ui.label(RichText::new(post_byline(&post)).small().weak());
+                ui.add_space(8.0);
+                ui.label(&post.content);
+                ui.add_space(8.0);
+                ui.separator();
+                // The replies, oldest first. The post's own text is the first
+                // message of the discussion and is shown above, so it is left
+                // out here.
+                let me = self.user.as_ref().map(|u| u.id);
+                let replies: Vec<Message> = self
+                    .post_replies
+                    .iter()
+                    .filter(|m| m.id != opening_id)
+                    .cloned()
+                    .collect();
+                if replies.is_empty() {
+                    ui.label(RichText::new("No replies yet.").weak());
+                }
+                for message in &replies {
+                    self.ui_message(ui, message, me, false);
+                }
+            });
             return;
         }
 
@@ -4302,8 +4422,8 @@ impl App {
                     ui.add_space(4.0);
                 }
             });
-        if open.is_some() {
-            self.open_post = open;
+        if let Some(post) = open {
+            self.show_post(post);
         }
     }
 

@@ -1181,6 +1181,15 @@ pub enum ServerEvent {
         server_id: Uuid,
         post: ForumPost,
     },
+    /// A reply was posted inside a forum post (ticket #58). Sent only to
+    /// members who may view the channel, so the reply appears live for
+    /// everyone reading that post and in no other channel.
+    PostReplyCreated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
+        message: Message,
+    },
     ServerCreated {
         server: Server,
     },
