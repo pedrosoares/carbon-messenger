@@ -10,13 +10,14 @@ use axum::{
     Json, Router,
 };
 use carbonis_protocol::{
-    AddConversationMemberRequest, AuthResponse, Channel, ChannelKind, Conversation,
-    ConversationMember, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
-    CreateEventRequest, CreateGroupRequest, CreateRoleRequest, CreateServerRequest, Invite,
-    LoginRequest, Member, MemberTimeout, Message, MessagesResponse, Permissions, Reaction,
-    RegisterRequest, ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server,
-    ServerDetail, SetInterestRequest, SetMemberRolesRequest, StartDmRequest, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, User, VoiceTokenResponse,
+    AddConversationMemberRequest, AuthResponse, Channel, ChannelKind, ChannelOverride,
+    Conversation, ConversationMember, ConversationMessage, ConversationMessagesResponse,
+    CreateChannelRequest, CreateEventRequest, CreateGroupRequest, CreateRoleRequest,
+    CreateServerRequest, Invite, LoginRequest, Member, MemberTimeout, Message, MessagesResponse,
+    OverrideState, Permissions, Reaction, RegisterRequest, ReplyReference, Role, ScheduledEvent,
+    SendMessageRequest, Server, ServerDetail, SetChannelOverridesRequest, SetInterestRequest,
+    SetMemberRolesRequest, StartDmRequest, TimeoutMemberRequest, UpdateEventRequest,
+    UpdateRoleRequest, User, VoiceTokenResponse,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -77,6 +78,10 @@ pub fn router(state: AppState) -> Router {
             put(set_event_interest),
         )
         .route("/api/servers/{id}/roles", get(list_roles).post(create_role))
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/overrides",
+            get(list_channel_overrides).put(set_channel_overrides),
+        )
         .route(
             "/api/servers/{id}/roles/{role_id}",
             patch(update_role).delete(delete_role),
@@ -1567,6 +1572,131 @@ async fn set_member_roles(
             },
         )
         .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---------------------------------------------------------------------------
+// channel role overrides
+// ---------------------------------------------------------------------------
+
+/// The per-channel permission overrides of one channel, as stored rows.
+///
+/// Allowed with Manage Roles or for the server owner, like the role endpoints.
+async fn list_channel_overrides(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+) -> Result<Json<Vec<ChannelOverride>>> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    permissions::require_manage_roles(&state, user.id, server_id).await?;
+
+    // The channel must belong to this server.
+    let ok = sqlx::query("SELECT 1 FROM channels WHERE id = ? AND server_id = ?")
+        .bind(channel_id.to_string())
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?;
+    if ok.is_none() {
+        return Err(AppError::NotFound);
+    }
+
+    let overrides = permissions::channel_overrides(&state, channel_id).await?;
+    Ok(Json(overrides))
+}
+
+/// Replace the per-channel permission overrides of one channel.
+///
+/// The actor must hold Manage Roles or be the server owner (enforced by
+/// [`permissions::require_manage_roles`]). As with role editing, each changed
+/// role must belong to the server and sit below the actor's highest role, and
+/// the actor may only allow a permission they hold themselves. Bits outside
+/// [`carbonis_protocol::CHANNEL_PERMISSIONS`] are ignored: only channel-level
+/// permissions can be overridden here.
+async fn set_channel_overrides(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id)): Path<(String, String)>,
+    Json(body): Json<SetChannelOverridesRequest>,
+) -> Result<StatusCode> {
+    let server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    let actor = permissions::require_manage_roles(&state, user.id, server_id).await?;
+
+    // The channel must belong to this server.
+    let ok = sqlx::query("SELECT 1 FROM channels WHERE id = ? AND server_id = ?")
+        .bind(channel_id.to_string())
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?;
+    if ok.is_none() {
+        return Err(AppError::NotFound);
+    }
+
+    // Validate every entry before writing anything: the request is the full
+    // desired state, so a partial write would corrupt the channel's settings.
+    // As with role editing, each changed role must belong to the server and
+    // sit below the actor's highest role, and the actor may only allow or deny
+    // permissions they hold themselves.
+    for entry in &body.overrides {
+        if entry.state == OverrideState::Inherit {
+            continue;
+        }
+        // Bits outside the channel-level set are masked away; an entry that
+        // is nothing but server-wide bits changes nothing and is skipped.
+        let permission = entry.permission.channel_level();
+        if permission.is_empty() {
+            continue;
+        }
+        permissions::require_can_manage_role(&state, &actor, server_id, entry.role_id).await?;
+        permissions::check_grantable(&actor, permission)?;
+    }
+
+    // Replace the stored rows: delete, then re-insert the non-inherit entries.
+    sqlx::query("DELETE FROM channel_role_overrides WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .execute(&state.db)
+        .await?;
+    let mut by_role: HashMap<Uuid, (Permissions, Permissions)> = HashMap::new();
+    for entry in &body.overrides {
+        if entry.state == OverrideState::Inherit {
+            continue;
+        }
+        let permission = entry.permission.channel_level();
+        if permission.is_empty() {
+            continue;
+        }
+        let slot = by_role.entry(entry.role_id).or_default();
+        match entry.state {
+            OverrideState::Allow => slot.0 |= permission,
+            OverrideState::Deny => slot.1 |= permission,
+            OverrideState::Inherit => {}
+        }
+    }
+    for (role_id, (allow, deny)) in by_role {
+        sqlx::query(
+            "INSERT INTO channel_role_overrides (channel_id, role_id, allow, deny) VALUES (?, ?, ?, ?)",
+        )
+        .bind(channel_id.to_string())
+        .bind(role_id.to_string())
+        .bind(allow.bits() as i64)
+        .bind(deny.bits() as i64)
+        .execute(&state.db)
+        .await?;
+    }
+
+    // Everyone in the server learns the new overrides, so members' abilities
+    // in the channel change without reconnecting.
+    broadcast_role(
+        &state,
+        server_id,
+        carbonis_protocol::ServerEvent::ChannelOverridesUpdated {
+            server_id,
+            channel_id,
+            overrides: permissions::channel_overrides(&state, channel_id).await?,
+        },
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
