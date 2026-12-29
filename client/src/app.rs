@@ -9,7 +9,7 @@ use carbonis_protocol::{
     ChannelOverride, Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite,
     InvokeCommandRequest, Member, Message, ModerationAction, OverrideState, Permissions,
     ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
-    ServerEvent, SlashCommand, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
     VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
     INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
@@ -440,6 +440,10 @@ pub struct App {
     create_channel_name: String,
     /// The kind picked in the create-channel dialog.
     create_channel_kind: ChannelKind,
+    /// The live state of the stage channel currently open, if any (ticket #11).
+    stage: Option<StageState>,
+    /// The topic draft in the stage start field.
+    stage_topic_draft: String,
 
     // announcement channels
     /// The announcement channel whose follows are being managed.
@@ -618,6 +622,8 @@ impl App {
             show_create_channel: false,
             create_channel_name: String::new(),
             create_channel_kind: ChannelKind::Text,
+            stage: None,
+            stage_topic_draft: String::new(),
             follow_editor: None,
             follows: Vec::new(),
             follow_target_channels: Vec::new(),
@@ -826,16 +832,23 @@ impl App {
                 channel_id,
                 url,
                 token,
+                can_publish,
             } => {
                 // The server checked join permission before issuing the token;
-                // connect to the media server with it.
+                // connect to the media server with it. A listen-only token
+                // (stage audience) connects without publishing the mic.
                 let name = self
                     .user
                     .as_ref()
                     .map(|u| u.username.clone())
                     .unwrap_or_default();
-                self.voice.join(url, token, name, channel_id);
+                self.voice.join(url, token, name, channel_id, can_publish);
             }
+            // The live state of a stage channel changed (ticket #11). Update
+            // the panel, and if the local user's speaker status changed while
+            // connected to this stage, rejoin so the media server enforces the
+            // new publish permission (an audience member must not publish).
+            Event::Stage(stage) => self.apply_stage(stage),
             // A file upload finished: show it as a pending attachment in the
             // composer, and fetch a preview if it is an image. The upload may
             // have finished after the user switched channels; a file picked in
@@ -1294,6 +1307,19 @@ impl App {
                     &event.name,
                 )));
             }
+            // The stage state changed on the server (ticket #11). Update the
+            // panel if this stage is the one open.
+            ServerEvent::StageState {
+                server_id,
+                channel_id,
+                state,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.stage.as_ref().map(|s| s.channel_id) == Some(channel_id)
+                {
+                    self.apply_stage(state);
+                }
+            }
             // Direct messages arrive over the socket: show them in the open
             // conversation, if that is the one they belong to (ticket #47).
             ServerEvent::DmMessageCreated {
@@ -1619,6 +1645,33 @@ impl App {
         }
     }
 
+    /// Apply a new stage state (ticket #11). Updates the panel, and if the
+    /// local user's speaker status changed while connected to this stage,
+    /// rejoins so the media server enforces the new publish permission: a
+    /// speaker who is moved back to the audience gets a listen-only token, so
+    /// they are muted for everyone.
+    fn apply_stage(&mut self, stage: StageState) {
+        let me = self.user.as_ref().map(|u| u.id).unwrap_or_default();
+        let was_speaker = self
+            .stage
+            .as_ref()
+            .map(|s| s.speakers.contains(&me))
+            .unwrap_or(false);
+        let is_speaker = stage.speakers.contains(&me);
+        let connected_to_stage = self.voice.state().channel_id == Some(stage.channel_id);
+        self.stage = Some(stage.clone());
+        if connected_to_stage && was_speaker != is_speaker {
+            if let Some(channel) = self
+                .channels
+                .iter()
+                .find(|c| c.id == stage.channel_id)
+                .cloned()
+            {
+                self.join_voice(&channel);
+            }
+        }
+    }
+
     /// The panel shown under the voice channel list while connected: who is
     /// in the channel, who is speaking, and the mute/deafen/disconnect
     /// controls.
@@ -1909,6 +1962,203 @@ impl App {
             self.session.save();
             if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
                 hotkeys.clear();
+            }
+        }
+    }
+
+    /// Resolve a user id to a display name from the loaded member list, so the
+    /// stage panel can show who is on stage and who has their hand raised.
+    fn member_name(&self, user_id: Uuid) -> String {
+        if let Some(user) = &self.user {
+            if user.id == user_id {
+                return format!("{} (you)", user.username);
+            }
+        }
+        self.members
+            .iter()
+            .find(|m| m.user_id == user_id)
+            .map(|m| m.username.clone())
+            .unwrap_or_else(|| user_id.to_string()[..8].to_string())
+    }
+
+    /// The panel shown for the open stage channel (ticket #11): the topic, the
+    /// speaker list, the audience list with raised hands, and the controls.
+    ///
+    /// Audience members can raise a hand and join the stage as a listener;
+    /// only members holding the Manage Stage permission see the moderator
+    /// controls (invite / move back / start / end). The server enforces both,
+    /// so hiding the buttons here is presentation only (NFR-2).
+    fn ui_stage_panel(&mut self, ui: &mut Ui) {
+        let Some(channel) = self.current_channel.clone() else {
+            return;
+        };
+        if channel.kind != ChannelKind::Stage {
+            return;
+        }
+        let Some(server) = self.current_server.clone() else {
+            return;
+        };
+        // Make sure the state is loaded for this channel.
+        if self.stage.as_ref().map(|s| s.channel_id) != Some(channel.id) {
+            self.net.send(Command::LoadStage {
+                server_id: server.id,
+                channel_id: channel.id,
+            });
+            return;
+        }
+        let stage = self.stage.clone().unwrap();
+        let me = self.user.as_ref().map(|u| u.id).unwrap_or_default();
+        let i_am_speaker = stage.speakers.contains(&me);
+        let my_hand_up = stage.raised_hands.contains(&me);
+        let can_manage = self.my_permissions().implies(Permissions::MANAGE_STAGE);
+        let connected = self.voice.state().channel_id == Some(channel.id);
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Stage: {}", channel.name))
+                    .small()
+                    .strong(),
+            );
+            if stage.started {
+                ui.label(RichText::new("live").small().color(BRAND).strong());
+            }
+        });
+        if let Some(topic) = &stage.topic {
+            ui.label(RichText::new(topic).small().weak());
+        }
+
+        // Speakers first.
+        ui.add_space(4.0);
+        ui.label(RichText::new("ON STAGE").small().weak());
+        if stage.speakers.is_empty() {
+            ui.label(RichText::new("No speakers yet.").small().weak());
+        }
+        for speaker in &stage.speakers {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(self.member_name(*speaker))
+                        .small()
+                        .color(BRAND),
+                );
+                if can_manage
+                    && *speaker != me
+                    && ui
+                        .small_button("Move to audience")
+                        .on_hover_text("Take this speaker off the stage")
+                        .clicked()
+                {
+                    self.net.send(Command::SetStageSpeaker {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                        user_id: *speaker,
+                        speak: false,
+                    });
+                }
+            });
+        }
+
+        // Audience with raised hands.
+        ui.add_space(4.0);
+        ui.label(RichText::new("AUDIENCE").small().weak());
+        if stage.raised_hands.is_empty() {
+            ui.label(RichText::new("No raised hands.").small().weak());
+        }
+        for hand in &stage.raised_hands {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("✋ {}", self.member_name(*hand))).small());
+                if can_manage
+                    && ui
+                        .small_button("Invite")
+                        .on_hover_text("Invite this member on stage")
+                        .clicked()
+                {
+                    self.net.send(Command::SetStageSpeaker {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                        user_id: *hand,
+                        speak: true,
+                    });
+                }
+            });
+        }
+
+        // The local member's own controls.
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if !connected {
+                if ui
+                    .small_button("Join stage")
+                    .on_hover_text("Connect to listen")
+                    .clicked()
+                {
+                    self.join_voice(&channel);
+                }
+            } else {
+                if ui.small_button("Leave").clicked() {
+                    self.voice.leave();
+                }
+            }
+            if !i_am_speaker {
+                let hand_label = if my_hand_up {
+                    "Lower hand"
+                } else {
+                    "Raise hand"
+                };
+                if ui
+                    .small_button(hand_label)
+                    .on_hover_text("Ask to speak")
+                    .clicked()
+                {
+                    self.net.send(Command::SetStageHand {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                        raised: !my_hand_up,
+                    });
+                }
+            }
+        });
+
+        // Moderator controls: start or end the stage with a topic.
+        if can_manage {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(RichText::new("MODERATE").small().weak());
+            if stage.started {
+                if ui
+                    .small_button("End stage")
+                    .on_hover_text("End the current talk")
+                    .clicked()
+                {
+                    self.net.send(Command::EndStage {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                    });
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextField::new(&mut self.stage_topic_draft, "Topic")
+                            .hint("What is this talk about?"),
+                    );
+                });
+                let topic = self.stage_topic_draft.trim().to_string();
+                if ui
+                    .small_button("Start stage")
+                    .on_hover_text("Begin the talk with this topic")
+                    .clicked()
+                    && !topic.is_empty()
+                {
+                    self.net.send(Command::StartStage {
+                        server_id: server.id,
+                        channel_id: channel.id,
+                        topic,
+                    });
+                    self.stage_topic_draft.clear();
+                }
             }
         }
     }
@@ -2867,7 +3117,10 @@ impl App {
 
                 let channels = self.channels.clone();
                 let current = self.current_channel.as_ref().map(|c| c.id);
-                for channel in channels.iter().filter(|c| c.kind != ChannelKind::Voice) {
+                for channel in channels
+                    .iter()
+                    .filter(|c| c.kind != ChannelKind::Voice && c.kind != ChannelKind::Stage)
+                {
                     let selected = Some(channel.id) == current;
                     if channel_row(ui, channel, selected) {
                         self.select_channel(channel.clone());
@@ -2908,6 +3161,43 @@ impl App {
 
                 // The connected voice channel: participants, mute and deafen.
                 self.ui_voice_panel(ui);
+
+                // Stage channels (ticket #11): a larger-talk format where only
+                // invited speakers talk. Clicking one opens the stage panel.
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("STAGE CHANNELS").small().weak());
+                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
+                    if add.clicked() {
+                        self.show_create_channel = true;
+                    }
+                });
+                let stage_channels: Vec<Channel> = channels
+                    .iter()
+                    .filter(|c| c.kind == ChannelKind::Stage)
+                    .cloned()
+                    .collect();
+                let current_stage = self.current_channel.as_ref().map(|c| c.id);
+                for channel in &stage_channels {
+                    let selected = Some(channel.id) == current_stage;
+                    if channel_row(ui, channel, selected) {
+                        self.select_channel(channel.clone());
+                        // Load the live stage state so the panel is populated.
+                        if let Some(server) = &self.current_server {
+                            self.net.send(Command::LoadStage {
+                                server_id: server.id,
+                                channel_id: channel.id,
+                            });
+                        }
+                    }
+                }
+                if stage_channels.is_empty() && self.current_server.is_some() {
+                    ui.label(RichText::new("No stage channels yet.").small().weak());
+                }
+
+                // The open stage channel: speakers, audience, raised hands and
+                // the moderator controls.
+                self.ui_stage_panel(ui);
 
                 // Message search. Every member may search the messages they can
                 // see; the server filters results by permission.
@@ -5218,28 +5508,20 @@ impl App {
                         .hint("game-strategy"),
                 );
                 ui.add_space(4.0);
-                let kinds = [
-                    (ChannelKind::Text, "Text channel"),
-                    (ChannelKind::Voice, "Voice channel"),
-                    (ChannelKind::Announcement, "Announcement channel"),
-                    (ChannelKind::Forum, "Forum channel"),
-                ];
+                // The kind picker is a carbonis_ui::Select: the raw
+                // egui::ComboBox popup renders behind the Dialog, so its
+                // options cannot be clicked (the #63 fix pattern).
                 let mut kind = self.create_channel_kind;
-                egui::ComboBox::from_id_salt("create_channel_kind")
-                    .selected_text(
-                        kinds
-                            .iter()
-                            .find(|(k, _)| *k == kind)
-                            .map(|(_, label)| *label)
-                            .unwrap_or("Text channel"),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (k, label) in kinds {
-                            if ui.selectable_label(kind == k, label).clicked() {
-                                kind = k;
-                            }
-                        }
-                    });
+                let mut select = Select::new(&mut kind, "Channel kind");
+                select = select.option(ChannelKind::Text, "Text channel");
+                select = select.option(ChannelKind::Voice, "Voice channel");
+                select = select.option(ChannelKind::Announcement, "Announcement channel");
+                select = select.option(ChannelKind::Forum, "Forum channel");
+                select = select.option(ChannelKind::Stage, "Stage channel");
+                ui.horizontal(|ui| {
+                    ui.set_width(280.0);
+                    ui.add(select);
+                });
                 self.create_channel_kind = kind;
                 if kind == ChannelKind::Forum {
                     ui.label(
@@ -5252,6 +5534,15 @@ impl App {
                     ui.label(
                         RichText::new(
                             "Only roles with Post Announcements post here; everyone else reads.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
+                if kind == ChannelKind::Stage {
+                    ui.label(
+                        RichText::new(
+                            "Only invited speakers talk; the audience listens and can raise a hand.",
                         )
                         .small()
                         .weak(),
@@ -5390,7 +5681,12 @@ impl App {
                         match cached {
                             Some(channels) => {
                                 for channel in channels.iter().filter(|c| {
-                                    !matches!(c.kind, ChannelKind::Forum | ChannelKind::Voice)
+                                    !matches!(
+                                        c.kind,
+                                        ChannelKind::Forum
+                                            | ChannelKind::Voice
+                                            | ChannelKind::Stage
+                                    )
                                 }) {
                                     let picked = editor.target_channel_id == channel.id;
                                     let label =
@@ -5763,6 +6059,7 @@ fn channel_marker(kind: ChannelKind) -> &'static str {
         ChannelKind::Voice => "\u{266a}",
         ChannelKind::Announcement => "\u{1f4e2}",
         ChannelKind::Forum => "\u{1f4ac}",
+        ChannelKind::Stage => "\u{1f3a4}",
     }
 }
 

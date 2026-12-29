@@ -14,6 +14,7 @@ pub mod github;
 pub mod permissions;
 pub mod routes;
 pub mod search;
+pub mod stage;
 pub mod state;
 pub mod threads;
 pub mod uploads;
