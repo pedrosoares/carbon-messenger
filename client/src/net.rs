@@ -8,13 +8,14 @@
 use carbonis_protocol::{
     invite_code_from_input, Attachment, AuthResponse, Channel, ChannelFollow, ChannelKind,
     Conversation, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
-    CreateEventRequest, CreateForumPostRequest, CreateRoleRequest, CreateServerRequest, ErrorBody,
-    FollowChannelRequest, ForumPost, ForumPostsResponse, Invite, InvokeCommandRequest,
-    LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest, Role, ScheduledEvent,
-    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
-    SetMemberRolesRequest, SlashCommand, StartDmRequest, TimeoutMemberRequest, UpdateEventRequest,
-    UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel,
-    VoiceTokenResponse, WelcomeScreen,
+    CreateEventRequest, CreateForumPostRequest, CreateRoleRequest, CreateServerRequest,
+    CreateThreadRequest, ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, Invite,
+    InvokeCommandRequest, LoginRequest, Message, MessagesResponse, Permissions, RegisterRequest,
+    Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
+    SetInterestRequest, SetMemberRolesRequest, SlashCommand, StartDmRequest, Thread,
+    ThreadsResponse, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
+    UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse,
+    WelcomeScreen,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -140,6 +141,28 @@ pub enum Command {
         server_id: Uuid,
         channel_id: Uuid,
         title: String,
+        content: String,
+    },
+    /// The threads of a channel, newest activity first (ticket #20).
+    LoadThreads {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Start a thread from a message (ticket #20).
+    CreateThread {
+        server_id: Uuid,
+        channel_id: Uuid,
+        parent_message_id: i64,
+        title: String,
+    },
+    /// Load the messages of a thread, oldest first (ticket #20).
+    LoadThreadMessages {
+        thread_id: Uuid,
+    },
+    /// Send a message in a thread; it arrives over the WebSocket (ticket
+    /// #20).
+    SendThreadMessage {
+        thread_id: Uuid,
         content: String,
     },
     CreateInvite {
@@ -318,6 +341,16 @@ pub enum Event {
     PostCreated(ForumPost),
     /// The caller's new post was refused; the draft is kept.
     PostFailed(String),
+    /// The threads of a channel, newest activity first (ticket #20).
+    Threads {
+        channel_id: Uuid,
+        threads: Vec<Thread>,
+    },
+    /// A page of a thread's messages, oldest first (ticket #20).
+    ThreadMessages {
+        thread_id: Uuid,
+        messages: Vec<Message>,
+    },
     /// The socket just (re)connected; the UI should trigger a catch-up.
     WsReady,
     WsDisconnected,
@@ -844,6 +877,80 @@ async fn handle_command(
             {
                 Ok(post) => send(Event::PostCreated(post)),
                 Err(e) => send(Event::PostFailed(e)),
+            }
+        }
+        Command::LoadThreads {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/threads");
+            match get_json::<ThreadsResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::Threads {
+                    channel_id,
+                    threads: page.threads,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateThread {
+            server_id,
+            channel_id,
+            parent_message_id,
+            title,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = CreateThreadRequest {
+                parent_message_id,
+                title,
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/threads");
+            match post_json::<_, Thread>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
+            {
+                // The thread arrives over the WebSocket like every other
+                // live event; only errors are surfaced here.
+                Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::LoadThreadMessages { thread_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/threads/{thread_id}/messages");
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::ThreadMessages {
+                    thread_id,
+                    messages: page.messages,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SendThreadMessage { thread_id, content } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = SendMessageRequest {
+                content,
+                reply_to: None,
+                attachment_ids: Vec::new(),
+            };
+            let path = format!("/api/threads/{thread_id}/messages");
+            // The message comes back over the WebSocket; we only surface errors.
+            match post_json::<_, Message>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
+            {
+                Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
             }
         }
         Command::CreateServer { name } => {
