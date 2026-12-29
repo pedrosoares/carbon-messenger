@@ -127,6 +127,7 @@ pub fn router(state: AppState) -> Router {
         .with_state(state.clone())
         .merge(crate::announcements::router(state.clone()))
         .merge(crate::forum::router(state.clone()))
+        .merge(crate::threads::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
         .merge(crate::commands::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
@@ -212,7 +213,7 @@ fn excerpt(text: &str) -> String {
     out
 }
 
-fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
+pub(crate) fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
     // The parent quote comes from a LEFT JOIN on the replied-to message and
     // its author. When `reply_to` is set but the parent is gone (deleted),
     // the joined columns are NULL and the reply renders as "unavailable".
@@ -755,7 +756,8 @@ pub struct MessagesQuery {
 /// left joins so a reply whose parent was deleted still comes back (with the
 /// joined columns NULL), letting the client render "original message
 /// unavailable" instead of losing the reply.
-const MESSAGE_SELECT: &str = "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at,
+pub(crate) const MESSAGE_SELECT: &str =
+    "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at,
                COALESCE(m.webhook_name, u.username) AS author_name,
                m.webhook_id IS NOT NULL AS via_webhook,
                m.reply_to AS reply_to,
@@ -791,7 +793,7 @@ async fn list_messages(
     if let Some(since) = query.since {
         let rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id > ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL AND m.id > ?
              ORDER BY m.id ASC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -821,7 +823,7 @@ async fn list_messages(
         // The target and everything before it, newest first, then reversed.
         let before_rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id <= ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL AND m.id <= ?
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -839,7 +841,7 @@ async fn list_messages(
                             // Everything after the target, oldest first.
         let after_rows = sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id > ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL AND m.id > ?
              ORDER BY m.id ASC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -860,7 +862,7 @@ async fn list_messages(
     let rows = if let Some(before) = query.before {
         sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.id < ?
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL AND m.id < ?
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -871,7 +873,7 @@ async fn list_messages(
     } else {
         sqlx::query(&format!(
             "{MESSAGE_SELECT}
-             WHERE m.channel_id = ? AND m.post_id IS NULL
+             WHERE m.channel_id = ? AND m.post_id IS NULL AND m.thread_id IS NULL
              ORDER BY m.id DESC LIMIT ?",
         ))
         .bind(channel_id.to_string())
@@ -1063,7 +1065,7 @@ fn valid_emoji(emoji: &str) -> bool {
 }
 
 /// Load the reactions for the given messages and attach them in place.
-async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<()> {
+pub(crate) async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<()> {
     if messages.is_empty() {
         return Ok(());
     }
@@ -1107,7 +1109,7 @@ async fn attach_reactions(state: &AppState, messages: &mut [Message]) -> Result<
 
 /// Load the file attachments for the given messages and attach them in place,
 /// mirroring [`attach_reactions`]. Messages without files keep an empty list.
-async fn attach_attachments(state: &AppState, messages: &mut [Message]) -> Result<()> {
+pub(crate) async fn attach_attachments(state: &AppState, messages: &mut [Message]) -> Result<()> {
     if messages.is_empty() {
         return Ok(());
     }
