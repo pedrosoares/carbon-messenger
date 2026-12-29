@@ -6,11 +6,16 @@
 //! [`VoiceCommand`]s and reads the shared [`VoiceState`], so it never blocks
 //! on the network or on audio.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use futures_util::StreamExt;
 use livekit::prelude::*;
+use livekit::rtc_engine::lk_runtime::LkRuntime;
+use livekit::webrtc::audio_stream::native::NativeAudioStream;
+use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use livekit::webrtc::stats::RtcStats;
 use livekit::PlatformAudio;
 use tokio::sync::mpsc;
@@ -23,15 +28,27 @@ const SPEAKING_LEVEL: f64 = 0.01;
 /// The highlight stays this long after the last loud sample, so it does not
 /// flicker between words.
 const SPEAKING_HOLD: Duration = Duration::from_millis(500);
+/// The most samples one participant's mixing queue holds before the oldest
+/// are dropped: about a second at 48 kHz stereo.
+const MAX_QUEUE_SAMPLES: usize = 48_000 * 2;
+/// The receive volume range the UI offers: 0 is silence, 1 is the level the
+/// speaker sent, 2 is twice as loud.
+pub const VOLUME_MIN: f32 = 0.0;
+pub const VOLUME_MAX: f32 = 2.0;
+pub const VOLUME_DEFAULT: f32 = 1.0;
 
 /// What the UI shows for one participant in a voice channel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoiceParticipant {
+    /// Stable identity of the participant; the key the volume is stored under.
+    pub identity: String,
     pub name: String,
     pub speaking: bool,
     /// True when the participant's microphone is muted on the server side.
     pub muted: bool,
     pub is_self: bool,
+    /// This listener's receive volume for the participant, 0 to [`VOLUME_MAX`].
+    pub volume: f32,
 }
 
 /// Connection state of the voice channel.
@@ -70,6 +87,12 @@ pub enum VoiceCommand {
     Leave,
     SetMuted(bool),
     SetDeafened(bool),
+    /// Set how loudly this listener hears one participant. The volume is
+    /// stored per participant and survives rejoining and restarting.
+    SetVolume {
+        identity: String,
+        volume: f32,
+    },
 }
 
 /// The handle the UI holds. Cloning is cheap; the task lives for the app's
@@ -119,6 +142,20 @@ impl VoiceManager {
     pub fn set_deafened(&self, deafened: bool) {
         let _ = self.tx.send(VoiceCommand::SetDeafened(deafened));
     }
+
+    /// Set how loudly this listener hears one participant.
+    pub fn set_volume(&self, identity: String, volume: f32) {
+        // Update the snapshot right away so the slider reflects the change on
+        // the next frame instead of waiting for the voice task to rebuild the
+        // participant list.
+        {
+            let mut s = self.state.lock().unwrap();
+            if let Some(p) = s.participants.iter_mut().find(|p| p.identity == identity) {
+                p.volume = volume;
+            }
+        }
+        let _ = self.tx.send(VoiceCommand::SetVolume { identity, volume });
+    }
 }
 
 /// A live connection to one voice channel.
@@ -131,6 +168,11 @@ struct Session {
     level_poll: tokio::time::Interval,
     /// When each participant's audio was last above [`SPEAKING_LEVEL`].
     last_loud: HashMap<ParticipantIdentity, Instant>,
+    /// Per-participant receive volumes, keyed by participant identity.
+    volumes: HashMap<String, f32>,
+    /// The receive mixer: taps every remote audio track, applies each
+    /// participant's volume and plays the mix through the output device.
+    mixer: Mixer,
 }
 
 async fn run(
@@ -142,6 +184,8 @@ async fn run(
     // Mute/deafen flags survive a reconnect so the user's choice is kept.
     let mut muted = false;
     let mut deafened = false;
+    // Per-participant receive volumes, loaded once so they survive restarts.
+    let mut volumes = crate::config::VoiceVolumes::load().volumes;
 
     loop {
         match session.as_mut() {
@@ -164,8 +208,18 @@ async fn run(
                             s.error = None;
                         }
                         ctx.request_repaint();
-                        match connect(&url, &token, &display_name).await {
+                        match connect(&url, &token, &display_name, &volumes).await {
                             Ok(sess) => {
+                                // Tap every remote audio track that is
+                                // already subscribed; later ones arrive as
+                                // TrackSubscribed events.
+                                for p in sess.room.remote_participants().values() {
+                                    for pub_ in p.track_publications().values() {
+                                        if let Some(RemoteTrack::Audio(at)) = pub_.track() {
+                                            sess.mixer.tap(p.identity().clone(), at);
+                                        }
+                                    }
+                                }
                                 session = Some(sess);
                                 {
                                     let mut s = state.lock().unwrap();
@@ -196,6 +250,14 @@ async fn run(
                     VoiceCommand::Leave => {}
                     VoiceCommand::SetMuted(m) => muted = m,
                     VoiceCommand::SetDeafened(d) => deafened = d,
+                    VoiceCommand::SetVolume { identity, volume } => {
+                        let volume = volume.clamp(VOLUME_MIN, VOLUME_MAX);
+                        volumes.insert(identity, volume);
+                        crate::config::VoiceVolumes {
+                            volumes: volumes.clone(),
+                        }
+                        .save();
+                    }
                 }
             }
 
@@ -207,19 +269,48 @@ async fn run(
                         tracing::debug!(?evt, "voice room event");
                         match evt {
                             RoomEvent::ParticipantConnected(_)
-                            | RoomEvent::ParticipantDisconnected(_)
                             | RoomEvent::TrackPublished { .. }
-                            | RoomEvent::TrackUnpublished { .. }
+                            | RoomEvent::ActiveSpeakersChanged { .. } => {
+                                refresh_participants(sess, &state);
+                                ctx.request_repaint();
+                            }
                             // A track that just became subscribed must be
                             // disabled right away when deafened: before
-                            // subscription `set_enabled` is a no-op.
-                            | RoomEvent::TrackSubscribed { .. }
-                            | RoomEvent::ActiveSpeakersChanged { .. } => {
+                            // subscription `set_enabled` is a no-op. It is
+                            // also tapped into the receive mixer so its
+                            // volume can be controlled.
+                            RoomEvent::TrackSubscribed {
+                                track, participant, ..
+                            } => {
+                                if let RemoteTrack::Audio(at) = track {
+                                    let identity = participant.identity().clone();
+                                    sess.mixer.tap(identity, at);
+                                }
                                 refresh_participants(sess, &state);
                                 ctx.request_repaint();
                                 // A track published while deafened must start
                                 // disabled.
                                 apply_deafen(&sess.room, deafened);
+                            }
+                            // A track that went away must leave the mixer,
+                            // or its queue would keep playing stale audio.
+                            RoomEvent::TrackUnsubscribed { track, .. } => {
+                                if let RemoteTrack::Audio(at) = track {
+                                    sess.mixer.untap(at.sid().as_str());
+                                }
+                                refresh_participants(sess, &state);
+                                ctx.request_repaint();
+                            }
+                            RoomEvent::TrackUnpublished { publication, .. } => {
+                                sess.mixer.untap(publication.sid().as_str());
+                                refresh_participants(sess, &state);
+                                ctx.request_repaint();
+                            }
+                            RoomEvent::ParticipantDisconnected(p) => {
+                                let identity = p.identity().to_string();
+                                sess.mixer.untap_identity(&identity);
+                                refresh_participants(sess, &state);
+                                ctx.request_repaint();
                             }
                             RoomEvent::Disconnected { .. } => {
                                 // The server dropped us; the room is final.
@@ -261,6 +352,20 @@ async fn run(
                                 apply_deafen(&sess.room, d);
                                 state.lock().unwrap().deafened = d;
                             }
+                            VoiceCommand::SetVolume { identity, volume } => {
+                                let volume = volume.clamp(VOLUME_MIN, VOLUME_MAX);
+                                volumes.insert(identity.clone(), volume);
+                                crate::config::VoiceVolumes {
+                                    volumes: volumes.clone(),
+                                }
+                                .save();
+                                sess.volumes.insert(identity, volume);
+                                sess.mixer.set_volume(&sess.volumes);
+                                // Keep the participant list in sync so the
+                                // slider shows the new value even if a room
+                                // event rebuilt it in the meantime.
+                                refresh_participants(sess, &state);
+                            }
                             VoiceCommand::Join { .. } => {
                                 // Already in a channel; joining another one
                                 // leaves first.
@@ -286,7 +391,15 @@ async fn run(
 /// The display name travels in the token's `name` claim, which the media
 /// server applies at join; no metadata update is needed (and the token does
 /// not grant one).
-async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session, String> {
+///
+/// `volumes` are the per-participant receive volumes restored from the last
+/// session; they seed the receive mixer so a rejoin keeps the user's choices.
+async fn connect(
+    url: &str,
+    token: &str,
+    _display_name: &str,
+    volumes: &HashMap<String, f32>,
+) -> Result<Session, String> {
     let audio = PlatformAudio::new().map_err(|e| format!("audio device: {e}"))?;
     let mic = LocalAudioTrack::create_audio_track("mic", audio.rtc_source());
 
@@ -303,12 +416,30 @@ async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session,
         .await
         .map_err(|e| format!("{e}"))?;
 
+    // Take over playout so each participant's volume can be controlled. If no
+    // output device is available, fall back to the platform playout: voice
+    // still works, just without per-user volume.
+    let mixer = match Mixer::new(volumes) {
+        Ok(mixer) => mixer,
+        Err(e) => {
+            tracing::warn!(%e, "receive mixer unavailable; per-user volume disabled");
+            // A previous session's mixer may have disabled the platform
+            // playout; make sure it is on again so audio is still heard.
+            LkRuntime::instance()
+                .pc_factory()
+                .set_adm_playout_enabled(true);
+            Mixer::disabled()
+        }
+    };
+
     Ok(Session {
         room,
         events,
         _audio: audio,
         level_poll: tokio::time::interval(LEVEL_POLL),
         last_loud: HashMap::new(),
+        volumes: volumes.clone(),
+        mixer,
     })
 }
 
@@ -416,10 +547,13 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
         .values()
         .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
     participants.push(VoiceParticipant {
+        identity: local.identity().to_string(),
         name: local.name(),
         speaking: !local_muted && (local.is_speaking() || loud(local.identity())),
         muted: local_muted,
         is_self: true,
+        // The local user's own voice is not attenuated for themselves.
+        volume: VOLUME_DEFAULT,
     });
 
     for remote in sess.room.remote_participants().values() {
@@ -427,11 +561,19 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
             .track_publications()
             .values()
             .any(|p| p.kind() == TrackKind::Audio && p.is_muted());
+        let identity = remote.identity().to_string();
+        let volume = sess
+            .volumes
+            .get(&identity)
+            .copied()
+            .unwrap_or(VOLUME_DEFAULT);
         participants.push(VoiceParticipant {
+            identity,
             name: remote.name(),
             speaking: !muted && (remote.is_speaking() || loud(remote.identity())),
             muted,
             is_self: false,
+            volume,
         });
     }
 
@@ -446,4 +588,258 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
     }
     state.participants = participants;
     changed
+}
+
+// ===========================================================================
+// Receive mixer: per-participant volume
+// ===========================================================================
+//
+// LiveKit 0.15 has no per-track receive volume, so per-user volume is done by
+// taking over playout: every remote audio track is tapped with a
+// [`NativeAudioStream`], each participant's samples are scaled by their gain,
+// and the mix is played through the default output device. The platform ADM's
+// playout is disabled while the mixer is active so audio is not heard twice.
+
+/// State shared between the per-track reader tasks and the output callback.
+struct MixerState {
+    /// Raw samples per track (interleaved f32), keyed by track SID.
+    queues: HashMap<String, VecDeque<f32>>,
+    /// Track SID -> participant identity.
+    owners: HashMap<String, String>,
+    /// Participant identity -> receive gain.
+    gains: HashMap<String, f32>,
+}
+
+/// `NativeAudioStream` is not automatically `Send` (it holds a cxx `SharedPtr`
+/// to a C++ sink), but it is built for cross-thread use: the WebRTC audio
+/// thread pushes frames into a lock-free ring buffer and the consumer reads
+/// from it. This wrapper lets the reader task run on the Tokio pool, mirroring
+/// how livekit's own audio-filter plugin moves the stream across threads.
+struct SendAudioStream(NativeAudioStream);
+// SAFETY: see the comment on `SendAudioStream`.
+unsafe impl Send for SendAudioStream {}
+
+/// Takes over remote-audio playout so each participant's volume can be set.
+struct Mixer {
+    /// Shared with the reader tasks and the output callback.
+    state: Arc<Mutex<MixerState>>,
+    /// Kept alive so the output stream is not dropped while mixing.
+    _output: Option<cpal::Stream>,
+    /// Per-track reader tasks, keyed by track SID.
+    tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    /// Sample rate and channel count of the output device. Tapped tracks are
+    /// resampled to match, so the callback needs no resampling.
+    sample_rate: i32,
+    num_channels: i32,
+    /// False when no output device was available: the mixer is inert and the
+    /// platform ADM keeps playing audio (voice works, without per-user volume).
+    enabled: bool,
+}
+
+impl Mixer {
+    /// Opens the default output device and takes over playout.
+    fn new(volumes: &HashMap<String, f32>) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "no audio output device".to_string())?;
+        let config = device
+            .default_output_config()
+            .map_err(|e| format!("output config: {e}"))?;
+
+        // Only float output is mixed; any other format falls back to the
+        // platform playout (voice still works, just without per-user volume).
+        if config.sample_format() != cpal::SampleFormat::F32 {
+            return Err(format!(
+                "unsupported output format {:?}",
+                config.sample_format()
+            ));
+        }
+
+        let stream_config = config.config();
+        let sample_rate = stream_config.sample_rate as i32;
+        let num_channels = stream_config.channels as i32;
+
+        let state = Arc::new(Mutex::new(MixerState {
+            queues: HashMap::new(),
+            owners: HashMap::new(),
+            gains: volumes.clone(),
+        }));
+
+        let mixer_state = Arc::clone(&state);
+        let stream = device
+            .build_output_stream(
+                stream_config,
+                move |data: &mut [f32], _info| {
+                    mix_into(data, &mixer_state);
+                },
+                |err| tracing::warn!(%err, "voice output error"),
+                None,
+            )
+            .map_err(|e| format!("output stream: {e}"))?;
+        stream.play().map_err(|e| format!("output play: {e}"))?;
+
+        // The platform ADM must stop playing remote audio, or it would be
+        // heard on top of the mix.
+        LkRuntime::instance()
+            .pc_factory()
+            .set_adm_playout_enabled(false);
+
+        Ok(Self {
+            state,
+            _output: Some(stream),
+            tasks: Mutex::new(HashMap::new()),
+            sample_rate,
+            num_channels,
+            enabled: true,
+        })
+    }
+
+    /// An inert mixer used when no output device is available.
+    fn disabled() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MixerState {
+                queues: HashMap::new(),
+                owners: HashMap::new(),
+                gains: HashMap::new(),
+            })),
+            _output: None,
+            tasks: Mutex::new(HashMap::new()),
+            sample_rate: 48_000,
+            num_channels: 2,
+            enabled: false,
+        }
+    }
+
+    /// Starts tapping a remote participant's audio track.
+    fn tap(&self, identity: ParticipantIdentity, track: RemoteAudioTrack) {
+        if !self.enabled {
+            return;
+        }
+        let sid = track.sid().to_string();
+        // Already tapped (e.g. tapped at join and the TrackSubscribed event
+        // also fired): do nothing.
+        if self.tasks.lock().unwrap().contains_key(&sid) {
+            return;
+        }
+        let identity_str = identity.to_string();
+
+        // Record the owner so the callback can look up the gain.
+        {
+            let mut state = self.state.lock().unwrap();
+            state.owners.insert(sid.clone(), identity_str);
+            state.queues.entry(sid.clone()).or_default();
+        }
+
+        let rtc_track = track.rtc_track();
+        let stream = SendAudioStream(NativeAudioStream::new(
+            rtc_track,
+            self.sample_rate,
+            self.num_channels,
+        ));
+        let mixer_state = Arc::clone(&self.state);
+        let task_sid = sid.clone();
+        let handle = tokio::spawn(async move {
+            read_track(stream, task_sid, mixer_state).await;
+        });
+        self.tasks.lock().unwrap().insert(sid, handle);
+    }
+
+    /// Stops tapping the track with the given SID.
+    fn untap(&self, sid: &str) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.queues.remove(sid);
+            state.owners.remove(sid);
+        }
+        if let Some(handle) = self.tasks.lock().unwrap().remove(sid) {
+            handle.abort();
+        }
+    }
+
+    /// Stops tapping every track owned by the given participant.
+    fn untap_identity(&self, identity: &str) {
+        let sids: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            state
+                .owners
+                .iter()
+                .filter(|(_, id)| id.as_str() == identity)
+                .map(|(sid, _)| sid.clone())
+                .collect()
+        };
+        for sid in sids {
+            self.untap(&sid);
+        }
+    }
+
+    /// Updates the per-participant gains.
+    fn set_volume(&self, volumes: &HashMap<String, f32>) {
+        let mut state = self.state.lock().unwrap();
+        state.gains = volumes.clone();
+    }
+}
+
+impl Drop for Mixer {
+    fn drop(&mut self) {
+        // Stop the reader tasks; dropping each NativeAudioStream removes its
+        // sink from the track.
+        for handle in self.tasks.lock().unwrap().values() {
+            handle.abort();
+        }
+    }
+}
+
+/// Reads frames from one tapped track and pushes them into the shared queue.
+async fn read_track(stream: SendAudioStream, sid: String, state: Arc<Mutex<MixerState>>) {
+    let mut stream = stream.0;
+    while let Some(frame) = stream.next().await {
+        // The native sink already resampled to the output format, so the
+        // samples are interleaved i16 at the device's rate and channels.
+        let samples: Vec<f32> = frame.data.iter().map(|&s| s as f32 / 32768.0).collect();
+        let mut st = state.lock().unwrap();
+        let queue = st.queues.entry(sid.clone()).or_default();
+        queue.extend(samples);
+        // Cap the queue so a stalled callback cannot grow latency without
+        // bound.
+        while queue.len() > MAX_QUEUE_SAMPLES {
+            queue.pop_front();
+        }
+    }
+    // The track ended: drop its queue.
+    let mut st = state.lock().unwrap();
+    st.queues.remove(&sid);
+}
+
+/// The output callback: mixes every tapped track into `data`, applying each
+/// participant's gain.
+fn mix_into(data: &mut [f32], state: &Arc<Mutex<MixerState>>) {
+    let mut st = state.lock().unwrap();
+    // Start from silence so a track that runs dry does not repeat old samples.
+    for sample in data.iter_mut() {
+        *sample = 0.0;
+    }
+    // Snapshot the track SIDs first: reading each track's gain borrows the
+    // guard, and holding a mutable borrow of the queues at the same time is
+    // not allowed.
+    let sids: Vec<String> = st.queues.keys().cloned().collect();
+    for sid in sids {
+        let gain = match st.owners.get(&sid) {
+            Some(id) => st.gains.get(id).copied().unwrap_or(VOLUME_DEFAULT),
+            None => VOLUME_DEFAULT,
+        };
+        if gain == 0.0 {
+            // Turned down to silence: skip the track entirely.
+            continue;
+        }
+        if let Some(queue) = st.queues.get_mut(&sid) {
+            for out in data.iter_mut() {
+                match queue.pop_front() {
+                    Some(sample) => *out += sample * gain,
+                    // This track has no more samples for this buffer.
+                    None => break,
+                }
+            }
+        }
+    }
 }
