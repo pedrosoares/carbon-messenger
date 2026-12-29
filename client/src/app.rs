@@ -5,15 +5,15 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, AuditLogEntry, Channel, ChannelFollow, ChannelKind,
-    ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
+    invite_code_from_input, Activity, Attachment, AuditLogEntry, Channel, ChannelFollow,
+    ChannelKind, ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
     CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, ForumPost,
     Invite, InvokeCommandRequest, Member, Message, ModerationAction, OnboardingAnswer,
     OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, ReplyReference, Role,
-    ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, SlashCommand,
-    StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User, VerificationLevel,
-    WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS, INVITE_LINK_PREFIX,
-    MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
+    RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail, ServerEvent,
+    SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
+    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -22,6 +22,7 @@ use carbonis_ui::{
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
 
+use crate::activity_window::{ActivityWindow, ActivityWindowEvent, WindowCommand};
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
@@ -93,6 +94,9 @@ enum MainView {
     Settings,
     /// The per-channel permission overrides of one channel (ticket #43).
     ChannelOverrides,
+    /// The Activities (embedded games and apps) that can be run in the
+    /// current channel, and those already running in it (ticket #17).
+    Activities,
 }
 
 /// The role being edited in the role-management screen.
@@ -439,6 +443,21 @@ pub struct App {
     /// (message id, title).
     new_thread: Option<(i64, String)>,
 
+    // activities (ticket #17)
+    /// The Activities registered on the server, offered in the channel's
+    /// activity picker.
+    activities: Vec<Activity>,
+    /// The Activities currently running in the current channel, with their
+    /// participants.
+    running_activities: Vec<RunningActivity>,
+    /// The Activity window currently open, if any. Dropping it closes the
+    /// window; the UI also sends [`Command::LeaveActivity`] so the server
+    /// drops the participant.
+    activity_window: Option<ActivityWindow>,
+    /// Events coming from the Activity window's webview (messages the web app
+    /// sent, and the window closing).
+    activity_out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ActivityWindowEvent>>,
+
     // role management
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
@@ -660,6 +679,10 @@ impl App {
             thread_messages: Vec::new(),
             thread_input: String::new(),
             new_thread: None,
+            activities: Vec::new(),
+            running_activities: Vec::new(),
+            activity_window: None,
+            activity_out_rx: None,
             view: MainView::Chat,
             role_editor: None,
             channel_overrides_editor: None,
@@ -1091,6 +1114,18 @@ impl App {
                 self.invite = Some(invite);
                 self.show_invite = true;
             }
+            Event::Activities(activities) => {
+                self.activities = activities;
+            }
+            Event::RunningActivities {
+                channel_id,
+                activities,
+            } => {
+                // Only apply if this is still the open channel.
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    self.running_activities = activities;
+                }
+            }
             Event::LoggedOut => {
                 self.reset_to_auth();
             }
@@ -1482,6 +1517,192 @@ impl App {
             ServerEvent::CommandInvoked { .. }
             | ServerEvent::MessageDeleted { .. }
             | ServerEvent::Ready => {}
+            // An Activity started in a channel, or its participant list
+            // changed (ticket #17). Keep the channel's running-activities
+            // list and the open window in sync.
+            ServerEvent::ActivityStarted {
+                channel_id,
+                activity,
+                participants,
+                ..
+            } => {
+                // If the open window is this Activity, refresh its
+                // participant list.
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity.id {
+                        window.send(WindowCommand::SetParticipants(participants.clone()));
+                    }
+                }
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    match self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity.id)
+                    {
+                        Some(running) => running.participants = participants,
+                        None => self.running_activities.push(RunningActivity {
+                            activity,
+                            participants,
+                        }),
+                    }
+                }
+            }
+            // A member joined an Activity that was already running (ticket
+            // #17).
+            ServerEvent::ActivityJoined {
+                channel_id,
+                activity_id,
+                participants,
+                ..
+            } => {
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity_id {
+                        window.send(WindowCommand::SetParticipants(participants.clone()));
+                    }
+                }
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    if let Some(running) = self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity_id)
+                    {
+                        running.participants = participants;
+                    }
+                }
+            }
+            // A member left an Activity (ticket #17).
+            ServerEvent::ActivityLeft {
+                channel_id,
+                activity_id,
+                user_id,
+                ..
+            } => {
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    if let Some(running) = self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity_id)
+                    {
+                        running.participants.retain(|p| p.user_id != user_id);
+                    }
+                }
+            }
+            // A message relayed between Activity participants (ticket #17).
+            // Forward it into the open window if it belongs to it.
+            ServerEvent::ActivityMessage {
+                channel_id,
+                activity_id,
+                from,
+                payload,
+                ..
+            } => {
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity_id {
+                        window.send(WindowCommand::RelayMessage {
+                            from: from.username,
+                            payload,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // -- activities (ticket #17) -----------------------------------------
+
+    /// Open the companion window for an Activity and join it. The first
+    /// member to join starts the Activity; later members join it. The server
+    /// checks that the caller may view the channel before adding them as a
+    /// participant (NFR-2).
+    fn start_activity(&mut self, activity: &Activity) {
+        let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
+            return;
+        };
+        // Close any window already open for another Activity.
+        self.close_activity_window();
+
+        let username = self
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_else(|| "you".to_string());
+        // The participants we know of: the running list for this Activity, or
+        // none. The server confirms with ActivityStarted/Joined.
+        let participants: Vec<carbonis_protocol::ActivityParticipant> = self
+            .running_activities
+            .iter()
+            .find(|r| r.activity.id == activity.id)
+            .map(|r| r.participants.clone())
+            .unwrap_or_default();
+
+        // Resolve the Activity URL: the example activity is served by the
+        // server at a relative path, so resolve it against the base URL.
+        let url = resolve_activity_url(&self.session.server_url, &activity.url);
+
+        let (window, out_rx) = ActivityWindow::open(
+            channel_id,
+            activity.id,
+            format!("{} — Carbonis", activity.name),
+            url,
+            username,
+            participants,
+        );
+        self.activity_window = Some(window);
+        self.activity_out_rx = Some(out_rx);
+
+        // Ask the server to add us as a participant.
+        self.net.send(Command::JoinActivity {
+            channel_id,
+            activity_id: activity.id,
+        });
+    }
+
+    /// Close the open Activity window and leave the Activity on the server.
+    fn close_activity_window(&mut self) {
+        if let Some(window) = self.activity_window.take() {
+            let channel_id = window.channel_id;
+            let activity_id = window.activity_id;
+            // Dropping the window asks the window thread to exit.
+            drop(window);
+            self.activity_out_rx = None;
+            // Tell the server to drop us as a participant.
+            self.net.send(Command::LeaveActivity {
+                channel_id,
+                activity_id,
+            });
+        }
+    }
+
+    /// Drain events from the Activity window's webview: messages the web app
+    /// sent are relayed to the other participants, and a closed window leaves
+    /// the Activity.
+    fn drain_activity_window(&mut self) {
+        let mut closed = false;
+        if let Some(rx) = &mut self.activity_out_rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    ActivityWindowEvent::Message(payload) => {
+                        if let (Some(window), Some(channel)) =
+                            (&self.activity_window, &self.current_channel)
+                        {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) {
+                                self.net.send(Command::SendActivityMessage {
+                                    channel_id: channel.id,
+                                    activity_id: window.activity_id,
+                                    payload: value,
+                                });
+                            }
+                        }
+                    }
+                    ActivityWindowEvent::Closed => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if closed {
+            self.close_activity_window();
         }
     }
 
@@ -1840,6 +2061,13 @@ impl App {
         }
         self.load_posts();
         self.load_threads();
+        // Activities running in this channel, and the catalog of Activities
+        // that can be started here (ticket #17).
+        self.running_activities.clear();
+        self.net.send(Command::ListActivities);
+        self.net.send(Command::ListChannelActivities {
+            channel_id: channel.id,
+        });
     }
 
     /// Ask the server for a voice access token and connect to the media
@@ -2803,6 +3031,19 @@ impl App {
         self.view = MainView::Search;
     }
 
+    /// Open the Activities screen for the current channel (ticket #17). It
+    /// shows the catalogue of Activities and those already running here.
+    fn open_activities(&mut self) {
+        self.view = MainView::Activities;
+        // Refresh the catalogue and the running list for this channel.
+        self.net.send(Command::ListActivities);
+        if let Some(channel) = &self.current_channel {
+            self.net.send(Command::ListChannelActivities {
+                channel_id: channel.id,
+            });
+        }
+    }
+
     fn back_to_chat(&mut self) {
         self.view = MainView::Chat;
         self.role_editor = None;
@@ -3125,7 +3366,16 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_activity_window();
         self.handle_ptt_input(ui.ctx());
+
+        // While an Activity window is open, keep polling its event channel so
+        // messages the web app sends are relayed promptly. The window thread
+        // wakes on its own ~30 ms cadence; match it here.
+        if self.activity_window.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
 
         // When a timeout expires while the app sits idle, repaint at that
         // moment so the notices and the member list marker clear without any
@@ -3280,6 +3530,7 @@ impl App {
                     MainView::Search => self.ui_search(ui),
                     MainView::Settings => self.ui_server_settings(ui),
                     MainView::ChannelOverrides => self.ui_channel_overrides(ui),
+                    MainView::Activities => self.ui_activities(ui),
                 }
             }
             self.ui_dialogs(ui);
@@ -3480,6 +3731,23 @@ impl App {
                     let selected = self.view == MainView::Events;
                     if ui.add(Button::tonal("Events").full_width()).clicked() {
                         self.open_events();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Activities (embedded games and apps) for the current channel.
+                // Every member may see and join them; the server checks that the
+                // caller may view the channel before adding them as a
+                // participant (NFR-2).
+                if self.current_channel.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Activities;
+                    if ui.add(Button::tonal("Activities").full_width()).clicked() {
+                        self.open_activities();
                     }
                     if selected {
                         ui.label(RichText::new("open").small().weak());
@@ -5684,6 +5952,140 @@ impl App {
         }
     }
 
+    // -- activities (ticket #17) ------------------------------------------
+
+    /// The Activities screen for the current channel: the Activities already
+    /// running here, and the catalogue of Activities that can be started. An
+    /// Activity is a web app run in a sandboxed companion window; the server
+    /// checks that the caller may view the channel before adding them as a
+    /// participant (NFR-2).
+    fn ui_activities(&mut self, ui: &mut Ui) {
+        let Some(channel) = self.current_channel.clone() else {
+            self.back_to_chat();
+            return;
+        };
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Activities").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!("#{} — embedded games and apps", channel.name))
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Snapshot what the UI reads so the buttons can borrow `self` mutably.
+        let running = self.running_activities.clone();
+        let catalogue = self.activities.clone();
+        let open_activity_id = self.activity_window.as_ref().map(|w| w.activity_id);
+
+        let mut action: Option<ActivityAction> = None;
+
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            // Activities already running in this channel.
+            ui.label(RichText::new("Running now").strong());
+            ui.add_space(4.0);
+            if running.is_empty() {
+                ui.label(RichText::new("Nothing is running in this channel yet.").weak());
+            }
+            for running_activity in &running {
+                let is_open = open_activity_id == Some(running_activity.activity.id);
+                self.ui_running_activity_card(ui, running_activity, is_open, &mut action);
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // The catalogue of Activities that can be started here.
+            ui.label(RichText::new("Available").strong());
+            ui.add_space(4.0);
+            if catalogue.is_empty() {
+                ui.label(RichText::new("No Activities are registered yet.").weak());
+            }
+            for activity in &catalogue {
+                self.ui_activity_card(ui, activity, &mut action);
+            }
+        });
+
+        if let Some(action) = action {
+            match action {
+                ActivityAction::Start(activity) => self.start_activity(&activity),
+            }
+        }
+    }
+
+    /// One card for an Activity already running in the channel: its name, who
+    /// is taking part, and a button to open (or re-open) its window.
+    fn ui_running_activity_card(
+        &mut self,
+        ui: &mut Ui,
+        running_activity: &RunningActivity,
+        is_open: bool,
+        action: &mut Option<ActivityAction>,
+    ) {
+        let activity = running_activity.activity.clone();
+        let participants = running_activity.participants.clone();
+        let names: Vec<String> = participants.iter().map(|p| p.username.clone()).collect();
+
+        Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&activity.name).strong());
+                    if !activity.description.is_empty() {
+                        ui.label(RichText::new(&activity.description).small().weak());
+                    }
+                    let who = if names.is_empty() {
+                        "no one yet".to_string()
+                    } else {
+                        names.join(", ")
+                    };
+                    ui.label(RichText::new(format!("Taking part: {who}")).small());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if is_open { "Open" } else { "Join" };
+                    if ui.add(Button::filled(label)).clicked() {
+                        *action = Some(ActivityAction::Start(activity.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// One card for a catalogue Activity: its name, description and a button
+    /// to start it in the channel.
+    fn ui_activity_card(
+        &mut self,
+        ui: &mut Ui,
+        activity: &Activity,
+        action: &mut Option<ActivityAction>,
+    ) {
+        Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&activity.name).strong());
+                    if !activity.description.is_empty() {
+                        ui.label(RichText::new(&activity.description).small().weak());
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::filled("Start")).clicked() {
+                        *action = Some(ActivityAction::Start(activity.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
     // -- message search ---------------------------------------------------
 
     /// The message-search screen: a search box and the matching messages the
@@ -6830,6 +7232,13 @@ enum RoleAction {
     },
 }
 
+/// What the user asked the Activities screen to do, collected during drawing
+/// and applied afterwards so the UI never borrows `self` twice.
+enum ActivityAction {
+    /// Start (or join) an Activity in the current channel.
+    Start(Activity),
+}
+
 /// What the user asked the events screen to do, collected during drawing and
 /// applied afterwards so the UI never borrows `self` twice.
 enum EventAction {
@@ -7115,6 +7524,17 @@ fn quote_excerpt(text: &str) -> String {
 /// True on the frame the Enter key is pressed.
 fn ctx_input_enter(ui: &Ui) -> bool {
     ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+/// Resolve an Activity URL against the server's base URL. The built-in
+/// example activity is served by the server at a relative path, so it is
+/// resolved here; a registered Activity may already have an absolute URL.
+fn resolve_activity_url(base_url: &str, url: &str) -> String {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        url.to_string()
+    } else {
+        format!("{}{}", base_url.trim_end_matches('/'), url)
+    }
 }
 
 #[cfg(test)]

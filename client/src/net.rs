@@ -6,20 +6,20 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, AuditLogResponse, AuthResponse, Channel, ChannelFollow,
-    ChannelKind, ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
-    ConversationMessagesResponse, CreateChannelRequest, CreateEventRequest, CreateForumPostRequest,
-    CreateOnboardingQuestionRequest, CreateRoleRequest, CreateServerRequest, CreateThreadRequest,
-    ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, Invite, InvokeCommandRequest,
-    LoginRequest, Message, MessagesResponse, ModerationRequest, OnboardingStatus, Permissions,
-    RegisterRequest, Role, ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail,
-    ServerEvent, SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest,
-    SlashCommand, StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread,
-    ThreadsResponse, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
-    UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse,
-    WelcomeScreen,
+    invite_code_from_input, Activity, Attachment, AuditLogResponse, AuthResponse, Channel,
+    ChannelFollow, ChannelKind, ChannelOverride, ClientEvent, CompleteOnboardingRequest,
+    Conversation, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
+    CreateEventRequest, CreateForumPostRequest, CreateOnboardingQuestionRequest, CreateRoleRequest,
+    CreateServerRequest, CreateThreadRequest, ErrorBody, FollowChannelRequest, ForumPost,
+    ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse,
+    ModerationRequest, OnboardingStatus, Permissions, RegisterRequest, Role, RunningActivity,
+    ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
+    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, SlashCommand,
+    StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse,
+    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest,
+    UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse, WelcomeScreen,
 };
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite;
 use uuid::Uuid;
@@ -391,6 +391,33 @@ pub enum Command {
         conversation_id: Uuid,
         content: String,
     },
+    /// The Activities registered on the server, so the UI can offer them in a
+    /// channel (ticket #17).
+    ListActivities,
+    /// The Activities currently running in a channel, with their
+    /// participants (ticket #17).
+    ListChannelActivities {
+        channel_id: Uuid,
+    },
+    /// Start or join an Activity in a channel. The server checks that the
+    /// caller may view the channel before adding them as a participant
+    /// (NFR-2).
+    JoinActivity {
+        channel_id: Uuid,
+        activity_id: Uuid,
+    },
+    /// Leave an Activity running in a channel.
+    LeaveActivity {
+        channel_id: Uuid,
+        activity_id: Uuid,
+    },
+    /// Send a message to the other participants of an Activity. The server
+    /// relays it over the WebSocket to the Activity's participants.
+    SendActivityMessage {
+        channel_id: Uuid,
+        activity_id: Uuid,
+        payload: serde_json::Value,
+    },
 }
 
 /// Background -> UI.
@@ -533,6 +560,14 @@ pub enum Event {
     },
     /// An attachment was downloaded and saved to disk (ticket #21).
     AttachmentDownloaded(String),
+    /// The Activities registered on the server (ticket #17).
+    Activities(Vec<Activity>),
+    /// The Activities currently running in a channel, with their
+    /// participants (ticket #17).
+    RunningActivities {
+        channel_id: Uuid,
+        activities: Vec<RunningActivity>,
+    },
     Error(String),
     LoggedOut,
 }
@@ -627,7 +662,10 @@ async fn background(
 
     // Events coming from the WebSocket reader task.
     let (ws_evt_tx, mut ws_evt_rx) = mpsc::unbounded_channel::<WsEvent>();
-    tokio::spawn(ws_reader(ws_control_rx, ws_evt_tx));
+    // Frames the UI sends over the WebSocket (Activity join/leave/message).
+    // The reader task forwards them to the server (ticket #17).
+    let (frame_tx, frame_rx) = mpsc::unbounded_channel::<ClientEvent>();
+    tokio::spawn(ws_reader(ws_control_rx, ws_evt_tx, frame_rx));
 
     let send = |evt: Event| {
         ctx.request_repaint();
@@ -638,7 +676,7 @@ async fn background(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                handle_command(&mut state, cmd, &evt_tx, &ws_control_tx, &ctx).await;
+                handle_command(&mut state, cmd, &evt_tx, &ws_control_tx, &frame_tx, &ctx).await;
             }
             ws = ws_evt_rx.recv() => {
                 let Some(ws) = ws else { break };
@@ -703,6 +741,7 @@ async fn handle_command(
     cmd: Command,
     evt_tx: &mpsc::UnboundedSender<Event>,
     ws_control_tx: &watch::Sender<Option<(String, String)>>,
+    frame_tx: &mpsc::UnboundedSender<ClientEvent>,
     ctx: &egui::Context,
 ) {
     let send = |evt: Event| {
@@ -2196,6 +2235,90 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::ListActivities => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match get_json::<Vec<Activity>>(
+                &state.http,
+                &state.base_url,
+                "/api/activities",
+                Some(&token),
+            )
+            .await
+            {
+                Ok(activities) => send(Event::Activities(activities)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::ListChannelActivities { channel_id } => {
+            refresh_running_activities(state, channel_id, evt_tx, ctx).await;
+        }
+        Command::JoinActivity {
+            channel_id,
+            activity_id,
+        } => {
+            // Ask the server to add us as a participant. The server checks
+            // that we may view the channel before doing so (NFR-2) and
+            // broadcasts the new participant list to everyone in the
+            // Activity.
+            let _ = frame_tx.send(ClientEvent::ActivityJoin {
+                channel_id,
+                activity_id,
+            });
+            // Refresh the channel's running-activities list so the UI shows
+            // the Activity we just joined.
+            refresh_running_activities(state, channel_id, evt_tx, ctx).await;
+        }
+        Command::LeaveActivity {
+            channel_id,
+            activity_id,
+        } => {
+            let _ = frame_tx.send(ClientEvent::ActivityLeave {
+                channel_id,
+                activity_id,
+            });
+            refresh_running_activities(state, channel_id, evt_tx, ctx).await;
+        }
+        Command::SendActivityMessage {
+            channel_id,
+            activity_id,
+            payload,
+        } => {
+            // Relay an opaque payload to the other participants of the
+            // Activity. The server forwards it unchanged.
+            let _ = frame_tx.send(ClientEvent::ActivityMessage {
+                channel_id,
+                activity_id,
+                payload,
+            });
+        }
+    }
+}
+
+/// Fetch the Activities running in `channel_id` and push them to the UI. Used
+/// after joining or leaving so the channel's activity list stays current.
+async fn refresh_running_activities(
+    state: &State,
+    channel_id: Uuid,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    ctx: &egui::Context,
+) {
+    let Some(token) = state.token.clone() else {
+        return;
+    };
+    let Some(server_id) = state.current_server else {
+        return;
+    };
+    let path = format!("/api/servers/{server_id}/channels/{channel_id}/activities");
+    if let Ok(activities) =
+        get_json::<Vec<RunningActivity>>(&state.http, &state.base_url, &path, Some(&token)).await
+    {
+        ctx.request_repaint();
+        let _ = evt_tx.send(Event::RunningActivities {
+            channel_id,
+            activities,
+        });
     }
 }
 
@@ -2304,6 +2427,7 @@ enum WsOutcome {
 async fn ws_reader(
     mut control: watch::Receiver<Option<(String, String)>>,
     evt_tx: mpsc::UnboundedSender<WsEvent>,
+    mut frame_rx: mpsc::UnboundedReceiver<ClientEvent>,
 ) {
     let mut backoff = std::time::Duration::from_millis(500);
     loop {
@@ -2318,7 +2442,7 @@ async fn ws_reader(
             }
         };
 
-        let result = stream_ws(&base_url, &token, &evt_tx).await;
+        let result = stream_ws(&base_url, &token, &evt_tx, &mut frame_rx).await;
         match result {
             WsOutcome::Clean => {
                 backoff = std::time::Duration::from_millis(500);
@@ -2341,6 +2465,7 @@ async fn stream_ws(
     base_url: &str,
     token: &str,
     evt_tx: &mpsc::UnboundedSender<WsEvent>,
+    frame_rx: &mut mpsc::UnboundedReceiver<ClientEvent>,
 ) -> WsOutcome {
     let ws_url = match rewrite_scheme(base_url) {
         Some(base) => format!("{}/api/ws?token={}", base.trim_end_matches('/'), token),
@@ -2357,20 +2482,40 @@ async fn stream_ws(
         return WsOutcome::Failed;
     }
 
-    let (_sink, mut stream) = ws_stream.split();
+    let (mut sink, mut stream) = ws_stream.split();
     // Signal that we are connected; the background task will catch up.
     let _ = evt_tx.send(WsEvent::Ready);
 
-    while let Some(msg) = stream.next().await {
-        match msg {
-            Ok(tungstenite::Message::Text(text)) => {
-                if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
-                    let _ = evt_tx.send(WsEvent::Event(Box::new(event)));
+    loop {
+        tokio::select! {
+            // Frames the UI wants to send (Activity join/leave/message). The
+            // socket is otherwise push-only; these drive the Activity relay
+            // (ticket #17).
+            frame = frame_rx.recv() => {
+                if let Some(event) = frame {
+                    let json = match serde_json::to_string(&event) {
+                        Ok(json) => json,
+                        Err(_) => continue,
+                    };
+                    if sink.send(tungstenite::Message::Text(json.into())).await.is_err() {
+                        return WsOutcome::Failed;
+                    }
+                }
+                // If the background task is gone, the channel closes and
+                // `frame` is `None`; there is nothing more to send.
+            }
+            msg = stream.next() => {
+                match msg {
+                    Some(Ok(tungstenite::Message::Text(text))) => {
+                        if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
+                            let _ = evt_tx.send(WsEvent::Event(Box::new(event)));
+                        }
+                    }
+                    Some(Ok(tungstenite::Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => return WsOutcome::Failed,
                 }
             }
-            Ok(tungstenite::Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(_) => return WsOutcome::Failed,
         }
     }
     WsOutcome::Clean
