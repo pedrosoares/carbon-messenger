@@ -1024,6 +1024,11 @@ pub struct VoiceTokenResponse {
     /// microphone when this is false: the media server would reject the
     /// publish and fail the whole connection.
     pub can_publish: bool,
+    /// Whether the token allows sharing a screen, window or game. The server
+    /// sets this from the member's Stream permission (ticket #28). Missing in
+    /// responses from older servers, which means no share.
+    #[serde(default)]
+    pub can_stream: bool,
 }
 
 /// The body for creating an incoming webhook.

@@ -13,12 +13,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use futures_util::StreamExt;
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::stats::RtcStats;
+use livekit::webrtc::video_source::native::NativeVideoSource;
+use livekit::webrtc::video_source::RtcVideoSource;
+use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit::PlatformAudio;
+
+use crate::screen::{self, CaptureTarget, ScreenCapture, ShareFrame};
 use tokio::sync::{mpsc, watch};
 use webrtc_sys::apm::ffi::create_apm;
 
@@ -64,6 +70,24 @@ pub struct VoiceState {
     pub participants: Vec<VoiceParticipant>,
     /// The last error, shown to the user until the next successful join.
     pub error: Option<String>,
+    /// Whether the server lets the user share a screen in this channel
+    /// (ticket #28). Set from the voice-token response before joining.
+    pub can_stream: bool,
+    /// The user is sharing their screen right now.
+    pub sharing: bool,
+    /// Everyone in the channel who is sharing a screen, the local user included.
+    pub screen_shares: Vec<ScreenShare>,
+}
+
+/// A screen share in the channel (ticket #28).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenShare {
+    /// The sharer's media-server identity; keys the frames in [`VoiceManager::share_frame`].
+    pub identity: String,
+    /// The name shown for the sharer.
+    pub sharer: String,
+    /// The share is the local user's own.
+    pub is_self: bool,
 }
 
 impl VoiceState {
@@ -75,6 +99,8 @@ impl VoiceState {
         self.status = VoiceStatus::Connecting;
         self.error = None;
         self.participants.clear();
+        self.screen_shares.clear();
+        self.sharing = false;
     }
 
     /// The panel state after a successful (re)join: the new channel, with the
@@ -113,6 +139,10 @@ pub enum VoiceCommand {
         can_publish: bool,
     },
     Leave,
+    /// Start sharing the given screen or window into the current channel.
+    StartShare(CaptureTarget),
+    /// Stop the screen share; viewers see it end.
+    StopShare,
     SetMuted(bool),
     SetDeafened(bool),
     /// Turn client-side microphone noise suppression on or off. Applied to
@@ -184,7 +214,13 @@ impl Default for PttControl {
 pub struct VoiceManager {
     tx: mpsc::UnboundedSender<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
+    /// The latest decoded frame of each sharer, keyed by identity.
+    frames: Frames,
 }
+
+/// The latest decoded frame per sharer, shared between the voice task (which
+/// writes it) and the UI (which reads it).
+type Frames = Arc<Mutex<HashMap<String, Arc<ShareFrame>>>>;
 
 impl VoiceManager {
     /// Starts the voice task on the given runtime handle.
@@ -195,9 +231,32 @@ impl VoiceManager {
     pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context, ptt: PttControl) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(VoiceState::default()));
+        let frames: Frames = Arc::new(Mutex::new(HashMap::new()));
         let task_state = Arc::clone(&state);
-        handle.spawn(async move { run(&mut rx, task_state, ctx, ptt).await });
-        Self { tx, state }
+        let task_frames = Arc::clone(&frames);
+        handle.spawn(async move { run(&mut rx, task_state, task_frames, ctx, ptt).await });
+        Self { tx, state, frames }
+    }
+
+    /// The latest frame of a sharer, if one has arrived.
+    pub fn share_frame(&self, identity: &str) -> Option<Arc<ShareFrame>> {
+        self.frames.lock().unwrap().get(identity).cloned()
+    }
+
+    /// Starts sharing `target` into the current channel.
+    pub fn start_share(&self, target: CaptureTarget) {
+        let _ = self.tx.send(VoiceCommand::StartShare(target));
+    }
+
+    /// Stops the current screen share.
+    pub fn stop_share(&self) {
+        let _ = self.tx.send(VoiceCommand::StopShare);
+    }
+
+    /// Records whether the user may share a screen in the channel they are
+    /// about to join, from the server's token response (ticket #28).
+    pub fn set_can_stream(&self, can_stream: bool) {
+        self.state.lock().unwrap().can_stream = can_stream;
     }
 
     /// A snapshot of the current voice state.
@@ -264,6 +323,27 @@ struct Session {
     level_poll: tokio::time::Interval,
     /// When each participant's audio was last above [`SPEAKING_LEVEL`].
     last_loud: HashMap<ParticipantIdentity, Instant>,
+    /// The local user's screen share, while they share one (ticket #28).
+    share: Option<Share>,
+    /// The decoding tasks for other people's screen shares, by identity, with
+    /// the track sid each one decodes. Aborted when the share ends or the
+    /// session closes.
+    viewers: HashMap<String, (String, tokio::task::JoinHandle<()>)>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        for (_, handle) in self.viewers.values() {
+            handle.abort();
+        }
+    }
+}
+
+/// The local user's running screen share: the published track and the capture
+/// that feeds it. Dropping it stops the capture.
+struct Share {
+    sid: TrackSid,
+    _capture: ScreenCapture,
 }
 
 /// Keeps the client-side microphone capture alive. Dropping it stops the cpal
@@ -355,6 +435,7 @@ async fn do_join<C, Fut>(
 async fn run(
     rx: &mut mpsc::UnboundedReceiver<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
+    frames: Frames,
     ctx: egui::Context,
     ptt: PttControl,
 ) {
@@ -403,7 +484,8 @@ async fn run(
                         )
                         .await;
                     }
-                    VoiceCommand::Leave => {}
+                    VoiceCommand::Leave | VoiceCommand::StartShare(_) | VoiceCommand::StopShare => {
+                    }
                     VoiceCommand::SetMuted(m) => muted = m,
                     VoiceCommand::SetDeafened(d) => deafened = d,
                     VoiceCommand::SetNoiseSuppression(ns) => {
@@ -430,6 +512,7 @@ async fn run(
                             | RoomEvent::TrackSubscribed { .. }
                             | RoomEvent::ActiveSpeakersChanged { .. } => {
                                 refresh_participants(sess, &state);
+                                refresh_shares(sess, &state, &frames, &ctx);
                                 ctx.request_repaint();
                                 // A track published while deafened must start
                                 // disabled.
@@ -439,6 +522,7 @@ async fn run(
                                 // The server dropped us; the room is final.
                                 let _ = sess.room.close().await;
                                 session = None;
+                                clear_shares(&state, &frames);
                                 let mut s = state.lock().unwrap();
                                 s.status = VoiceStatus::Disconnected;
                                 s.channel_id = None;
@@ -464,12 +548,26 @@ async fn run(
                         let Some(cmd) = cmd else { break };
                         match cmd {
                             VoiceCommand::Leave => {
+                                // Leaving ends the user's screen share for
+                                // everyone: the room closes with its tracks.
                                 let _ = sess.room.close().await;
                                 session = None;
+                                clear_shares(&state, &frames);
                                 let mut s = state.lock().unwrap();
                                 s.status = VoiceStatus::Disconnected;
                                 s.channel_id = None;
                                 s.participants.clear();
+                            }
+                            VoiceCommand::StartShare(target) => {
+                                if let Err(err) = start_share(sess, target).await {
+                                    state.lock().unwrap().error =
+                                        Some(format!("Could not share screen: {err}"));
+                                }
+                                refresh_shares(sess, &state, &frames, &ctx);
+                            }
+                            VoiceCommand::StopShare => {
+                                stop_share(sess).await;
+                                refresh_shares(sess, &state, &frames, &ctx);
                             }
                             VoiceCommand::SetMuted(m) => {
                                 muted = m;
@@ -507,6 +605,7 @@ async fn run(
                                 // click moves the user to the new channel.
                                 let _ = sess.room.close().await;
                                 session = None;
+                                clear_shares(&state, &frames);
                                 // Copy the PTT state out first: the borrow
                                 // guard must not live across the await below.
                                 let ptt = *ptt_rx.borrow();
@@ -615,7 +714,149 @@ async fn connect(
         ns_flag,
         level_poll: tokio::time::interval(LEVEL_POLL),
         last_loud: HashMap::new(),
+        share: None,
+        viewers: HashMap::new(),
     })
+}
+
+/// Starts sharing `target`: captures it and publishes the frames as a screen
+/// share track. The media server refuses the publish when the token lacks the
+/// screen share source (no Stream permission), and the error is returned.
+async fn start_share(sess: &mut Session, target: CaptureTarget) -> Result<(), String> {
+    if sess.share.is_some() {
+        return Err("you are already sharing".into());
+    }
+    let source = NativeVideoSource::new(screen::initial_resolution(&target), true);
+    let capture = screen::start(target, source.clone())?;
+    let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
+    let publish = TrackPublishOptions {
+        source: TrackSource::Screenshare,
+        ..Default::default()
+    };
+    let publication = sess
+        .room
+        .local_participant()
+        .publish_track(LocalTrack::Video(track), publish)
+        .await
+        .map_err(|e| format!("{e}"))?;
+    sess.share = Some(Share {
+        sid: publication.sid(),
+        _capture: capture,
+    });
+    Ok(())
+}
+
+/// Stops the local user's screen share and unpublishes its track, so the
+/// viewers see it end.
+async fn stop_share(sess: &mut Session) {
+    if let Some(share) = sess.share.take() {
+        let _ = sess
+            .room
+            .local_participant()
+            .unpublish_track(&share.sid)
+            .await;
+    }
+}
+
+/// Brings the viewers in line with the room: a decoding task for every
+/// screen share in the channel, none for a share that has ended, and the
+/// shares list the UI shows. Called on every room event that can change
+/// who shares.
+fn refresh_shares(
+    sess: &mut Session,
+    state: &Arc<Mutex<VoiceState>>,
+    frames: &Frames,
+    ctx: &egui::Context,
+) {
+    let mut shares = Vec::new();
+    let mut live: HashMap<String, String> = HashMap::new();
+
+    let local = sess.room.local_participant();
+    if sess.share.is_some() {
+        shares.push(ScreenShare {
+            identity: local.identity().to_string(),
+            sharer: local.name(),
+            is_self: true,
+        });
+    }
+
+    for remote in sess.room.remote_participants().values() {
+        let identity = remote.identity().to_string();
+        for publication in remote.track_publications().values() {
+            if publication.source() != TrackSource::Screenshare {
+                continue;
+            }
+            let Some(RemoteTrack::Video(track)) = publication.track() else {
+                continue;
+            };
+            let sid = publication.sid().to_string();
+            // A new share from the same person replaces the old viewer.
+            let stale = sess
+                .viewers
+                .get(&identity)
+                .is_some_and(|(old, _)| *old != sid);
+            if stale {
+                if let Some((_, handle)) = sess.viewers.remove(&identity) {
+                    handle.abort();
+                }
+            }
+            if !sess.viewers.contains_key(&identity) {
+                let handle = spawn_viewer(track, identity.clone(), Arc::clone(frames), ctx.clone());
+                sess.viewers.insert(identity.clone(), (sid.clone(), handle));
+            }
+            live.insert(identity.clone(), sid);
+            shares.push(ScreenShare {
+                identity: identity.clone(),
+                sharer: remote.name(),
+                is_self: false,
+            });
+        }
+    }
+
+    // Shares that ended: stop decoding and forget the last frame.
+    let ended: Vec<String> = sess
+        .viewers
+        .keys()
+        .filter(|identity| !live.contains_key(*identity))
+        .cloned()
+        .collect();
+    for identity in ended {
+        if let Some((_, handle)) = sess.viewers.remove(&identity) {
+            handle.abort();
+        }
+        frames.lock().unwrap().remove(&identity);
+    }
+
+    let mut s = state.lock().unwrap();
+    s.sharing = sess.share.is_some();
+    s.screen_shares = shares;
+}
+
+/// Decodes one remote screen share into RGBA frames for the UI, keeping only
+/// the latest frame per sharer.
+fn spawn_viewer(
+    track: RemoteVideoTrack,
+    identity: String,
+    frames: Frames,
+    ctx: egui::Context,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stream = NativeVideoStream::new(track.rtc_track());
+        while let Some(frame) = stream.next().await {
+            let decoded = Arc::new(screen::i420_to_rgba(&frame.buffer.to_i420()));
+            frames.lock().unwrap().insert(identity.clone(), decoded);
+            ctx.request_repaint();
+        }
+    })
+}
+
+/// Clears the screen share state when the channel is left or lost. The
+/// session's viewers are aborted when the session is dropped.
+fn clear_shares(state: &Arc<Mutex<VoiceState>>, frames: &Frames) {
+    frames.lock().unwrap().clear();
+    let mut s = state.lock().unwrap();
+    s.sharing = false;
+    s.screen_shares.clear();
 }
 
 /// Starts the client-side microphone capture: a cpal input stream feeds a

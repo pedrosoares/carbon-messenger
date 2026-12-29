@@ -344,6 +344,110 @@ async fn voice_token_refused_for_text_channel() {
 }
 
 // ---------------------------------------------------------------------------
+// screen sharing (ticket #28): only members with Stream get the share source
+// ---------------------------------------------------------------------------
+
+/// Sets the `@everyone` role's permissions, the default for every member.
+async fn set_everyone_permissions(
+    server: &TestServer,
+    owner_token: &str,
+    server_id: Uuid,
+    permissions: Permissions,
+) {
+    let detail = server_detail(server, owner_token, server_id).await;
+    let everyone = detail.roles.iter().find(|r| r.name == "@everyone").unwrap();
+    let resp = reqwest::Client::new()
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", server_id, everyone.id)))
+        .bearer_auth(owner_token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: None,
+            permissions: Some(permissions),
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+}
+
+#[tokio::test]
+async fn screen_share_source_needs_stream_permission() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+
+    let srv = create_server(&server, &alice.token, "Stream").await;
+    let voice = create_channel(&server, &alice.token, srv.id, "Lounge", ChannelKind::Voice).await;
+    let invite = create_invite(&server, &alice.token, srv.id).await;
+    join(&server, &bob.token, &invite.code).await;
+    let path = voice_token_path(srv.id, voice.id);
+
+    // The default member role has no Stream: Bob may join and speak, but his
+    // token does not carry the screen share source, and the response says so.
+    let resp = reqwest::Client::new()
+        .post(server.url(&path))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: VoiceTokenResponse = resp.json().await.unwrap();
+    assert!(!body.can_stream);
+    let claims = jwt_claims(&body.token);
+    let sources = claims["video"]["canPublishSources"].as_array().unwrap();
+    assert!(sources.iter().any(|s| s == "microphone"));
+    assert!(!sources.iter().any(|s| s == "screen_share"));
+
+    // The owner holds every permission, so the share source is granted.
+    let resp = reqwest::Client::new()
+        .post(server.url(&path))
+        .bearer_auth(&alice.token)
+        .send()
+        .await
+        .unwrap();
+    let body: VoiceTokenResponse = resp.json().await.unwrap();
+    assert!(body.can_stream);
+    let claims = jwt_claims(&body.token);
+    let sources = claims["video"]["canPublishSources"].as_array().unwrap();
+    assert!(sources.iter().any(|s| s == "screen_share"));
+
+    // Granting Stream to everyone lets Bob share; taking it back refuses him.
+    set_everyone_permissions(
+        &server,
+        &alice.token,
+        srv.id,
+        Permissions::DEFAULT | Permissions::STREAM,
+    )
+    .await;
+    let body: VoiceTokenResponse = reqwest::Client::new()
+        .post(server.url(&path))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(body.can_stream);
+
+    set_everyone_permissions(&server, &alice.token, srv.id, Permissions::DEFAULT).await;
+    let body: VoiceTokenResponse = reqwest::Client::new()
+        .post(server.url(&path))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!body.can_stream);
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
 // a timed-out member cannot join voice (ticket #7 rule)
 // ---------------------------------------------------------------------------
 

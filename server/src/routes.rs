@@ -766,16 +766,25 @@ async fn voice_token(
         can_publish
     };
 
+    // Screen sharing (ticket #28): only members with Stream may publish the
+    // screen share source. The media server enforces it through the token.
+    let can_stream =
+        permissions::check(&state, user.id, Action::Stream, server_id, Some(channel_id))
+            .await
+            .is_ok();
+
     let token = state.voice.access_token(&ParticipantGrant {
         identity: user.id.to_string(),
         display_name: user.username.clone(),
         room: channel_id.to_string(),
         can_publish,
+        can_stream,
     });
     Ok(Json(VoiceTokenResponse {
         url: state.voice.url().to_string(),
         token,
         can_publish,
+        can_stream,
     }))
 }
 
