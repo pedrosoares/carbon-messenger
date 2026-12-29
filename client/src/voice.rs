@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use livekit::prelude::*;
 use livekit::webrtc::stats::RtcStats;
 use livekit::PlatformAudio;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// How often the audio levels are read to decide who is speaking.
 const LEVEL_POLL: Duration = Duration::from_millis(150);
@@ -72,6 +72,64 @@ pub enum VoiceCommand {
     SetDeafened(bool),
 }
 
+/// The push-to-talk state, shared between the settings UI, the global-hotkey
+/// listener and the voice task (ticket #26).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PttState {
+    /// Push-to-talk mode is on: the microphone is only sent while the bound
+    /// key is held.
+    pub enabled: bool,
+    /// The bound key is currently held down.
+    pub pressed: bool,
+}
+
+/// The handle the settings UI and the global-hotkey listener hold. Cloning is
+/// cheap; it is a sender for the shared [`PttState`].
+#[derive(Clone)]
+pub struct PttControl {
+    tx: watch::Sender<PttState>,
+}
+
+impl PttControl {
+    pub fn new() -> Self {
+        Self {
+            tx: watch::channel(PttState::default()).0,
+        }
+    }
+
+    /// Turns push-to-talk mode on or off. Turning it off also releases the
+    /// key, so the microphone cannot stay muted-open by a stuck press.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.tx.send_modify(|s| {
+            s.enabled = enabled;
+            if !enabled {
+                s.pressed = false;
+            }
+        });
+    }
+
+    /// Records that the bound key is held (or released).
+    pub fn set_pressed(&self, pressed: bool) {
+        self.tx.send_modify(|s| s.pressed = pressed);
+    }
+
+    /// A snapshot of the current state.
+    pub fn state(&self) -> PttState {
+        *self.tx.borrow()
+    }
+
+    /// A receiver for the voice task to follow changes.
+    pub fn subscribe(&self) -> watch::Receiver<PttState> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for PttControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The handle the UI holds. Cloning is cheap; the task lives for the app's
 /// lifetime.
 #[derive(Clone)]
@@ -86,11 +144,11 @@ impl VoiceManager {
     /// `ctx` is used to wake the UI whenever the voice state changes, so the
     /// panel updates without the user moving or clicking (as `net::spawn`
     /// does for chat events).
-    pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context) -> Self {
+    pub fn spawn(handle: &tokio::runtime::Handle, ctx: egui::Context, ptt: PttControl) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let state = Arc::new(Mutex::new(VoiceState::default()));
         let task_state = Arc::clone(&state);
-        handle.spawn(async move { run(&mut rx, task_state, ctx).await });
+        handle.spawn(async move { run(&mut rx, task_state, ctx, ptt).await });
         Self { tx, state }
     }
 
@@ -137,11 +195,15 @@ async fn run(
     rx: &mut mpsc::UnboundedReceiver<VoiceCommand>,
     state: Arc<Mutex<VoiceState>>,
     ctx: egui::Context,
+    ptt: PttControl,
 ) {
     let mut session: Option<Session> = None;
     // Mute/deafen flags survive a reconnect so the user's choice is kept.
     let mut muted = false;
     let mut deafened = false;
+    // Push-to-talk changes arrive on their own channel; the microphone follows
+    // them while connected.
+    let mut ptt_rx = ptt.subscribe();
 
     loop {
         match session.as_mut() {
@@ -177,7 +239,7 @@ async fn run(
                                 ctx.request_repaint();
                                 // Re-apply the user's flags to the fresh room.
                                 if let Some(sess) = session.as_mut() {
-                                    apply_mute(&sess.room, muted);
+                                    apply_mute(sess, muted, *ptt_rx.borrow());
                                     apply_deafen(&sess.room, deafened);
                                     refresh_participants(sess, &state);
                                     ctx.request_repaint();
@@ -240,6 +302,12 @@ async fn run(
                             ctx.request_repaint();
                         }
                     }
+                    // Push-to-talk: the microphone follows the held key.
+                    _ = ptt_rx.changed() => {
+                        let ptt = *ptt_rx.borrow_and_update();
+                        apply_mute(sess, muted, ptt);
+                        ctx.request_repaint();
+                    }
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else { break };
                         match cmd {
@@ -253,7 +321,7 @@ async fn run(
                             }
                             VoiceCommand::SetMuted(m) => {
                                 muted = m;
-                                apply_mute(&sess.room, m);
+                                apply_mute(sess, m, *ptt_rx.borrow());
                                 state.lock().unwrap().muted = m;
                             }
                             VoiceCommand::SetDeafened(d) => {
@@ -312,12 +380,16 @@ async fn connect(url: &str, token: &str, _display_name: &str) -> Result<Session,
     })
 }
 
-/// Mutes or unmutes the local microphone track.
-fn apply_mute(room: &Room, muted: bool) {
-    let local = room.local_participant();
+/// Applies the effective local mute to the microphone track.
+///
+/// The microphone is muted when the user muted manually, or when push-to-talk
+/// is on and the bound key is not held (ticket #26).
+fn apply_mute(sess: &mut Session, manual_muted: bool, ptt: PttState) {
+    let mute = manual_muted || (ptt.enabled && !ptt.pressed);
+    let local = sess.room.local_participant();
     for publication in local.track_publications().values() {
         if publication.kind() == TrackKind::Audio {
-            if muted {
+            if mute {
                 publication.mute();
             } else {
                 publication.unmute();
