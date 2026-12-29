@@ -7,15 +7,16 @@
 
 use carbonis_protocol::{
     invite_code_from_input, Attachment, AuditLogResponse, AuthResponse, Channel, ChannelFollow,
-    ChannelKind, Conversation, ConversationMessage, ConversationMessagesResponse,
+    ChannelKind, ChannelOverride, Conversation, ConversationMessage, ConversationMessagesResponse,
     CreateChannelRequest, CreateEventRequest, CreateForumPostRequest, CreateRoleRequest,
     CreateServerRequest, CreateThreadRequest, ErrorBody, FollowChannelRequest, ForumPost,
     ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse,
     ModerationRequest, Permissions, RegisterRequest, Role, ScheduledEvent, SearchHit,
-    SendMessageRequest, Server, ServerDetail, ServerEvent, SetInterestRequest,
-    SetMemberRolesRequest, SlashCommand, StartDmRequest, Thread, ThreadsResponse,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse, WelcomeScreen,
+    SendMessageRequest, Server, ServerDetail, ServerEvent, SetChannelOverridesRequest,
+    SetInterestRequest, SetMemberRolesRequest, SlashCommand, StartDmRequest, Thread,
+    ThreadsResponse, TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest,
+    UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse,
+    WelcomeScreen,
 };
 use futures_util::StreamExt;
 use tokio::sync::{mpsc, watch};
@@ -198,6 +199,17 @@ pub enum Command {
         user_id: Uuid,
         role_ids: Vec<Uuid>,
     },
+    /// Load the per-channel permission overrides of one channel (ticket #43).
+    LoadChannelOverrides {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Replace the per-channel permission overrides of one channel (ticket #43).
+    SaveChannelOverrides {
+        server_id: Uuid,
+        channel_id: Uuid,
+        overrides: Vec<ChannelOverride>,
+    },
     /// Time out a member for `duration_secs`.
     TimeoutMember {
         server_id: Uuid,
@@ -372,6 +384,11 @@ pub enum Event {
     InviteCreated(Invite),
     /// The server's roles, ordered by position.
     Roles(Vec<Role>),
+    /// The per-channel permission overrides of one channel (ticket #43).
+    ChannelOverrides {
+        channel_id: Uuid,
+        overrides: Vec<ChannelOverride>,
+    },
     /// The server's upcoming events, soonest first.
     Events(Vec<ScheduledEvent>),
     /// Message search results, newest first (ticket #6).
@@ -409,8 +426,10 @@ pub enum Event {
         prepend: bool,
     },
     /// A file upload finished; the attachment is ready to be attached to a
-    /// message (ticket #21).
-    AttachmentUploaded(Attachment),
+    /// message in `channel_id` (ticket #21). The channel id lets the UI drop
+    /// the result when the user has since switched channels, so a file picked
+    /// in one channel never rides into another channel's composer.
+    AttachmentUploaded(Uuid, Attachment),
     /// An attachment's image was downloaded and decoded to RGBA, ready to be
     /// shown as an inline preview (ticket #21).
     AttachmentImage {
@@ -824,7 +843,7 @@ async fn handle_command(
                 return;
             };
             match upload_attachment_file(state, server_id, channel_id, &path, &token).await {
-                Ok(attachment) => send(Event::AttachmentUploaded(attachment)),
+                Ok(attachment) => send(Event::AttachmentUploaded(channel_id, attachment)),
                 Err(e) => send(Event::Error(e)),
             }
         }
@@ -1321,6 +1340,66 @@ async fn handle_command(
                             .await
                     {
                         send(Event::ServerDetail(detail));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // channel role overrides (ticket #43)
+        // -------------------------------------------------------------------
+        Command::LoadChannelOverrides {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/overrides");
+            match get_json::<Vec<ChannelOverride>>(
+                &state.http,
+                &state.base_url,
+                &path,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(overrides) => send(Event::ChannelOverrides {
+                    channel_id,
+                    overrides,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SaveChannelOverrides {
+            server_id,
+            channel_id,
+            overrides,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = SetChannelOverridesRequest { overrides };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/overrides");
+            match put_json::<_, ()>(&state.http, &state.base_url, &path, &body, Some(&token)).await
+            {
+                Ok(()) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // editor shows what is actually stored.
+                    let path = format!("/api/servers/{server_id}/channels/{channel_id}/overrides");
+                    if let Ok(overrides) = get_json::<Vec<ChannelOverride>>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::ChannelOverrides {
+                            channel_id,
+                            overrides,
+                        });
                     }
                 }
                 Err(e) => send(Event::Error(e)),

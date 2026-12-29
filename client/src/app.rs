@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use carbonis_protocol::{
     invite_code_from_input, Attachment, AuditLogEntry, Channel, ChannelFollow, ChannelKind,
-    Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite, InvokeCommandRequest,
-    Member, Message, ModerationAction, Permissions, ReplyReference, Role, ScheduledEvent,
-    SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, SlashCommand, Thread,
-    UpdateEventRequest, UpdateWelcomeRequest, User, VerificationLevel, WelcomeScreen,
-    WelcomeSuggestion, INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
+    ChannelOverride, Conversation, ConversationMessage, CreateEventRequest, ForumPost, Invite,
+    InvokeCommandRequest, Member, Message, ModerationAction, OverrideState, Permissions,
+    ReplyReference, Role, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
+    ServerEvent, SlashCommand, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
+    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
@@ -86,6 +87,8 @@ enum MainView {
     Events,
     Search,
     Settings,
+    /// The per-channel permission overrides of one channel (ticket #43).
+    ChannelOverrides,
 }
 
 /// The role being edited in the role-management screen.
@@ -131,6 +134,50 @@ impl RoleEditor {
         for (i, (bit, _)) in PERMISSION_BITS.iter().enumerate() {
             if self.granted.get(i).copied().unwrap_or(false) {
                 out |= *bit;
+            }
+        }
+        out
+    }
+}
+
+/// One role's row in the channel-settings screen: the state chosen for each
+/// channel-level permission, in [`CHANNEL_PERMISSION_BITS`] order.
+struct OverrideRow {
+    role_id: Uuid,
+    role_name: String,
+    /// True when the caller may change this role's overrides: the role sits
+    /// strictly below the caller's highest role, or the caller owns the
+    /// server.
+    manageable: bool,
+    /// One entry per bit in [`CHANNEL_PERMISSION_BITS`], in that order.
+    states: Vec<OverrideState>,
+}
+
+/// The per-channel permission overrides being edited in the channel-settings
+/// screen (ticket #43).
+///
+/// One row per role in the server, each holding one [`OverrideState`] per bit
+/// in [`CHANNEL_PERMISSION_BITS`], in that order, so the selects and the
+/// request cannot drift apart.
+struct ChannelOverridesEditor {
+    channel_id: Uuid,
+    rows: Vec<OverrideRow>,
+}
+
+impl ChannelOverridesEditor {
+    /// The request body: one entry per non-inherit choice.
+    fn request(&self) -> Vec<ChannelOverride> {
+        let mut out = Vec::new();
+        for row in &self.rows {
+            for (i, (bit, _)) in CHANNEL_PERMISSION_BITS.iter().enumerate() {
+                let state = row.states.get(i).copied().unwrap_or(OverrideState::Inherit);
+                if state != OverrideState::Inherit {
+                    out.push(ChannelOverride {
+                        role_id: row.role_id,
+                        permission: *bit,
+                        state,
+                    });
+                }
             }
         }
         out
@@ -357,6 +404,9 @@ pub struct App {
     view: MainView,
     /// The role open in the editor; `id: None` means a new role.
     role_editor: Option<RoleEditor>,
+    /// The channel whose per-channel overrides are open in the settings
+    /// screen (ticket #43); `None` while they are loading.
+    channel_overrides_editor: Option<ChannelOverridesEditor>,
 
     // server settings
     /// The verification level picked in the settings screen.
@@ -505,6 +555,7 @@ impl App {
             new_thread: None,
             view: MainView::Chat,
             role_editor: None,
+            channel_overrides_editor: None,
             settings_level: VerificationLevel::None,
             settings_duration: String::new(),
             welcome: None,
@@ -624,6 +675,18 @@ impl App {
                 }
                 self.audit_has_more = page.has_more;
             }
+            // The stored overrides of the channel whose settings are open
+            // (ticket #43): build or refresh the editor.
+            Event::ChannelOverrides {
+                channel_id,
+                overrides,
+            } => {
+                if self.channel_overrides_editor.as_ref().map(|e| e.channel_id) == Some(channel_id)
+                    || self.view == MainView::ChannelOverrides
+                {
+                    self.apply_channel_overrides(&overrides);
+                }
+            }
             Event::Welcome(screen) => {
                 if self.current_server.as_ref().map(|s| s.id) != Some(screen.server_id) {
                     return; // stale
@@ -722,8 +785,14 @@ impl App {
                 self.voice.join(url, token, name, channel_id);
             }
             // A file upload finished: show it as a pending attachment in the
-            // composer, and fetch a preview if it is an image.
-            Event::AttachmentUploaded(attachment) => {
+            // composer, and fetch a preview if it is an image. The upload may
+            // have finished after the user switched channels; a file picked in
+            // one channel must never ride into another channel's composer, so
+            // only accept the result for the channel it was uploaded to.
+            Event::AttachmentUploaded(channel_id, attachment) => {
+                if self.current_channel.as_ref().map(|c| c.id) != Some(channel_id) {
+                    return; // stale: the user left the channel while it uploaded
+                }
                 self.pending_attachments.push(attachment.clone());
                 if self.is_image(&attachment) {
                     self.net
@@ -1064,6 +1133,20 @@ impl App {
                     }
                 }
             }
+            // The channel's overrides changed (ticket #43). If the settings
+            // screen is open on that channel, refresh it live.
+            ServerEvent::ChannelOverridesUpdated {
+                server_id,
+                channel_id,
+                overrides,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.channel_overrides_editor.as_ref().map(|e| e.channel_id)
+                        == Some(channel_id)
+                {
+                    self.apply_channel_overrides(&overrides);
+                }
+            }
             ServerEvent::MessageReactionsUpdated {
                 channel_id,
                 message_id,
@@ -1175,12 +1258,10 @@ impl App {
                 }
             }
             // Channel permission overrides are enforced server-side; the
-            // client ignores the event for now (hiding channels and filtering
-            // live events are follow-up tickets).
+            // client applies them live in handle_live (ticket #43).
             // Command invocations are only sent to bots.
             ServerEvent::CommandInvoked { .. }
             | ServerEvent::MessageDeleted { .. }
-            | ServerEvent::ChannelOverridesUpdated { .. }
             | ServerEvent::Ready => {}
         }
     }
@@ -1857,6 +1938,58 @@ impl App {
         }
     }
 
+    /// Open the channel-settings screen for one channel (ticket #43). The
+    /// editor is built when the stored overrides arrive.
+    fn open_channel_overrides(&mut self, channel_id: Uuid) {
+        self.view = MainView::ChannelOverrides;
+        self.channel_overrides_editor = None;
+        if let Some(server) = &self.current_server {
+            self.net.send(Command::LoadChannelOverrides {
+                server_id: server.id,
+                channel_id,
+            });
+        }
+    }
+
+    /// Build or refresh the channel-settings editor from the stored overrides
+    /// (ticket #43). One row per role in the server, in the order the roles
+    /// screen shows them; a role the caller may not manage gets its selects
+    /// disabled.
+    fn apply_channel_overrides(&mut self, overrides: &[ChannelOverride]) {
+        let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
+            return;
+        };
+        let highest = self.my_highest_position();
+        let owner = self
+            .current_server
+            .as_ref()
+            .map(|s| self.user.as_ref().map(|u| u.id) == Some(s.owner_id))
+            .unwrap_or(false);
+        let rows = self
+            .roles
+            .iter()
+            .map(|role| {
+                let manageable = owner || role.position < highest;
+                let mut states = vec![OverrideState::Inherit; CHANNEL_PERMISSION_BITS.len()];
+                for entry in overrides.iter().filter(|o| o.role_id == role.id) {
+                    if let Some(i) = CHANNEL_PERMISSION_BITS
+                        .iter()
+                        .position(|(bit, _)| *bit == entry.permission)
+                    {
+                        states[i] = entry.state;
+                    }
+                }
+                OverrideRow {
+                    role_id: role.id,
+                    role_name: role.name.clone(),
+                    manageable,
+                    states,
+                }
+            })
+            .collect();
+        self.channel_overrides_editor = Some(ChannelOverridesEditor { channel_id, rows });
+    }
+
     /// Open the server-settings screen, seeded with the server's current
     /// verification level.
     fn open_settings(&mut self) {
@@ -1913,6 +2046,7 @@ impl App {
         self.confirm_delete_role = None;
         self.event_editor = None;
         self.confirm_delete_event = None;
+        self.channel_overrides_editor = None;
     }
 
     /// Load the channel's commands once "/" is typed; forget them otherwise,
@@ -2378,6 +2512,7 @@ impl App {
                     MainView::Events => self.ui_events(ui),
                     MainView::Search => self.ui_search(ui),
                     MainView::Settings => self.ui_server_settings(ui),
+                    MainView::ChannelOverrides => self.ui_channel_overrides(ui),
                 }
             }
             self.ui_dialogs(ui);
@@ -2746,6 +2881,8 @@ impl App {
         ui.add_space(6.0);
         let mut open_follows = false;
         ui.horizontal(|ui| {
+            // Cloned so the channel-settings button can call `&mut self`
+            // methods while the header is being drawn.
             if let Some(channel) = self.current_channel.clone() {
                 ui.label(
                     RichText::new(format!("{} {}", channel_marker(channel.kind), channel.name))
@@ -2762,6 +2899,15 @@ impl App {
                             server_id: server.id,
                         });
                     }
+                }
+                // Channel settings: per-channel role overrides (ticket #43).
+                // Only shown to users who may manage roles.
+                if self.can_manage_roles()
+                    && ui
+                        .add(IconButton::new(icon::SETTINGS, "Channel settings"))
+                        .clicked()
+                {
+                    self.open_channel_overrides(channel.id);
                 }
                 // Threads started from this channel's messages (ticket #20).
                 // Voice channels have no message timeline to thread from.
@@ -3767,6 +3913,118 @@ impl App {
         // -- apply what the user asked for --------------------------------
         if let Some(action) = action {
             self.apply_role_action(&server, action);
+        }
+    }
+
+    /// The channel-settings screen: per-channel role overrides (ticket #43).
+    ///
+    /// One row per role in the server, one allow/deny/inherit select per
+    /// channel-level permission. Only shown to users who may manage roles;
+    /// the server enforces the same rules, so a role at or above the caller's
+    /// highest role gets its selects disabled.
+    fn ui_channel_overrides(&mut self, ui: &mut Ui) {
+        let Some(server) = self.current_server.clone() else {
+            self.back_to_chat();
+            return;
+        };
+        // The caller may have lost MANAGE_ROLES through a live change.
+        if !self.can_manage_roles() {
+            self.back_to_chat();
+            return;
+        }
+
+        let channel_name = self
+            .current_channel
+            .as_ref()
+            .map(|c| format!("{} {}", channel_marker(c.kind), c.name))
+            .unwrap_or_else(|| "Channel".into());
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Channel settings").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                "{} — {} — choose what each role may do in this channel",
+                server.name, channel_name
+            ))
+            .small()
+            .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        if self.channel_overrides_editor.is_none() {
+            ui.label(RichText::new("Loading channel settings…").small().weak());
+            return;
+        }
+
+        // One column per channel-level permission, one row per role. The
+        // grid is wider than the panel, so it scrolls in both directions.
+        let mut save = false;
+        let mut cancel = false;
+        if let Some(editor) = self.channel_overrides_editor.as_mut() {
+            egui::ScrollArea::both().show(ui, |ui| {
+                egui::Grid::new("channel_overrides_grid")
+                    .num_columns(1 + CHANNEL_PERMISSION_BITS.len())
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Role");
+                        for (_, label) in CHANNEL_PERMISSION_BITS {
+                            ui.strong(*label);
+                        }
+                        ui.end_row();
+
+                        for row in editor.rows.iter_mut() {
+                            ui.label(&row.role_name);
+                            let manageable = row.manageable;
+                            for (i, _) in CHANNEL_PERMISSION_BITS.iter().enumerate() {
+                                let response = ui.scope(|ui| {
+                                    ui.set_width(110.0);
+                                    let select = Select::new(&mut row.states[i], "")
+                                        .option(OverrideState::Inherit, "Inherit")
+                                        .option(OverrideState::Allow, "Allow")
+                                        .option(OverrideState::Deny, "Deny");
+                                    let mut response = ui.add_enabled(manageable, select);
+                                    if !manageable {
+                                        response = response.on_hover_text(
+                                            "This role is at or above your highest role.",
+                                        );
+                                    }
+                                    response
+                                });
+                                let _ = response;
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(Button::filled("Save")).clicked() {
+                save = true;
+            }
+            if ui.add(Button::text("Cancel")).clicked() {
+                cancel = true;
+            }
+        });
+        if save {
+            if let Some(editor) = &self.channel_overrides_editor {
+                self.net.send(Command::SaveChannelOverrides {
+                    server_id: server.id,
+                    channel_id: editor.channel_id,
+                    overrides: editor.request(),
+                });
+            }
+        }
+        if cancel {
+            self.back_to_chat();
         }
     }
 

@@ -427,6 +427,46 @@ async fn oversized_upload_rejected_413() {
     );
 }
 
+/// A file larger than both the per-file limit and the body-limit headroom must
+/// still come back as the friendly JSON error, not a bare transport rejection.
+/// The 1 MiB headroom on the axum body limit exists so `read_limited`'s
+/// "file too large" error is the one the uploader sees; this pins that down for
+/// a file big enough to matter.
+#[tokio::test]
+async fn oversized_upload_beyond_body_limit_still_friendly() {
+    // 1 KiB per-file limit; the body limit is therefore 1 KiB + 1 MiB headroom.
+    let server = TestServer::start_with_limit(1024).await;
+    let alice = server.register("alice@example.com", "password123").await;
+    let srv = server.create_server(&alice.token, "Uploads").await;
+    let channel = server.create_channel(&alice.token, srv.id, "files").await;
+
+    // 1.5 MiB: past both the per-file limit and the 1 MiB body-limit headroom.
+    let big = vec![b'x'; 1536 * 1024];
+    let part = reqwest::multipart::Part::bytes(big)
+        .file_name("huge.bin")
+        .mime_str("application/octet-stream")
+        .unwrap();
+    let form = reqwest::multipart::Form::new().part("file", part);
+    let response = reqwest::Client::new()
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{}/attachments",
+            srv.id, channel.id
+        )))
+        .bearer_auth(&alice.token)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    // The body must parse as the shared JSON error shape, proving the friendly
+    // error reached the client instead of a bare body-limit rejection.
+    let body: ErrorBody = response.json().await.unwrap();
+    assert!(
+        !body.error.is_empty(),
+        "the 413 response must carry an error message"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // permission-checked downloads
 // ---------------------------------------------------------------------------
