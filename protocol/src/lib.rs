@@ -100,6 +100,43 @@ pub struct ForumPostsResponse {
     pub posts: Vec<ForumPost>,
 }
 
+/// A thread: a conversation started from a message in a channel (ticket
+/// #20). A thread belongs to the channel of its parent message, so whoever
+/// cannot view that channel cannot read or post in the thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    /// The message the thread was started from.
+    pub parent_message_id: i64,
+    pub title: String,
+    pub created_by: Uuid,
+    pub created_by_name: String,
+    pub created_at: i64,
+    /// How many messages have been posted in the thread.
+    pub reply_count: i64,
+    /// When the newest message was posted; equals `created_at` while the
+    /// thread has no replies.
+    pub last_message_at: i64,
+}
+
+/// Starting a thread from a message.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateThreadRequest {
+    /// The message to start the thread from; it must be a message of the
+    /// channel the thread is created in.
+    pub parent_message_id: i64,
+    /// 1-100 characters.
+    pub title: String,
+}
+
+/// The threads of a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThreadsResponse {
+    /// Newest activity first.
+    pub threads: Vec<Thread>,
+}
+
 /// A channel inside a server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
@@ -914,6 +951,11 @@ pub struct CreateWebhookRequest {
     /// The webhook's display name. Messages it posts show this name unless
     /// the post carries its own display name.
     pub name: String,
+    /// Signing secret. When set, the address only accepts posts whose
+    /// `X-Hub-Signature-256` header is the HMAC-SHA256 of the body under it,
+    /// as GitHub sends it. Never returned by the server.
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 /// An incoming webhook for a channel: a secret address that lets an external
@@ -1000,6 +1042,21 @@ pub enum ServerEvent {
     MessageCreated {
         server_id: Uuid,
         channel_id: Uuid,
+        message: Message,
+    },
+    /// A new thread was started in a channel. Sent to the members who may
+    /// view the channel (ticket #20).
+    ThreadCreated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        thread: Thread,
+    },
+    /// A message was posted in a thread. Sent to the members who may view
+    /// the thread's channel (ticket #20).
+    ThreadMessageCreated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        thread_id: Uuid,
         message: Message,
     },
     /// Someone ran one of a bot's slash commands. Sent only to that bot, which
