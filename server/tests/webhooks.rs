@@ -14,6 +14,9 @@ use carbonis_server::{
     state::{open_db, AppState, Hub},
 };
 use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
+use serde_json::json;
+use sha2::Sha256;
 use uuid::Uuid;
 
 // ---------------------------------------------------------------------------
@@ -123,7 +126,10 @@ async fn create_webhook(
             "/api/servers/{server_id}/channels/{channel_id}/webhooks"
         )))
         .bearer_auth(token)
-        .json(&CreateWebhookRequest { name: name.into() })
+        .json(&CreateWebhookRequest {
+            name: name.into(),
+            secret: None,
+        })
         .send()
         .await
         .unwrap();
@@ -355,6 +361,208 @@ async fn webhook_message_delivered_live() {
 }
 
 // ---------------------------------------------------------------------------
+// GitHub events (ticket #36)
+// ---------------------------------------------------------------------------
+
+async fn github_post(
+    server: &TestServer,
+    token: &str,
+    event: &str,
+    body: String,
+    signature: Option<&str>,
+) -> reqwest::Response {
+    let mut request = reqwest::Client::new()
+        .post(server.url(&format!("/api/webhooks/{token}")))
+        .header("content-type", "application/json")
+        .header("x-github-event", event)
+        .body(body);
+    if let Some(signature) = signature {
+        request = request.header("x-hub-signature-256", signature);
+    }
+    request.send().await.unwrap()
+}
+
+fn sign(secret: &str, body: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+async fn history_len(server: &TestServer, token: &str, server_id: Uuid, channel_id: Uuid) -> usize {
+    let history: serde_json::Value = reqwest::Client::new()
+        .get(server.url(&format!(
+            "/api/servers/{server_id}/channels/{channel_id}/messages"
+        )))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    history["messages"].as_array().unwrap().len()
+}
+
+fn push_payload(commits: usize, subject: &str) -> String {
+    let commits: Vec<_> = (0..commits)
+        .map(|i| json!({"id": format!("{i}abcdef0123"), "message": format!("{subject} {i}\n\nbody")}))
+        .collect();
+    json!({
+        "ref": "refs/heads/main",
+        "compare": "https://github.com/octo/game/compare/a...b",
+        "repository": {"full_name": "octo/game"},
+        "sender": {"login": "mona"},
+        "commits": commits,
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn github_events_post_readable_messages() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let srv = create_server(&server, &alice.token, "Dev").await;
+    let channel_id = server_detail(&server, &alice.token, srv.id).await.channels[0].id;
+    let hook = create_webhook(&server, &alice.token, srv.id, channel_id, "GitHub").await;
+    let token = hook.token.unwrap();
+
+    // Unsupported events succeed and post nothing.
+    for event in ["ping", "star"] {
+        let resp = github_post(&server, &token, event, "{}".into(), None).await;
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        history_len(&server, &alice.token, srv.id, channel_id).await,
+        0
+    );
+
+    let resp = github_post(&server, &token, "push", push_payload(2, "Fix"), None).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let message: Message = resp.json().await.unwrap();
+    assert_eq!(message.author_name, "GitHub");
+    assert!(message.via_webhook);
+    assert_eq!(
+        message.content,
+        "[octo/game] mona pushed 2 commits to main\n\
+         https://github.com/octo/game/compare/a...b\n\
+         • 0abcdef Fix 0\n\
+         • 1abcdef Fix 1"
+    );
+
+    let pr = json!({
+        "action": "closed",
+        "repository": {"full_name": "octo/game"},
+        "sender": {"login": "mona"},
+        "pull_request": {
+            "number": 7,
+            "title": "Add jumping",
+            "html_url": "https://github.com/octo/game/pull/7",
+            "merged": true,
+        },
+    });
+    let resp = github_post(&server, &token, "pull_request", pr.to_string(), None).await;
+    let message: Message = resp.json().await.unwrap();
+    assert_eq!(
+        message.content,
+        "[octo/game] mona merged pull request #7: Add jumping\nhttps://github.com/octo/game/pull/7"
+    );
+
+    let issue = json!({
+        "action": "opened",
+        "repository": {"full_name": "octo/game"},
+        "sender": {"login": "hubot"},
+        "issue": {
+            "number": 8,
+            "title": "Crash on start",
+            "html_url": "https://github.com/octo/game/issues/8",
+        },
+    });
+    let resp = github_post(&server, &token, "issues", issue.to_string(), None).await;
+    let message: Message = resp.json().await.unwrap();
+    assert_eq!(
+        message.content,
+        "[octo/game] hubot opened issue #8: Crash on start\nhttps://github.com/octo/game/issues/8"
+    );
+
+    // A large push (over the generic post's cap) is shortened, link intact.
+    let big = push_payload(200, &"é".repeat(300));
+    assert!(big.len() > 16 * 1024);
+    let resp = github_post(&server, &token, "push", big, None).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let message: Message = resp.json().await.unwrap();
+    assert!(message.content.len() <= 2000);
+    assert!(message.content.contains("/compare/a...b\n"));
+    assert!(message.content.contains("… and 195 more"));
+
+    // A supported event with an unreadable payload is refused.
+    let resp = github_post(&server, &token, "push", "{}".into(), None).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        history_len(&server, &alice.token, srv.id, channel_id).await,
+        4
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn webhook_secret_requires_a_valid_signature() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let srv = create_server(&server, &alice.token, "Dev").await;
+    let channel_id = server_detail(&server, &alice.token, srv.id).await.channels[0].id;
+    let hook: Webhook = reqwest::Client::new()
+        .post(server.url(&format!(
+            "/api/servers/{}/channels/{channel_id}/webhooks",
+            srv.id
+        )))
+        .bearer_auth(&alice.token)
+        .json(&CreateWebhookRequest {
+            name: "GitHub".into(),
+            secret: Some("s3cret".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = hook.token.unwrap();
+
+    let body = push_payload(1, "Fix");
+    let wrong = sign("other", &body);
+    for signature in [None, Some(wrong.as_str()), Some("sha256=zz")] {
+        for event in ["push", "ping"] {
+            let resp = github_post(&server, &token, event, body.clone(), signature).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+        }
+    }
+    // Leaving out the GitHub header does not get around the secret.
+    let generic = WebhookMessageRequest {
+        content: "unsigned".into(),
+        username: None,
+    };
+    let resp = webhook_post(&server, &token, &generic).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        history_len(&server, &alice.token, srv.id, channel_id).await,
+        0
+    );
+
+    let signature = sign("s3cret", &body);
+    let resp = github_post(&server, &token, "push", body, Some(&signature)).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    assert_eq!(
+        history_len(&server, &alice.token, srv.id, channel_id).await,
+        1
+    );
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
 // permission enforcement
 // ---------------------------------------------------------------------------
 
@@ -394,6 +602,7 @@ async fn webhook_requires_permission() {
         .bearer_auth(&bob.token)
         .json(&CreateWebhookRequest {
             name: "BobHook".into(),
+            secret: None,
         })
         .send()
         .await
@@ -412,7 +621,10 @@ async fn webhook_requires_permission() {
     // Unauthenticated callers get 401.
     let resp = reqwest::Client::new()
         .post(server.url(&hooks_path))
-        .json(&CreateWebhookRequest { name: "x".into() })
+        .json(&CreateWebhookRequest {
+            name: "x".into(),
+            secret: None,
+        })
         .send()
         .await
         .unwrap();

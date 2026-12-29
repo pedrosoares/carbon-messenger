@@ -439,7 +439,10 @@ async fn messages_webhooks_and_follows_cannot_target_a_forum() {
     let webhook: serde_json::Value = reqwest::Client::new()
         .post(f.server.url(&format!("{channel_path}/webhooks")))
         .bearer_auth(owner)
-        .json(&CreateWebhookRequest { name: "ci".into() })
+        .json(&CreateWebhookRequest {
+            name: "ci".into(),
+            secret: None,
+        })
         .send()
         .await
         .unwrap()

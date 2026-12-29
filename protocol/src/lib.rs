@@ -981,6 +981,11 @@ pub struct CreateWebhookRequest {
     /// The webhook's display name. Messages it posts show this name unless
     /// the post carries its own display name.
     pub name: String,
+    /// Signing secret. When set, the address only accepts posts whose
+    /// `X-Hub-Signature-256` header is the HMAC-SHA256 of the body under it,
+    /// as GitHub sends it. Never returned by the server.
+    #[serde(default)]
+    pub secret: Option<String>,
 }
 
 /// An incoming webhook for a channel: a secret address that lets an external
