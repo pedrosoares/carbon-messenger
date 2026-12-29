@@ -8,6 +8,7 @@ mod net;
 mod ptt;
 mod slash;
 mod voice;
+mod voice_cloudflare;
 
 fn main() -> eframe::Result {
     // Log to stderr so a packaged build stays quiet unless something is wrong.

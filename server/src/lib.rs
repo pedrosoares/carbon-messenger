@@ -21,6 +21,7 @@ pub mod threads;
 pub mod uploads;
 pub mod verification;
 pub mod voice;
+pub mod voice_cloudflare;
 pub mod webhooks;
 pub mod welcome;
 pub mod ws;

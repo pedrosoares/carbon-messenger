@@ -1014,9 +1014,12 @@ pub struct SetChannelOverridesRequest {
 /// the client, so switching backends is a server-side change only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VoiceTokenResponse {
-    /// The media server to connect to, e.g. `ws://localhost:7880`.
+    /// The media server to connect to, e.g. `ws://localhost:7880`. Empty for
+    /// the Cloudflare backend, which the client reaches through the server's
+    /// `/voice/cloudflare/...` routes.
     pub url: String,
-    /// A signed access token scoped to this channel's room.
+    /// A signed access token scoped to this channel's room. Empty for the
+    /// Cloudflare backend.
     pub token: String,
     /// Whether the token allows publishing audio. The server sets this from
     /// the member's Speak permission and, in a stage channel, from whether
@@ -1024,6 +1027,56 @@ pub struct VoiceTokenResponse {
     /// microphone when this is false: the media server would reject the
     /// publish and fail the whole connection.
     pub can_publish: bool,
+    /// Which backend the server runs: `livekit` or `cloudflare` (ticket #10).
+    /// Older servers omit it, which means `livekit`.
+    #[serde(default = "default_voice_backend")]
+    pub backend: String,
+    /// ICE servers (STUN/TURN) for the client's WebRTC connection to the
+    /// Cloudflare backend, with short-lived credentials. Empty for LiveKit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ice_servers: Vec<IceServer>,
+}
+
+fn default_voice_backend() -> String {
+    "livekit".into()
+}
+
+/// One ICE server for a WebRTC connection (ticket #10).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+/// An SDP offer (client to server) or answer (server to client) for the
+/// Cloudflare voice backend (ticket #10).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudflareSdp {
+    pub sdp: String,
+}
+
+/// Asks the server to attach another participant's published microphone to
+/// the caller's connection (Cloudflare voice backend, ticket #10).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudflareSubscribeRequest {
+    /// The Cloudflare session that published the track.
+    pub session_id: String,
+    /// The published track's name.
+    pub track_name: String,
+    /// The caller's SDP offer, receive-only.
+    pub sdp: String,
+}
+
+/// A microphone published in a voice channel on the Cloudflare backend.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudflarePublisher {
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub session_id: String,
+    pub track_name: String,
 }
 
 /// The body for creating an incoming webhook.

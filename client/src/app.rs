@@ -927,6 +927,7 @@ impl App {
                 url,
                 token,
                 can_publish,
+                media,
             } => {
                 // The server checked join permission before issuing the token;
                 // connect to the media server with it. A listen-only token
@@ -943,6 +944,7 @@ impl App {
                     channel_id,
                     self.session.noise_suppression,
                     can_publish,
+                    media,
                 );
             }
             // The live state of a stage channel changed (ticket #11). Update
