@@ -4,10 +4,10 @@
 //! the viewer window.
 //!
 //! Capture runs on its own thread so the voice task never waits on the
-//! screen. Linux (X11) captures with `GetImage`. Wayland sessions have no
-//! direct capture path: they need the desktop's screen capture portal, which
-//! is not wired up yet, so the list is empty there and starting a share
-//! reports why.
+//! screen. Linux (X11) captures with `GetImage`. Wayland sessions cannot be
+//! captured directly: the list offers the desktop's screen capture portal
+//! (ScreenCast), which shows the desktop's own picker, and PipeWire delivers
+//! the frames. Windows captures the desktop with GDI.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,6 +28,9 @@ pub enum CaptureTarget {
     Screen { name: String },
     /// One top-level window, by its X window id.
     Window { id: u32, title: String },
+    /// On Wayland: the desktop's screen capture portal, which lets the user
+    /// pick the screen or window in its own dialog.
+    Portal,
 }
 
 impl CaptureTarget {
@@ -36,6 +39,7 @@ impl CaptureTarget {
         match self {
             CaptureTarget::Screen { name } => format!("Screen: {name}"),
             CaptureTarget::Window { title, .. } => format!("Window: {title}"),
+            CaptureTarget::Portal => "Screen or window (desktop picker)".into(),
         }
     }
 }
@@ -61,8 +65,8 @@ impl Drop for ScreenCapture {
 }
 
 /// Whether this session runs on Wayland. X11 capture cannot see native
-/// Wayland windows (XWayland shows black for them), so sharing is refused
-/// there until the desktop portal path exists.
+/// Wayland windows (XWayland shows black for them), so Wayland shares go
+/// through the desktop portal instead.
 pub fn is_wayland() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
@@ -70,19 +74,23 @@ pub fn is_wayland() -> bool {
 /// The screens and windows the user may share right now.
 pub fn list_targets() -> Result<Vec<CaptureTarget>, String> {
     if is_wayland() {
-        return Err(WAYLAND_UNSUPPORTED.into());
+        return Ok(vec![CaptureTarget::Portal]);
     }
     imp::list_targets().map_err(|e| e.to_string())
 }
 
-/// Shown when a share is attempted in a Wayland session without XWayland.
-pub const WAYLAND_UNSUPPORTED: &str =
-    "Screen sharing on Wayland needs the desktop's screen capture portal, which is not supported yet.";
-
-/// Starts capturing `target` and feeding its frames into `source`.
-pub fn start(target: CaptureTarget, source: NativeVideoSource) -> Result<ScreenCapture, String> {
+/// Starts capturing `target` and feeding its frames into `source`. For the
+/// portal the desktop's picker is shown first, so this returns once the user
+/// has chosen (or an error if they cancelled).
+pub async fn start(
+    target: CaptureTarget,
+    source: NativeVideoSource,
+) -> Result<ScreenCapture, String> {
+    if let CaptureTarget::Portal = target {
+        return portal::start(source).await;
+    }
     if is_wayland() {
-        return Err(WAYLAND_UNSUPPORTED.into());
+        return Err("On Wayland the desktop's picker chooses what to share.".into());
     }
     let stop = Arc::new(AtomicBool::new(false));
     imp::start(target, source, Arc::clone(&stop)).map_err(|e| e.to_string())?;
@@ -192,6 +200,272 @@ pub fn initial_resolution(target: &CaptureTarget) -> VideoResolution {
     VideoResolution { width, height }
 }
 
+/// Wayland capture through the desktop's ScreenCast portal (ticket #28). The
+/// portal shows the desktop's own picker and hands back a PipeWire stream;
+/// its frames are converted and pushed like the X11 captures.
+#[cfg(target_os = "linux")]
+mod portal {
+    use super::*;
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+    use ashpd::desktop::PersistMode;
+    use pipewire as pw;
+    use pw::{properties::properties, spa};
+    use spa::pod::Pod;
+    use std::os::fd::OwnedFd;
+    use std::time::Instant;
+
+    type Ready = tokio::sync::oneshot::Sender<Result<(), String>>;
+
+    fn msg(e: impl std::fmt::Display) -> String {
+        e.to_string()
+    }
+
+    /// Asks the desktop for a screen or window and starts the capture thread.
+    /// Resolves once the user has picked a source; errors if they cancelled.
+    pub async fn start(source: NativeVideoSource) -> Result<ScreenCapture, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let thread_stop = Arc::clone(&stop);
+        std::thread::Builder::new()
+            .name("screen-share-portal".into())
+            .spawn(move || {
+                let mut ready = Some(ready_tx);
+                let outcome = futures_executor::block_on(run(source, thread_stop, &mut ready));
+                if let Err(err) = outcome {
+                    match ready.take() {
+                        Some(tx) => {
+                            let _ = tx.send(Err(err));
+                        }
+                        None => tracing::warn!(%err, "portal screen share ended"),
+                    }
+                }
+            })
+            .map_err(msg)?;
+        match ready_rx.await {
+            Ok(Ok(())) => Ok(ScreenCapture { stop }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("screen sharing stopped before it started".into()),
+        }
+    }
+
+    /// The portal handshake, then the PipeWire loop until the share stops.
+    /// `ready` is sent once the portal has handed over the stream.
+    async fn run(
+        source: NativeVideoSource,
+        stop: Arc<AtomicBool>,
+        ready: &mut Option<Ready>,
+    ) -> Result<(), String> {
+        let proxy = Screencast::new().await.map_err(msg)?;
+        let session = proxy.create_session().await.map_err(msg)?;
+        proxy
+            .select_sources(
+                &session,
+                CursorMode::Embedded,
+                SourceType::Monitor | SourceType::Window,
+                false,
+                None,
+                PersistMode::DoNot,
+            )
+            .await
+            .map_err(msg)?
+            .response()
+            .map_err(msg)?;
+        let streams = proxy
+            .start(&session, None)
+            .await
+            .map_err(msg)?
+            .response()
+            .map_err(msg)?;
+        let node_id = streams
+            .streams()
+            .first()
+            .ok_or("the desktop did not share a screen or window")?
+            .pipe_wire_node_id();
+        let fd = proxy.open_pipe_wire_remote(&session).await.map_err(msg)?;
+        if let Some(tx) = ready.take() {
+            let _ = tx.send(Ok(()));
+        }
+        // The session stays open (and the portal's picker result valid) for
+        // as long as the PipeWire loop runs.
+        let result = run_pipewire(fd, node_id, source, stop);
+        drop(session);
+        result
+    }
+
+    struct FrameState {
+        format: spa::param::video::VideoInfoRaw,
+        source: NativeVideoSource,
+        last_frame: Option<Instant>,
+    }
+
+    /// Connects to the portal's PipeWire remote and copies the frames of
+    /// `node_id` into the video source until `stop` is set.
+    fn run_pipewire(
+        fd: OwnedFd,
+        node_id: u32,
+        source: NativeVideoSource,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        pw::init();
+        let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(msg)?;
+        let context = pw::context::ContextRc::new(&mainloop, None).map_err(msg)?;
+        let core = context.connect_fd_rc(fd, None).map_err(msg)?;
+        let stream = pw::stream::StreamBox::new(
+            &core,
+            "carbonis-screen-share",
+            properties! {
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+            },
+        )
+        .map_err(msg)?;
+
+        let _listener = stream
+            .add_local_listener_with_user_data(FrameState {
+                format: Default::default(),
+                source,
+                last_frame: None,
+            })
+            .param_changed(|_, state, id, param| {
+                let Some(param) = param else {
+                    return;
+                };
+                if id != spa::param::ParamType::Format.as_raw() {
+                    return;
+                }
+                let _ = state.format.parse(param);
+            })
+            .process(|stream, state| {
+                let Some(mut buffer) = stream.dequeue_buffer() else {
+                    return;
+                };
+                let size = state.format.size();
+                let (w, h) = (size.width, size.height);
+                if w == 0 || h == 0 {
+                    return;
+                }
+                let now = Instant::now();
+                if state
+                    .last_frame
+                    .is_some_and(|t| now.duration_since(t) < FRAME_INTERVAL)
+                {
+                    return;
+                }
+                let Some(data) = buffer.datas_mut().first_mut() else {
+                    return;
+                };
+                let stride = match data.chunk().stride() {
+                    s if s > 0 => s as usize,
+                    _ => w as usize * 4,
+                };
+                let Some(bytes) = data.data() else {
+                    return;
+                };
+                if bytes.len() < stride * h as usize {
+                    return;
+                }
+                state.last_frame = Some(now);
+                let buf = bgrx_to_i420(bytes, w, h, stride);
+                state
+                    .source
+                    .capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, buf));
+            })
+            .register()
+            .map_err(msg)?;
+
+        let obj = spa::pod::object!(
+            spa::utils::SpaTypes::ObjectParamFormat,
+            spa::param::ParamType::EnumFormat,
+            spa::pod::property!(
+                spa::param::format::FormatProperties::MediaType,
+                Id,
+                spa::param::format::MediaType::Video
+            ),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::MediaSubtype,
+                Id,
+                spa::param::format::MediaSubtype::Raw
+            ),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::VideoFormat,
+                Id,
+                spa::param::video::VideoFormat::BGRx
+            ),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::VideoSize,
+                Choice,
+                Range,
+                Rectangle,
+                spa::utils::Rectangle {
+                    width: 1280,
+                    height: 720
+                },
+                spa::utils::Rectangle {
+                    width: 1,
+                    height: 1
+                },
+                spa::utils::Rectangle {
+                    width: 8192,
+                    height: 8192
+                }
+            ),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::VideoFramerate,
+                Choice,
+                Range,
+                Fraction,
+                spa::utils::Fraction { num: 25, denom: 1 },
+                spa::utils::Fraction { num: 0, denom: 1 },
+                spa::utils::Fraction {
+                    num: 1000,
+                    denom: 1
+                }
+            ),
+        );
+        let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &spa::pod::Value::Object(obj),
+        )
+        .map_err(|e| format!("{e:?}"))?
+        .0
+        .into_inner();
+        let mut params = [Pod::from_bytes(&values).ok_or("bad video format")?];
+        stream
+            .connect(
+                spa::utils::Direction::Input,
+                Some(node_id),
+                pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+                &mut params,
+            )
+            .map_err(msg)?;
+
+        // Quit the loop once the share is stopped or the capture dropped.
+        let looper = mainloop.clone();
+        let timer = mainloop.loop_().add_timer(move |_| {
+            if stop.load(Ordering::Relaxed) {
+                looper.quit();
+            }
+        });
+        let _ = timer.update_timer(
+            Some(Duration::from_millis(100)),
+            Some(Duration::from_millis(100)),
+        );
+        mainloop.run();
+        Ok(())
+    }
+}
+
+/// Non-Linux builds never offer the portal target.
+#[cfg(not(target_os = "linux"))]
+mod portal {
+    use super::*;
+
+    pub async fn start(_source: NativeVideoSource) -> Result<ScreenCapture, String> {
+        Err("the desktop picker is only used on Wayland".into())
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -246,6 +520,7 @@ mod imp {
         Ok(match target {
             CaptureTarget::Screen { .. } => conn.setup().roots[screen_num].root,
             CaptureTarget::Window { id, .. } => *id,
+            CaptureTarget::Portal => return Err("the desktop picker is not an X11 target".into()),
         })
     }
 

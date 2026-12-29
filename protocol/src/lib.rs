@@ -1359,6 +1359,39 @@ pub enum ServerEvent {
         server_id: Uuid,
         event: ScheduledEvent,
     },
+    /// An Activity was started in a channel, or its participant list changed.
+    /// Sent to every participant of the Activity so the list stays in sync.
+    ActivityStarted {
+        server_id: Uuid,
+        channel_id: Uuid,
+        activity: Activity,
+        participants: Vec<ActivityParticipant>,
+    },
+    /// A member joined an Activity that was already running.
+    ActivityJoined {
+        server_id: Uuid,
+        channel_id: Uuid,
+        activity_id: Uuid,
+        participant: ActivityParticipant,
+        participants: Vec<ActivityParticipant>,
+    },
+    /// A member left an Activity.
+    ActivityLeft {
+        server_id: Uuid,
+        channel_id: Uuid,
+        activity_id: Uuid,
+        user_id: Uuid,
+    },
+    /// A message relayed between the participants of one Activity. The
+    /// payload is opaque to the server: it is whatever the Activity's web app
+    /// sends, forwarded to the other participants unchanged.
+    ActivityMessage {
+        server_id: Uuid,
+        channel_id: Uuid,
+        activity_id: Uuid,
+        from: ActivityParticipant,
+        payload: serde_json::Value,
+    },
     /// The server's onboarding questions changed. Sent to every member of
     /// the server so clients refresh their onboarding screen.
     OnboardingUpdated {
@@ -1475,4 +1508,80 @@ pub fn invite_code_from_input(input: &str) -> &str {
         Some(rest) => rest.trim_end_matches('/'),
         None => input,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Activities (ticket #17): embedded games and apps inside a channel
+// ---------------------------------------------------------------------------
+
+/// A web app (a game or a tool) that members can run together inside a
+/// channel.
+///
+/// An Activity is registered by a developer application and identified by a
+/// URL. It runs in a sandboxed webview with a small message bridge: the web
+/// app is told the current user's display name and the participant list, and
+/// messages it sends are relayed to the other participants. It is never given
+/// the user's session token, file access, or access to other channels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    pub id: Uuid,
+    pub name: String,
+    /// The web app's URL, loaded in the sandboxed webview.
+    pub url: String,
+    pub description: String,
+    pub created_by: Uuid,
+    pub created_by_name: String,
+    /// Unix milliseconds.
+    pub created_at: i64,
+}
+
+/// A member taking part in an Activity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityParticipant {
+    pub user_id: Uuid,
+    pub username: String,
+}
+
+/// Registering a new Activity (a web app) so members can run it in a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateActivityRequest {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Starting or joining an Activity in a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinActivityRequest {
+    pub activity_id: Uuid,
+}
+
+/// An Activity that is currently running in a channel, with the members taking
+/// part in it. Returned by the channel's running-activities endpoint.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunningActivity {
+    pub activity: Activity,
+    pub participants: Vec<ActivityParticipant>,
+}
+
+/// A message sent from a client to the server over the WebSocket.
+///
+/// The socket is otherwise push-only; these frames drive the Activity relay.
+/// Every frame is authenticated by the socket's token and authorized against
+/// the channel before anything is forwarded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientEvent {
+    /// Take part in an Activity running in a channel. The first member to
+    /// send this starts the Activity; later members join it.
+    ActivityJoin { channel_id: Uuid, activity_id: Uuid },
+    /// Stop taking part in an Activity.
+    ActivityLeave { channel_id: Uuid, activity_id: Uuid },
+    /// Send an opaque payload to the other participants of an Activity.
+    ActivityMessage {
+        channel_id: Uuid,
+        activity_id: Uuid,
+        payload: serde_json::Value,
+    },
 }

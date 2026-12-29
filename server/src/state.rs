@@ -108,6 +108,9 @@ pub async fn open_db(path: &str) -> Result<Db, sqlx::Error> {
 pub struct AppState {
     pub db: Db,
     pub hub: SharedHub,
+    /// In-memory tracking of who is taking part in which Activity (ticket
+    /// #17). Shared by every clone so the relay sees one consistent view.
+    pub activities: Arc<crate::activities::ActivityRegistry>,
     /// The voice media backend, chosen by configuration (NFR-4).
     pub voice: Arc<dyn crate::voice::MediaProvider>,
     /// Directory where uploaded files are stored on disk (self-hosted, no
@@ -133,6 +136,7 @@ impl AppState {
         Self {
             db,
             hub,
+            activities: Arc::new(crate::activities::ActivityRegistry::default()),
             voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
             storage_dir: std::path::PathBuf::from("uploads"),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
@@ -154,6 +158,7 @@ impl AppState {
             db,
             hub,
             voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
+            activities: Arc::new(crate::activities::ActivityRegistry::default()),
             storage_dir: storage_dir.into(),
             max_upload_bytes,
             interactions: Arc::default(),

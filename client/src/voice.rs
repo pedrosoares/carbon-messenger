@@ -727,7 +727,7 @@ async fn start_share(sess: &mut Session, target: CaptureTarget) -> Result<(), St
         return Err("you are already sharing".into());
     }
     let source = NativeVideoSource::new(screen::initial_resolution(&target), true);
-    let capture = screen::start(target, source.clone())?;
+    let capture = screen::start(target, source.clone()).await?;
     let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
     let publish = TrackPublishOptions {
         source: TrackSource::Screenshare,
