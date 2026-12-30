@@ -570,6 +570,8 @@ pub enum Event {
         can_publish_video: bool,
         /// Whether the user may share a screen here (ticket #28).
         can_stream: bool,
+        /// The media backend the server chose for this join (ticket #10).
+        media: crate::voice_cloudflare::VoiceMedia,
     },
     /// The live state of a stage channel (ticket #11): speakers, raised
     /// hands and topic. Sent after loading and after every change.
@@ -2176,14 +2178,34 @@ async fn handle_command(
             )
             .await
             {
-                Ok(resp) => send(Event::VoiceTokenReady {
-                    channel_id,
-                    url: resp.url,
-                    token: resp.token,
-                    can_publish: resp.can_publish,
-                    can_publish_video: resp.can_publish_video,
-                    can_stream: resp.can_stream,
-                }),
+                Ok(resp) => {
+                    // The Cloudflare backend is reached through the server's
+                    // relay with the member's own session token; its TURN
+                    // credentials come with the answer. No Cloudflare secret
+                    // is ever in the response.
+                    let media = if resp.backend == "cloudflare" {
+                        crate::voice_cloudflare::VoiceMedia::Cloudflare(
+                            crate::voice_cloudflare::CloudflareLink {
+                                base_url: state.base_url.clone(),
+                                auth: token.clone(),
+                                server_id,
+                                channel_id,
+                                ice_servers: resp.ice_servers,
+                            },
+                        )
+                    } else {
+                        crate::voice_cloudflare::VoiceMedia::LiveKit
+                    };
+                    send(Event::VoiceTokenReady {
+                        channel_id,
+                        url: resp.url,
+                        token: resp.token,
+                        can_publish: resp.can_publish,
+                        can_publish_video: resp.can_publish_video,
+                        can_stream: resp.can_stream,
+                        media,
+                    })
+                }
                 Err(e) => send(Event::Error(e)),
             }
         }

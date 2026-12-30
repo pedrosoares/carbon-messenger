@@ -35,6 +35,13 @@ services:
       # "Quick start").
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
+      # Voice backend (ticket #10): "livekit" (default) or "cloudflare". The
+      # Cloudflare values come from .env and stay on the server only.
+      CARBONIS_VOICE_BACKEND: ${CARBONIS_VOICE_BACKEND:-livekit}
+      CLOUDFLARE_REALTIME_APP_ID: ${CLOUDFLARE_REALTIME_APP_ID:-}
+      CLOUDFLARE_REALTIME_APP_SECRET: ${CLOUDFLARE_REALTIME_APP_SECRET:-}
+      CLOUDFLARE_TURN_KEY_ID: ${CLOUDFLARE_TURN_KEY_ID:-}
+      CLOUDFLARE_TURN_KEY_API_TOKEN: ${CLOUDFLARE_TURN_KEY_API_TOKEN:-}
       RUST_LOG: ${RUST_LOG:-carbonis_server=info}
     ports:
       # HTTP API + WebSocket. In production put a TLS reverse proxy in front

@@ -11,6 +11,7 @@ mod screen;
 mod slash;
 mod stream;
 mod voice;
+mod voice_cloudflare;
 
 fn main() -> eframe::Result {
     // Activities (ticket #17) embed a webview via `wry`, whose Linux backend

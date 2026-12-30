@@ -10,12 +10,17 @@
 //!                             (what `livekit-server --dev` listens on)
 //!   LIVEKIT_API_KEY           voice media server API key, default devkey
 //!   LIVEKIT_API_SECRET        voice media server API secret, default secret
+//!   CARBONIS_VOICE_BACKEND    `livekit` (default) or `cloudflare` (ticket #10)
+//!   CLOUDFLARE_REALTIME_APP_ID, CLOUDFLARE_REALTIME_APP_SECRET,
+//!   CLOUDFLARE_TURN_KEY_ID, CLOUDFLARE_TURN_KEY_API_TOKEN
+//!                             required with the cloudflare backend
+//!   CLOUDFLARE_REALTIME_API_URL  optional Cloudflare API base URL
 
 use std::sync::Arc;
 
 use carbonis_server::{
     events, routes,
-    state::{open_db, AppState, Hub, DEFAULT_MAX_UPLOAD_BYTES},
+    state::{open_db, voice_from_env, AppState, Hub, DEFAULT_MAX_UPLOAD_BYTES},
 };
 
 #[tokio::main]
@@ -35,6 +40,13 @@ async fn main() {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(DEFAULT_MAX_UPLOAD_BYTES);
 
+    // Check the voice backend before anything else, so a missing or wrong
+    // setting stops the server with a message instead of a panic (ticket #10).
+    let _ = voice_from_env().unwrap_or_else(|e| {
+        eprintln!("carbonis-server: {e}");
+        std::process::exit(1);
+    });
+
     let db = open_db(&db_path).await.expect("open database");
     let state =
         AppState::with_upload_config(db, Arc::new(Hub::default()), storage_dir, max_upload_bytes);
@@ -48,7 +60,10 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("bind {listen}: {e}"));
     tracing::info!("Carbonis server listening on {listen}, database {db_path}");
-    tracing::info!("voice media server: {}", state.voice.url());
+    match &state.cloudflare {
+        Some(_) => tracing::info!("voice backend: cloudflare realtime"),
+        None => tracing::info!("voice media server: {}", state.voice.url()),
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

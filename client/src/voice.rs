@@ -38,6 +38,7 @@ use webrtc_sys::apm::ffi::create_apm;
 
 use crate::screen::{self, CaptureTarget, ScreenCapture, ShareFrame};
 use crate::stream::{self, CaptureHandle, FrameSlot};
+use crate::voice_cloudflare::{CloudflareCall, VoiceMedia};
 
 /// The webcam capture size and frame rate. Small enough to encode and decode
 /// comfortably on a home connection; the media server adapts from here.
@@ -247,6 +248,8 @@ pub enum VoiceCommand {
         can_publish_video: bool,
         /// Whether the server allows streaming a game in this channel.
         can_stream: bool,
+        /// Which media backend to connect to (ticket #10).
+        media: VoiceMedia,
     },
     Leave,
     /// Start sharing the given screen or window into the current channel
@@ -435,6 +438,7 @@ impl VoiceManager {
         can_publish: bool,
         can_publish_video: bool,
         can_stream: bool,
+        media: VoiceMedia,
     ) {
         let _ = self.tx.send(VoiceCommand::Join {
             url,
@@ -445,6 +449,7 @@ impl VoiceManager {
             can_publish,
             can_publish_video,
             can_stream,
+            media,
         });
     }
 
@@ -522,7 +527,12 @@ struct CameraHandle {
 
 /// A live connection to one voice channel.
 struct Session {
-    room: Room,
+    /// The LiveKit room; `None` on the Cloudflare backend.
+    room: Option<Room>,
+    /// The Cloudflare call; `None` on the LiveKit backend (ticket #10).
+    cloudflare: Option<CloudflareCall>,
+    /// LiveKit room events. On the Cloudflare backend this never yields: the
+    /// call keeps its sender alive and sends nothing.
     events: mpsc::UnboundedReceiver<RoomEvent>,
     /// The platform audio device module, kept alive so remote audio keeps
     /// playing. Its microphone is only used by the device fallback path.
@@ -668,9 +678,10 @@ async fn do_join<C, Fut>(
     token: String,
     display_name: String,
     channel_id: uuid::Uuid,
+    media: VoiceMedia,
     connect: C,
 ) where
-    C: FnOnce(String, String, String, HashMap<String, f32>, bool, bool) -> Fut,
+    C: FnOnce(String, String, String, HashMap<String, f32>, bool, bool, VoiceMedia) -> Fut,
     Fut: std::future::Future<Output = Result<Session, String>>,
 {
     {
@@ -689,16 +700,19 @@ async fn do_join<C, Fut>(
         volumes.clone(),
         noise_suppression,
         can_publish,
+        media,
     )
     .await
     {
         Ok(sess) => {
             // Tap every remote audio track that is already subscribed; later
             // ones arrive as TrackSubscribed events.
-            for p in sess.room.remote_participants().values() {
-                for pub_ in p.track_publications().values() {
-                    if let Some(RemoteTrack::Audio(at)) = pub_.track() {
-                        sess.mixer.tap(p.identity().clone(), at);
+            if let Some(room) = sess.room.as_ref() {
+                for p in room.remote_participants().values() {
+                    for pub_ in p.track_publications().values() {
+                        if let Some(RemoteTrack::Audio(at)) = pub_.track() {
+                            sess.mixer.tap(p.identity().clone(), at);
+                        }
                     }
                 }
             }
@@ -717,7 +731,7 @@ async fn do_join<C, Fut>(
             // Re-apply the user's flags to the fresh room.
             if let Some(sess) = session.as_mut() {
                 apply_mute(sess, muted, ptt);
-                apply_deafen(&sess.room, deafened);
+                apply_deafen(sess, deafened);
                 refresh_participants(sess, state);
                 ctx.request_repaint();
             }
@@ -769,6 +783,7 @@ async fn run(
                         can_publish,
                         can_publish_video,
                         can_stream,
+                        media,
                     } => {
                         // Copy the PTT state out first: the borrow guard must
                         // not live across the await below.
@@ -789,6 +804,7 @@ async fn run(
                             token,
                             display_name,
                             channel_id,
+                            media,
                             connect,
                         )
                         .await;
@@ -852,7 +868,7 @@ async fn run(
                                 ctx.request_repaint();
                                 // A track published while deafened must start
                                 // disabled.
-                                apply_deafen(&sess.room, deafened);
+                                apply_deafen(sess, deafened);
                             }
                             // A track that went away must leave the mixer,
                             // or its queue would keep playing stale audio.
@@ -882,7 +898,7 @@ async fn run(
                             }
                             RoomEvent::Disconnected { .. } => {
                                 // The server dropped us; the room is final.
-                                let _ = sess.room.close().await;
+                                close_session(sess).await;
                                 session = None;
                                 clear_shares(&state, &frames);
                                 camera_on = false;
@@ -918,7 +934,7 @@ async fn run(
                             VoiceCommand::Leave => {
                                 // Leaving ends the user's screen share for
                                 // everyone: the room closes with its tracks.
-                                let _ = sess.room.close().await;
+                                close_session(sess).await;
                                 session = None;
                                 clear_shares(&state, &frames);
                                 camera_on = false;
@@ -966,7 +982,7 @@ async fn run(
                             }
                             VoiceCommand::SetDeafened(d) => {
                                 deafened = d;
-                                apply_deafen(&sess.room, d);
+                                apply_deafen(sess, d);
                                 state.lock().unwrap().deafened = d;
                             }
                             VoiceCommand::SetCamera(on) => {
@@ -1004,6 +1020,7 @@ async fn run(
                                 can_publish,
                                 can_publish_video,
                                 can_stream,
+                                media,
                             } => {
                                 // Rejoin: switching to another voice channel
                                 // with one click (ticket #52), or moving
@@ -1013,7 +1030,7 @@ async fn run(
                                 // so the media server enforces the new publish
                                 // permission. The join is not thrown away: one
                                 // click moves the user to the new channel.
-                                let _ = sess.room.close().await;
+                                close_session(sess).await;
                                 session = None;
                                 clear_shares(&state, &frames);
                                 // Copy the PTT state out first: the borrow
@@ -1035,6 +1052,7 @@ async fn run(
                                     token,
                                     display_name,
                                     channel_id,
+                                    media,
                                     connect,
                                 )
                                 .await;
@@ -1057,7 +1075,7 @@ async fn run(
 
     // The UI is gone: leave the channel and stop the microphone.
     if let Some(sess) = session.as_mut() {
-        let _ = sess.room.close().await;
+        close_session(sess).await;
     }
 }
 
@@ -1084,10 +1102,11 @@ async fn run(
 async fn connect(
     url: String,
     token: String,
-    _display_name: String,
+    display_name: String,
     volumes: HashMap<String, f32>,
     noise_suppression: bool,
     can_publish: bool,
+    media: VoiceMedia,
 ) -> Result<Session, String> {
     let ns_flag = Arc::new(AtomicBool::new(noise_suppression));
 
@@ -1098,7 +1117,7 @@ async fn connect(
     // this alive does not compete with the client-side capture.
     let audio = PlatformAudio::new().map_err(|e| format!("audio device: {e}"))?;
 
-    let mut options = RoomOptions::default();
+    let mut mic_track: Option<LocalAudioTrack> = None;
     // A listen-only member publishes nothing: the media server would reject
     // the publish and fail the whole connection.
     let mut capture = None;
@@ -1117,19 +1136,41 @@ async fn connect(
                 )
             }
         };
-        // The media server only detects active speakers on tracks marked as a
-        // microphone; without the source nobody is ever shown as speaking.
-        let publish = TrackPublishOptions {
-            source: TrackSource::Microphone,
-            ..Default::default()
-        };
-        options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
+        mic_track = Some(mic);
         capture = cap;
     }
 
-    let (room, events) = Room::connect(&url, &token, options)
-        .await
-        .map_err(|e| format!("{e}"))?;
+    let (room, cloudflare, events) = match media {
+        VoiceMedia::LiveKit => {
+            let mut options = RoomOptions::default();
+            if let Some(mic) = mic_track {
+                // The media server only detects active speakers on tracks
+                // marked as a microphone; without the source nobody is ever
+                // shown as speaking.
+                let publish = TrackPublishOptions {
+                    source: TrackSource::Microphone,
+                    ..Default::default()
+                };
+                options.publish_tracks = vec![(LocalTrack::Audio(mic), publish)];
+            }
+            let (room, events) = Room::connect(&url, &token, options)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            (Some(room), None, events)
+        }
+        // Cloudflare Realtime (ticket #10): the call publishes the microphone
+        // through the server's relay and listens to the other members. Room
+        // events do not apply; the call keeps the event channel open and
+        // silent (see `Session::events`).
+        VoiceMedia::Cloudflare(link) => {
+            let (events_tx, events) = mpsc::unbounded_channel();
+            let mic = mic_track.map(|m| {
+                livekit::webrtc::media_stream_track::MediaStreamTrack::from(m.rtc_track())
+            });
+            let call = CloudflareCall::join(link, mic, display_name, events_tx).await?;
+            (None, Some(call), events)
+        }
+    };
 
     // Take over playout so each participant's volume can be controlled. If no
     // output device is available, fall back to the platform playout: voice
@@ -1149,6 +1190,7 @@ async fn connect(
 
     Ok(Session {
         room,
+        cloudflare,
         events,
         _audio: audio,
         _capture: capture,
@@ -1173,6 +1215,9 @@ async fn start_share(sess: &mut Session, target: CaptureTarget) -> Result<(), St
     if sess.share.is_some() {
         return Err("you are already sharing".into());
     }
+    let Some(room) = sess.room.as_ref() else {
+        return Err("screen sharing is not available on this voice backend".into());
+    };
     let source = NativeVideoSource::new(screen::initial_resolution(&target), true);
     let capture = screen::start(target, source.clone()).await?;
     let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
@@ -1180,8 +1225,7 @@ async fn start_share(sess: &mut Session, target: CaptureTarget) -> Result<(), St
         source: TrackSource::Screenshare,
         ..Default::default()
     };
-    let publication = sess
-        .room
+    let publication = room
         .local_participant()
         .publish_track(LocalTrack::Video(track), publish)
         .await
@@ -1197,11 +1241,9 @@ async fn start_share(sess: &mut Session, target: CaptureTarget) -> Result<(), St
 /// viewers see it end.
 async fn stop_share(sess: &mut Session) {
     if let Some(share) = sess.share.take() {
-        let _ = sess
-            .room
-            .local_participant()
-            .unpublish_track(&share.sid)
-            .await;
+        if let Some(room) = sess.room.as_ref() {
+            let _ = room.local_participant().unpublish_track(&share.sid).await;
+        }
     }
 }
 
@@ -1218,8 +1260,12 @@ fn refresh_shares(
     let mut shares = Vec::new();
     let mut live: HashMap<String, String> = HashMap::new();
 
-    let local = sess.room.local_participant();
-    if sess.share.is_some() {
+    // No room (the Cloudflare backend) means no screen shares at all.
+    let (local, remotes) = match sess.room.as_ref() {
+        Some(room) => (Some(room.local_participant()), room.remote_participants()),
+        None => (None, HashMap::new()),
+    };
+    if let Some(local) = local.as_ref().filter(|_| sess.share.is_some()) {
         shares.push(ScreenShare {
             identity: local.identity().to_string(),
             sharer: local.name(),
@@ -1227,7 +1273,7 @@ fn refresh_shares(
         });
     }
 
-    for remote in sess.room.remote_participants().values() {
+    for remote in remotes.values() {
         let identity = remote.identity().to_string();
         for publication in remote.track_publications().values() {
             if publication.source() != TrackSource::Screenshare {
@@ -1518,6 +1564,17 @@ fn spawn_capture_task(
     })
 }
 
+/// Leave the session's backend: the LiveKit room is closed, or the Cloudflare
+/// call's connections are closed and the server is told.
+async fn close_session(sess: &mut Session) {
+    if let Some(room) = sess.room.as_ref() {
+        let _ = room.close().await;
+    }
+    if let Some(call) = sess.cloudflare.take() {
+        call.leave().await;
+    }
+}
+
 /// Turns the local webcam on or off (ticket #9).
 ///
 /// A camera that cannot be opened (none plugged in, or access denied) only
@@ -1533,11 +1590,9 @@ async fn set_camera(
     if !on {
         if let Some(camera) = sess.camera.take() {
             camera.stop.store(true, Ordering::Relaxed);
-            let _ = sess
-                .room
-                .local_participant()
-                .unpublish_track(&camera.sid)
-                .await;
+            if let Some(local) = sess.room.as_ref().map(|r| r.local_participant()) {
+                let _ = local.unpublish_track(&camera.sid).await;
+            }
         }
         let mut s = state.lock().unwrap();
         s.camera_on = false;
@@ -1553,6 +1608,17 @@ async fn set_camera(
         ctx.request_repaint();
         return;
     }
+
+    // The camera is published into the LiveKit room; the Cloudflare call has
+    // no camera support yet (ticket #10 is voice only).
+    let Some(local) = sess.room.as_ref().map(|r| r.local_participant()) else {
+        set_camera_error(
+            state,
+            ctx,
+            "video is not available on this voice backend".into(),
+        );
+        return;
+    };
 
     // Open the camera on its own thread: capture blocks, and the camera
     // handle must stay on the thread that opened it.
@@ -1589,12 +1655,7 @@ async fn set_camera(
         source: TrackSource::Camera,
         ..Default::default()
     };
-    match sess
-        .room
-        .local_participant()
-        .publish_track(LocalTrack::Video(track), publish)
-        .await
-    {
+    match local.publish_track(LocalTrack::Video(track), publish).await {
         Ok(publication) => {
             sess.camera = Some(CameraHandle {
                 stop,
@@ -1729,7 +1790,12 @@ fn i420_to_color_image(buffer: &I420Buffer) -> egui::ColorImage {
 fn refresh_videos(sess: &mut Session, state: &Arc<Mutex<VoiceState>>, ctx: &egui::Context) {
     // The subscribed camera track of every remote participant right now.
     let mut wanted: BTreeMap<String, (TrackSid, RemoteVideoTrack, String)> = BTreeMap::new();
-    for remote in sess.room.remote_participants().values() {
+    let remotes = sess
+        .room
+        .as_ref()
+        .map(|r| r.remote_participants())
+        .unwrap_or_default();
+    for remote in remotes.values() {
         for publication in remote.track_publications().values() {
             if publication.kind() != TrackKind::Video || publication.source() != TrackSource::Camera
             {
@@ -1797,7 +1863,13 @@ async fn read_video(
 /// is on and the bound key is not held (ticket #26).
 fn apply_mute(sess: &mut Session, manual_muted: bool, ptt: PttState) {
     let mute = manual_muted || (ptt.enabled && !ptt.pressed);
-    let local = sess.room.local_participant();
+    if let Some(call) = sess.cloudflare.as_ref() {
+        call.set_mic_enabled(!mute);
+    }
+    let Some(room) = sess.room.as_ref() else {
+        return;
+    };
+    let local = room.local_participant();
     for publication in local.track_publications().values() {
         if publication.kind() == TrackKind::Audio {
             if mute {
@@ -1810,7 +1882,13 @@ fn apply_mute(sess: &mut Session, manual_muted: bool, ptt: PttState) {
 }
 
 /// Deafens or undeafens: disables or enables every remote audio track.
-fn apply_deafen(room: &Room, deafened: bool) {
+fn apply_deafen(sess: &mut Session, deafened: bool) {
+    if let Some(call) = sess.cloudflare.as_mut() {
+        call.set_deafened(deafened);
+    }
+    let Some(room) = sess.room.as_ref() else {
+        return;
+    };
     for participant in room.remote_participants().values() {
         for publication in participant.track_publications().values() {
             if publication.kind() == TrackKind::Audio {
@@ -1825,9 +1903,22 @@ fn apply_deafen(room: &Room, deafened: bool) {
 /// The media server's active-speaker events alone are not enough, as they
 /// depend on an RTP header extension this client's audio does not carry.
 async fn measure_levels(sess: &mut Session) {
+    if let Some(call) = sess.cloudflare.as_mut() {
+        // Cloudflare has no per-track levels here; the member list is what
+        // is refreshed about once a second.
+        if call.sync_due() {
+            if let Err(err) = call.sync().await {
+                tracing::warn!(%err, "refreshing the voice member list failed");
+            }
+        }
+        return;
+    }
+    let Some(room) = sess.room.as_ref() else {
+        return;
+    };
     let now = Instant::now();
 
-    let local = sess.room.local_participant();
+    let local = room.local_participant();
     for publication in local.track_publications().values() {
         let Some(track) = publication.track() else {
             continue;
@@ -1845,7 +1936,7 @@ async fn measure_levels(sess: &mut Session) {
         }
     }
 
-    for remote in sess.room.remote_participants().values() {
+    for remote in room.remote_participants().values() {
         for publication in remote.track_publications().values() {
             let Some(track) = publication.track() else {
                 continue;
@@ -1884,6 +1975,43 @@ fn is_loud(stats: &[RtcStats]) -> bool {
     })
 }
 
+/// The participant list of a Cloudflare call: the local user, then the other
+/// members publishing a microphone. Speaking detection needs per-track levels,
+/// which the Cloudflare path does not read, so nobody is shown as speaking.
+fn cloudflare_participants(sess: &Session) -> Vec<VoiceParticipant> {
+    let Some(call) = sess.cloudflare.as_ref() else {
+        return Vec::new();
+    };
+    let mut participants = vec![VoiceParticipant {
+        identity: String::new(),
+        name: call.display_name().to_string(),
+        speaking: false,
+        muted: false,
+        is_self: true,
+        // The local user's own voice is not attenuated for themselves.
+        volume: VOLUME_DEFAULT,
+        streaming: false,
+    }];
+    participants.extend(call.members().iter().map(|member| {
+        let identity = member.user_id.to_string();
+        let volume = sess
+            .volumes
+            .get(&identity)
+            .copied()
+            .unwrap_or(VOLUME_DEFAULT);
+        VoiceParticipant {
+            identity,
+            name: member.display_name.clone(),
+            speaking: false,
+            muted: false,
+            is_self: false,
+            volume,
+            streaming: false,
+        }
+    }));
+    participants
+}
+
 /// Starts sharing a window as a screen share (ticket #29). The server must
 /// have granted streaming in this channel; a failure is shown in the panel.
 async fn start_stream(
@@ -1902,7 +2030,11 @@ async fn start_stream(
         return;
     }
     // Only owned handles cross the await: the session itself is not Sync.
-    let local = sess.room.local_participant();
+    let Some(local) = sess.room.as_ref().map(|r| r.local_participant()) else {
+        state.lock().unwrap().stream_error =
+            Some("Streaming is not available on this voice backend.".into());
+        return;
+    };
     match share_window(local, window_id, fps).await {
         Ok(outgoing) => {
             sess.stream = Some(outgoing);
@@ -1948,18 +2080,21 @@ async fn share_window(
 /// Stops the local screen share, if one is running.
 async fn stop_stream(sess: &mut Session, state: &Arc<Mutex<VoiceState>>) {
     if let Some(outgoing) = sess.stream.take() {
-        let _ = sess
-            .room
-            .local_participant()
-            .unpublish_track(&outgoing.sid)
-            .await;
+        if let Some(local) = sess.room.as_ref().map(|r| r.local_participant()) {
+            let _ = local.unpublish_track(&outgoing.sid).await;
+        }
     }
     state.lock().unwrap().streaming = None;
 }
 
 /// Whether the participant with this identity currently shares a screen.
 fn is_streaming(sess: &Session, identity: &str) -> bool {
-    sess.room.remote_participants().into_values().any(|remote| {
+    let remotes = sess
+        .room
+        .as_ref()
+        .map(|r| r.remote_participants())
+        .unwrap_or_default();
+    remotes.into_values().any(|remote| {
         remote.identity().to_string() == identity
             && remote
                 .track_publications()
@@ -1979,7 +2114,12 @@ fn start_watch(
 ) {
     sess.watch = None;
     let mut video = None;
-    for remote in sess.room.remote_participants().into_values() {
+    let remotes = sess
+        .room
+        .as_ref()
+        .map(|r| r.remote_participants())
+        .unwrap_or_default();
+    for remote in remotes.into_values() {
         if remote.identity().to_string() != identity {
             continue;
         }
@@ -2031,6 +2171,14 @@ async fn check_streams(sess: &mut Session, state: &Arc<Mutex<VoiceState>>) {
 
 /// Rebuilds the participant list the UI shows. Returns whether it changed.
 fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool {
+    let Some(room) = sess.room.as_ref() else {
+        // Cloudflare: the call's member list is all there is to show.
+        let participants = cloudflare_participants(sess);
+        let mut state = state.lock().unwrap();
+        let changed = state.participants != participants;
+        state.participants = participants;
+        return changed;
+    };
     let mut participants = Vec::new();
     let loud = |identity: ParticipantIdentity| {
         sess.last_loud
@@ -2038,7 +2186,7 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
             .is_some_and(|at| at.elapsed() < SPEAKING_HOLD)
     };
 
-    let local = sess.room.local_participant();
+    let local = room.local_participant();
     let local_muted = local
         .track_publications()
         .values()
@@ -2054,7 +2202,7 @@ fn refresh_participants(sess: &Session, state: &Arc<Mutex<VoiceState>>) -> bool 
         volume: VOLUME_DEFAULT,
     });
 
-    for remote in sess.room.remote_participants().values() {
+    for remote in room.remote_participants().values() {
         let muted = remote
             .track_publications()
             .values()
@@ -2489,7 +2637,8 @@ mod tests {
             "token-for-the-new-channel".to_string(),
             "me".to_string(),
             new_channel,
-            |url, token, _display_name, _volumes, _noise_suppression, _can_publish| {
+            VoiceMedia::LiveKit,
+            |url, token, _display_name, _volumes, _noise_suppression, _can_publish, _media| {
                 attempted = Some((url, token));
                 // The old channel's state is reset before the new connection
                 // is attempted: no stale participants, no stale error.
