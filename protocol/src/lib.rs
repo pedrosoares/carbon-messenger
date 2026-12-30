@@ -89,6 +89,31 @@ pub struct ForumPost {
     /// The time of the newest reply, or the post's creation time when it has
     /// none (ticket #59). The "Latest activity" order uses it.
     pub last_activity_at: i64,
+    /// The forum tags picked for this post (ticket #60), by name order.
+    #[serde(default)]
+    pub tags: Vec<ForumTag>,
+}
+
+/// A tag a forum channel's managers define, which members put on posts
+/// (ticket #60). Useful for bug reports and feedback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumTag {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub name: String,
+}
+
+/// Adding a tag to a forum channel. Needs Manage Channels.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateForumTagRequest {
+    /// 1-30 characters, unique within the channel.
+    pub name: String,
+}
+
+/// The tags of a forum channel, by name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForumTagsResponse {
+    pub tags: Vec<ForumTag>,
 }
 
 /// How a forum channel's post list is ordered (ticket #59).
@@ -117,6 +142,10 @@ pub struct CreateForumPostRequest {
     pub title: String,
     /// 1-2000 characters.
     pub content: String,
+    /// The channel's tags to put on the post (ticket #60). Only used when a
+    /// post is created; replies leave it empty.
+    #[serde(default)]
+    pub tag_ids: Vec<Uuid>,
 }
 
 /// The posts of a forum channel.
@@ -316,6 +345,9 @@ impl Permissions {
     /// Manage a stage channel: invite speakers, move them back to the
     /// audience, and start or end the stage with a topic (ticket #11).
     pub const MANAGE_STAGE: Self = Self(1u64 << 20);
+    /// Manage a forum channel's tags: add and delete them (ticket #60). Not
+    /// part of [`Permissions::DEFAULT`]; the server owner always holds it.
+    pub const MANAGE_CHANNELS: Self = Self(1u64 << 21);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -392,6 +424,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
     (Permissions::VIEW_AUDIT_LOG, "View Audit Log"),
     (Permissions::MANAGE_STAGE, "Manage Stage"),
+    (Permissions::MANAGE_CHANNELS, "Manage Channels"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 

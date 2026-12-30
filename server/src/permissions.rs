@@ -76,6 +76,8 @@ pub enum Action {
     /// Manage a stage channel: invite speakers, move them back to the
     /// audience, and start or end the stage with a topic (ticket #11).
     ManageStage,
+    /// Add and delete a forum channel's tags (ticket #60).
+    ManageChannels,
 }
 
 impl Action {
@@ -98,6 +100,7 @@ impl Action {
             Action::Connect => Permissions::CONNECT,
             Action::Speak => Permissions::SPEAK,
             Action::ManageStage => Permissions::MANAGE_STAGE,
+            Action::ManageChannels => Permissions::MANAGE_CHANNELS,
         }
     }
 }
@@ -200,7 +203,8 @@ pub fn is_privileged(permissions: Permissions) -> bool {
         | Permissions::TIMEOUT_MEMBERS.0
         | Permissions::MANAGE_EVENTS.0
         | Permissions::MANAGE_WEBHOOKS.0
-        | Permissions::MANAGE_AUTOMOD.0;
+        | Permissions::MANAGE_AUTOMOD.0
+        | Permissions::MANAGE_CHANNELS.0;
     (permissions.0 & PRIVILEGED) != 0
 }
 
