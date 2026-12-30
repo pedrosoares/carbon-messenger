@@ -854,3 +854,157 @@ async fn upload_respects_verification_level() {
         .await
         .unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// messages with files and no text
+// ---------------------------------------------------------------------------
+
+/// A message may carry files with no text: other members see it live and can
+/// download the file.
+#[tokio::test]
+async fn file_only_message_is_delivered_and_downloadable() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice@example.com", "password123").await;
+    let bob = server.register("bob@example.com", "password456").await;
+    let srv = server.create_server(&alice.token, "Uploads").await;
+    let channel = server.create_channel(&alice.token, srv.id, "files").await;
+    let invite = server.invite(&alice.token, srv.id).await;
+    server.join(&bob.token, &invite.code).await;
+
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(server.ws_url(&bob.token))
+        .await
+        .expect("bob ws");
+    let first = next_event(&mut ws).await;
+    assert!(
+        matches!(first, ServerEvent::Ready),
+        "expected Ready, got {first:?}"
+    );
+
+    let bytes = b"only a file".to_vec();
+    let attachment = server
+        .upload(
+            &alice.token,
+            srv.id,
+            channel.id,
+            "only.txt",
+            "text/plain",
+            bytes.clone(),
+        )
+        .await
+        .unwrap();
+    let message = server
+        .send_message(&alice.token, srv.id, channel.id, "", vec![attachment.id])
+        .await
+        .expect("a file-only message must be accepted");
+    assert_eq!(message.content, "");
+    assert_eq!(message.attachments.len(), 1);
+
+    // Bob gets it live.
+    let received = tokio::time::timeout(std::time::Duration::from_secs(1), next_event(&mut ws))
+        .await
+        .expect("file-only message not delivered within 1s");
+    match received {
+        ServerEvent::MessageCreated { message, .. } => {
+            assert_eq!(message.content, "");
+            assert_eq!(message.attachments.len(), 1);
+            assert_eq!(message.attachments[0].id, attachment.id);
+        }
+        other => panic!("expected MessageCreated, got {other:?}"),
+    }
+
+    // It is in history and Bob can download the file.
+    let history = server.history(&bob.token, srv.id, channel.id).await;
+    assert_eq!(history.messages.len(), 1);
+    assert_eq!(history.messages[0].content, "");
+    let response = server
+        .download_raw(&bob.token, attachment.id)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), bytes.as_slice());
+}
+
+/// A message with neither text nor files is refused and nothing is stored,
+/// including whitespace-only text.
+#[tokio::test]
+async fn empty_message_without_files_is_rejected() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice@example.com", "password123").await;
+    let srv = server.create_server(&alice.token, "Uploads").await;
+    let channel = server.create_channel(&alice.token, srv.id, "files").await;
+
+    for text in ["", "   "] {
+        let err = server
+            .send_message(&alice.token, srv.id, channel.id, text, vec![])
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), Some(reqwest::StatusCode::BAD_REQUEST));
+    }
+
+    let history = server.history(&alice.token, srv.id, channel.id).await;
+    assert!(history.messages.is_empty());
+}
+
+/// A file-only send with an unknown, already-used or another user's attachment
+/// id is rejected and stores no message.
+#[tokio::test]
+async fn file_only_send_with_invalid_attachment_stores_nothing() {
+    let server = TestServer::start().await;
+    let alice = server.register("alice@example.com", "password123").await;
+    let bob = server.register("bob@example.com", "password456").await;
+    let srv = server.create_server(&alice.token, "Uploads").await;
+    let channel = server.create_channel(&alice.token, srv.id, "files").await;
+    let invite = server.invite(&alice.token, srv.id).await;
+    server.join(&bob.token, &invite.code).await;
+
+    // An upload Alice sends legitimately, so its id is now used.
+    let used = server
+        .upload(
+            &alice.token,
+            srv.id,
+            channel.id,
+            "used.txt",
+            "text/plain",
+            b"u".to_vec(),
+        )
+        .await
+        .unwrap();
+    server
+        .send_message(&alice.token, srv.id, channel.id, "first", vec![used.id])
+        .await
+        .unwrap();
+    // An upload Alice has not sent yet, for Bob to try to take.
+    let theirs = server
+        .upload(
+            &alice.token,
+            srv.id,
+            channel.id,
+            "theirs.txt",
+            "text/plain",
+            b"t".to_vec(),
+        )
+        .await
+        .unwrap();
+
+    let cases = [
+        ("unknown", Uuid::new_v4(), alice.token.clone()),
+        ("already used", used.id, alice.token.clone()),
+        ("another user's", theirs.id, bob.token.clone()),
+    ];
+    for (label, id, token) in cases {
+        let err = server
+            .send_message(&token, srv.id, channel.id, "", vec![id])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            Some(reqwest::StatusCode::BAD_REQUEST),
+            "{label} attachment must be refused"
+        );
+    }
+
+    // Only the legitimate first message is stored.
+    let history = server.history(&alice.token, srv.id, channel.id).await;
+    assert_eq!(history.messages.len(), 1);
+    assert_eq!(history.messages[0].content, "first");
+}
