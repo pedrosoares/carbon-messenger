@@ -2,6 +2,8 @@
 //!
 //! The FTS5 index lives in migration `20250101000016_search.sql` and is kept in sync
 //! by database triggers, so edits and deletes never leave stale entries.
+//! Forum post titles have their own index (migration
+//! `20250101000030_forum_post_search.sql`, ticket #62).
 //!
 //! Two rules matter here:
 //!
@@ -15,6 +17,8 @@
 //!   a channel the user cannot view, or in a conversation they are not part
 //!   of, never appears — including after access is removed, because the check
 //!   runs on every search.
+
+use std::collections::HashSet;
 
 use carbonis_protocol::{SearchHit, SearchPlace};
 use sqlx::Row;
@@ -59,11 +63,16 @@ pub async fn search(
     let candidates = limit * 3;
 
     let mut hits: Vec<SearchHit> = Vec::new();
+    // Forum posts already listed: one card per post, however many of its
+    // parts (title, text, replies) match.
+    let mut seen_posts: HashSet<Uuid> = HashSet::new();
 
     // Channel messages (threads are messages in a channel, so they are
-    // covered by the same index).
+    // covered by the same index). A message carrying a `post_id` is part of
+    // a forum post: it is reported as that post, not as a channel message.
     let rows = sqlx::query(
         "SELECT m.id, m.channel_id, m.author_id, m.content, m.created_at,
+                m.post_id, fp.title AS post_title,
                 u.username AS author_name,
                 s.id AS server_id, s.name AS server_name,
                 c.name AS channel_name
@@ -72,6 +81,7 @@ pub async fn search(
          JOIN channels c ON c.id = m.channel_id
          JOIN servers s ON s.id = c.server_id
          JOIN users u ON u.id = m.author_id
+         LEFT JOIN forum_posts fp ON fp.id = m.post_id
          WHERE messages_fts MATCH ?
          ORDER BY rank
          LIMIT ?",
@@ -81,6 +91,9 @@ pub async fn search(
     .fetch_all(&state.db)
     .await?;
     for row in &rows {
+        if hits.len() as i64 >= limit {
+            break;
+        }
         let server_id = match uuid_of(row, "server_id") {
             Ok(id) => id,
             Err(_) => continue,
@@ -102,22 +115,110 @@ pub async fn search(
         {
             continue;
         }
+        let post_id: Option<String> = row.try_get("post_id").map_err(AppError::Internal)?;
+        let place = match post_id {
+            Some(post_id) => {
+                let post_id = match Uuid::parse_str(&post_id) {
+                    Ok(id) => id,
+                    Err(_) => continue,
+                };
+                if !seen_posts.insert(post_id) {
+                    continue;
+                }
+                SearchPlace::Post {
+                    server_id,
+                    server_name: row.try_get("server_name").map_err(AppError::Internal)?,
+                    channel_id,
+                    channel_name: row.try_get("channel_name").map_err(AppError::Internal)?,
+                    post_id,
+                    post_title: row.try_get("post_title").map_err(AppError::Internal)?,
+                }
+            }
+            None => SearchPlace::Channel {
+                server_id,
+                server_name: row.try_get("server_name").map_err(AppError::Internal)?,
+                channel_id,
+                channel_name: row.try_get("channel_name").map_err(AppError::Internal)?,
+            },
+        };
         hits.push(SearchHit {
             id: row.try_get("id").map_err(AppError::Internal)?,
             author_id: uuid_of(row, "author_id")?,
             author_name: row.try_get("author_name").map_err(AppError::Internal)?,
             content: row.try_get("content").map_err(AppError::Internal)?,
             created_at: row.try_get("created_at").map_err(AppError::Internal)?,
-            place: SearchPlace::Channel {
+            place,
+        });
+    }
+
+    // Forum post titles (ticket #62). The hit shows the post's opening text
+    // and opens the post; the same permission filter applies to its channel.
+    let rows = sqlx::query(
+        "SELECT om.id, om.content, p.id AS post_id, p.title AS post_title,
+                p.channel_id, p.author_id, p.created_at,
+                u.username AS author_name,
+                s.id AS server_id, s.name AS server_name,
+                c.name AS channel_name
+         FROM forum_post_titles_fts f
+         JOIN forum_posts p ON p.id = f.post_id
+         JOIN messages om ON om.id = (SELECT MIN(id) FROM messages WHERE post_id = p.id)
+         JOIN channels c ON c.id = p.channel_id
+         JOIN servers s ON s.id = c.server_id
+         JOIN users u ON u.id = p.author_id
+         WHERE forum_post_titles_fts MATCH ?
+         ORDER BY rank
+         LIMIT ?",
+    )
+    .bind(&expression)
+    .bind(candidates)
+    .fetch_all(&state.db)
+    .await?;
+    for row in &rows {
+        if hits.len() as i64 >= limit {
+            break;
+        }
+        let server_id = match uuid_of(row, "server_id") {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+        let channel_id = match uuid_of(row, "channel_id") {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+        let post_id = match uuid_of(row, "post_id") {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+        if permissions::check(
+            state,
+            user_id,
+            Action::ViewChannel,
+            server_id,
+            Some(channel_id),
+        )
+        .await
+        .is_err()
+        {
+            continue;
+        }
+        if !seen_posts.insert(post_id) {
+            continue;
+        }
+        hits.push(SearchHit {
+            id: row.try_get("id").map_err(AppError::Internal)?,
+            author_id: uuid_of(row, "author_id")?,
+            author_name: row.try_get("author_name").map_err(AppError::Internal)?,
+            content: row.try_get("content").map_err(AppError::Internal)?,
+            created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+            place: SearchPlace::Post {
                 server_id,
                 server_name: row.try_get("server_name").map_err(AppError::Internal)?,
                 channel_id,
                 channel_name: row.try_get("channel_name").map_err(AppError::Internal)?,
+                post_id,
+                post_title: row.try_get("post_title").map_err(AppError::Internal)?,
             },
         });
-        if hits.len() as i64 >= limit {
-            return Ok(hits);
-        }
     }
 
     // DM messages: only conversations the user belongs to. The join on
@@ -146,6 +247,9 @@ pub async fn search(
     .fetch_all(&state.db)
     .await?;
     for row in &rows {
+        if hits.len() as i64 >= limit {
+            break;
+        }
         hits.push(SearchHit {
             id: row.try_get("id").map_err(AppError::Internal)?,
             author_id: uuid_of(row, "sender_id")?,
@@ -160,9 +264,6 @@ pub async fn search(
                     .unwrap_or_default(),
             },
         });
-        if hits.len() as i64 >= limit {
-            break;
-        }
     }
 
     Ok(hits)

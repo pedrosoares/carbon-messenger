@@ -454,7 +454,7 @@ pub struct App {
     /// A post is being sent.
     posting: bool,
     /// A search jump into a forum: the post to open once the list arrives.
-    pending_post_message: Option<i64>,
+    pending_post_message: Option<Uuid>,
     /// The replies of the open post, oldest first (ticket #58). The post's
     /// own text is the first message of the discussion and is shown above.
     post_replies: Vec<Message>,
@@ -941,8 +941,7 @@ impl App {
                 self.posts = posts;
                 sort_posts(&mut self.posts, self.post_sort);
                 if let Some(target) = self.pending_post_message.take() {
-                    if let Some(post) = self.posts.iter().find(|p| p.message_id == target).cloned()
-                    {
+                    if let Some(post) = self.posts.iter().find(|p| p.id == target).cloned() {
                         self.show_post(post);
                     }
                 }
@@ -1858,15 +1857,9 @@ impl App {
         // Auto-open the first channel, or finish a pending search jump: open
         // the channel the result pointed at and centre it on the message.
         if let Some(hit) = self.pending_jump.take() {
-            if let SearchPlace::Channel {
-                server_id,
-                channel_id,
-                ..
-            } = &hit.place
-            {
-                let (server_id, channel_id) = (*server_id, *channel_id);
+            if let Some((server_id, channel_id)) = search_place_channel(&hit.place) {
                 if let Some(channel) = self.channels.iter().find(|c| c.id == channel_id).cloned() {
-                    self.open_channel_around(server_id, channel_id, hit.id, channel);
+                    self.open_channel_around(server_id, channel_id, &hit, channel);
                     return;
                 }
             }
@@ -1930,13 +1923,13 @@ impl App {
         &mut self,
         server_id: Uuid,
         channel_id: Uuid,
-        message_id: i64,
+        hit: &SearchHit,
         channel: Channel,
     ) {
         // A forum has no message history: open the post the hit is in.
-        if channel.kind == ChannelKind::Forum {
+        if let SearchPlace::Post { post_id, .. } = &hit.place {
             self.select_channel(channel);
-            self.pending_post_message = Some(message_id);
+            self.pending_post_message = Some(*post_id);
             return;
         }
         self.clear_forum();
@@ -1948,7 +1941,7 @@ impl App {
         self.net.send(Command::JumpToMessage {
             server_id,
             channel_id,
-            message_id,
+            message_id: hit.id,
         });
     }
 
@@ -1957,13 +1950,9 @@ impl App {
     /// finish the jump once its channels load.
     fn jump_to_hit(&mut self, hit: SearchHit) {
         self.view = MainView::Chat;
-        let (server_id, channel_id) = match &hit.place {
-            SearchPlace::Channel {
-                server_id,
-                channel_id,
-                ..
-            } => (*server_id, *channel_id),
-            SearchPlace::Dm { .. } => {
+        let (server_id, channel_id) = match search_place_channel(&hit.place) {
+            Some(ids) => ids,
+            None => {
                 // The direct-message screens are a separate ticket; the search
                 // still lists DM messages, but they cannot be opened yet.
                 self.toasts
@@ -1973,7 +1962,7 @@ impl App {
         };
         if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
             match self.channels.iter().find(|c| c.id == channel_id).cloned() {
-                Some(channel) => self.open_channel_around(server_id, channel_id, hit.id, channel),
+                Some(channel) => self.open_channel_around(server_id, channel_id, &hit, channel),
                 // The channel is not in the list: access was removed since the
                 // search ran. Tell the user instead of opening nothing.
                 None => self
@@ -6601,6 +6590,12 @@ impl App {
                         server_name,
                         ..
                     } => format!("#{} · {}", channel_name, server_name),
+                    SearchPlace::Post {
+                        channel_name,
+                        server_name,
+                        post_title,
+                        ..
+                    } => format!("{} · #{} · {}", post_title, channel_name, server_name),
                     SearchPlace::Dm { with_username, .. } => {
                         format!("DM with {}", with_username)
                     }
@@ -6628,6 +6623,7 @@ impl App {
                 // or egui would treat the second card as the first.
                 let place_key = match &hit.place {
                     SearchPlace::Channel { channel_id, .. } => format!("c{channel_id}"),
+                    SearchPlace::Post { post_id, .. } => format!("p{post_id}"),
                     SearchPlace::Dm {
                         conversation_id, ..
                     } => format!("d{conversation_id}"),
@@ -8079,6 +8075,24 @@ fn parse_local_time(date: &str, time: &str) -> Option<i64> {
         .from_local_datetime(&naive)
         .single()
         .map(|dt| dt.timestamp_millis())
+}
+
+/// The server channel a search hit lives in, with its server (ticket #62:
+/// a forum post counts as its channel). `None` for a DM.
+fn search_place_channel(place: &SearchPlace) -> Option<(Uuid, Uuid)> {
+    match place {
+        SearchPlace::Channel {
+            server_id,
+            channel_id,
+            ..
+        }
+        | SearchPlace::Post {
+            server_id,
+            channel_id,
+            ..
+        } => Some((*server_id, *channel_id)),
+        SearchPlace::Dm { .. } => None,
+    }
 }
 
 /// The excerpt a reply quotes, matching the server's truncation: at most 100
