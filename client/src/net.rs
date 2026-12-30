@@ -1674,12 +1674,14 @@ async fn handle_command(
             {
                 Ok(()) => {
                     // Reload the whole server so member lists and roles agree.
+                    // Use the refresh event so the open channel stays open
+                    // (ticket #42); only a full open resets to the first one.
                     let path = format!("/api/servers/{server_id}");
                     if let Ok(detail) =
                         get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token))
                             .await
                     {
-                        send(Event::ServerDetail(detail));
+                        send(Event::ServerDetailRefreshed(detail));
                     }
                 }
                 Err(e) => send(Event::Error(e)),
