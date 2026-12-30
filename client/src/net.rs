@@ -9,15 +9,16 @@ use carbonis_protocol::{
     invite_code_from_input, Activity, Attachment, AuditLogResponse, AuthResponse, Channel,
     ChannelFollow, ChannelKind, ChannelOverride, ClientEvent, CompleteOnboardingRequest,
     Conversation, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
-    CreateEventRequest, CreateForumPostRequest, CreateOnboardingQuestionRequest, CreateRoleRequest,
-    CreateServerRequest, CreateThreadRequest, ErrorBody, FollowChannelRequest, ForumPost,
-    ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse,
-    ModerationRequest, OnboardingStatus, Permissions, RegisterRequest, Role, RunningActivity,
-    ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
-    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, SlashCommand,
-    StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse, WelcomeScreen,
+    CreateEventRequest, CreateForumPostRequest, CreateForumTagRequest,
+    CreateOnboardingQuestionRequest, CreateRoleRequest, CreateServerRequest, CreateThreadRequest,
+    ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, ForumTag, ForumTagsResponse,
+    Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse, ModerationRequest,
+    OnboardingStatus, Permissions, RegisterRequest, Role, RunningActivity, ScheduledEvent,
+    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetChannelOverridesRequest,
+    SetInterestRequest, SetMemberRolesRequest, SlashCommand, StageSpeakerRequest,
+    StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, VoiceTokenResponse, WelcomeScreen,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
@@ -150,6 +151,25 @@ pub enum Command {
         channel_id: Uuid,
         title: String,
         content: String,
+        /// The channel's tags picked for the post (ticket #60).
+        tag_ids: Vec<Uuid>,
+    },
+    /// The tags a forum channel offers (ticket #60).
+    LoadTags {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Add a tag to a forum channel. Needs Manage Channels (ticket #60).
+    CreateTag {
+        server_id: Uuid,
+        channel_id: Uuid,
+        name: String,
+    },
+    /// Delete a forum tag; it leaves every post (ticket #60).
+    DeleteTag {
+        server_id: Uuid,
+        channel_id: Uuid,
+        tag_id: Uuid,
     },
     /// The replies of one forum post, oldest first (ticket #58).
     LoadPostReplies {
@@ -481,6 +501,18 @@ pub enum Event {
     },
     /// The caller's new post was refused; the draft is kept.
     PostFailed(String),
+    /// The tags of a forum channel, by name (ticket #60).
+    Tags {
+        channel_id: Uuid,
+        tags: Vec<ForumTag>,
+    },
+    /// A tag was added to a forum channel (ticket #60).
+    TagCreated(ForumTag),
+    /// A tag was deleted from a forum channel and from its posts (ticket #60).
+    TagDeleted {
+        channel_id: Uuid,
+        tag_id: Uuid,
+    },
     /// The threads of a channel, newest activity first (ticket #20).
     Threads {
         channel_id: Uuid,
@@ -1044,16 +1076,70 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::LoadTags {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags");
+            match get_json::<ForumTagsResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::Tags {
+                    channel_id,
+                    tags: page.tags,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateTag {
+            server_id,
+            channel_id,
+            name,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = CreateForumTagRequest { name };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags");
+            match post_json::<_, ForumTag>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
+            {
+                Ok(tag) => send(Event::TagCreated(tag)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::DeleteTag {
+            server_id,
+            channel_id,
+            tag_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags/{tag_id}");
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(()) => send(Event::TagDeleted { channel_id, tag_id }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
         Command::CreatePost {
             server_id,
             channel_id,
             title,
             content,
+            tag_ids,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = CreateForumPostRequest { title, content };
+            let body = CreateForumPostRequest {
+                title,
+                content,
+                tag_ids,
+            };
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
             match post_json::<_, ForumPost>(
                 &state.http,
@@ -1102,6 +1188,7 @@ async fn handle_command(
             let body = CreateForumPostRequest {
                 title: String::new(),
                 content,
+                tag_ids: Vec::new(),
             };
             let path =
                 format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");

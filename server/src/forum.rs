@@ -11,10 +11,11 @@ use axum::{
     Json, Router,
 };
 use carbonis_protocol::{
-    CreateForumPostRequest, ForumPost, ForumPostsResponse, ListPostsQuery, Message,
-    MessagesResponse, PostSort, ServerEvent,
+    CreateForumPostRequest, CreateForumTagRequest, ForumPost, ForumPostsResponse, ForumTag,
+    ForumTagsResponse, ListPostsQuery, Message, MessagesResponse, PostSort, ServerEvent,
 };
 use sqlx::{sqlite::SqliteRow, Row};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::{
@@ -26,6 +27,7 @@ use crate::{
 };
 
 const MAX_TITLE_LEN: usize = 100;
+const MAX_TAG_LEN: usize = 30;
 
 /// Each post with its author, its opening message and its last activity: the
 /// newest message in the post, which is the post itself until someone replies.
@@ -46,6 +48,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}",
             get(read_post),
+        )
+        .route(
+            "/api/servers/{server_id}/channels/{channel_id}/tags",
+            get(list_tags).post(create_tag),
+        )
+        .route(
+            "/api/servers/{server_id}/channels/{channel_id}/tags/{tag_id}",
+            axum::routing::delete(delete_tag),
         )
         .route(
             "/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages",
@@ -80,6 +90,8 @@ fn row_to_post(row: &SqliteRow) -> Result<ForumPost> {
         last_activity_at: row
             .try_get("last_activity_at")
             .map_err(AppError::Internal)?,
+        // Filled in by `attach_tags`.
+        tags: Vec::new(),
     })
 }
 
@@ -119,6 +131,7 @@ async fn create_post(
     // Title and text are filtered together, as the one post they are.
     crate::automod::check_message(&state, server_id, user.id, &format!("{title}\n{content}"))
         .await?;
+    let tag_ids = checked_tag_ids(&state, channel_id, &body.tag_ids).await?;
 
     let id = Uuid::new_v4();
     let now = now_ms();
@@ -145,6 +158,13 @@ async fn create_post(
     .bind(id.to_string())
     .execute(&mut *tx)
     .await?;
+    for tag_id in &tag_ids {
+        sqlx::query("INSERT INTO forum_post_tags (post_id, tag_id) VALUES (?, ?)")
+            .bind(id.to_string())
+            .bind(tag_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
 
     let post = fetch_post(&state, channel_id, id).await?;
@@ -164,6 +184,33 @@ async fn create_post(
     Ok((StatusCode::CREATED, Json(post)))
 }
 
+/// Put each post's tags on it (ticket #60), in one query for the channel.
+async fn attach_tags(state: &AppState, channel_id: Uuid, posts: &mut [ForumPost]) -> Result<()> {
+    let rows = sqlx::query(
+        "SELECT pt.post_id, t.id, t.channel_id, t.name
+         FROM forum_post_tags pt
+         JOIN forum_tags t ON t.id = pt.tag_id
+         WHERE t.channel_id = ?
+         ORDER BY t.name, t.id",
+    )
+    .bind(channel_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let mut by_post: HashMap<Uuid, Vec<ForumTag>> = HashMap::new();
+    for row in &rows {
+        let post_id = routes::uuid_of(row, "post_id")?;
+        by_post.entry(post_id).or_default().push(ForumTag {
+            id: routes::uuid_of(row, "id")?,
+            channel_id: routes::uuid_of(row, "channel_id")?,
+            name: row.try_get("name").map_err(AppError::Internal)?,
+        });
+    }
+    for post in posts.iter_mut() {
+        post.tags = by_post.remove(&post.id).unwrap_or_default();
+    }
+    Ok(())
+}
+
 async fn fetch_post(state: &AppState, channel_id: Uuid, post_id: Uuid) -> Result<ForumPost> {
     let row = sqlx::query(&format!(
         "{POST_SELECT} WHERE p.id = ? AND p.channel_id = ?"
@@ -173,7 +220,147 @@ async fn fetch_post(state: &AppState, channel_id: Uuid, post_id: Uuid) -> Result
     .fetch_optional(&state.db)
     .await?
     .ok_or(AppError::NotFound)?;
-    row_to_post(&row)
+    let mut posts = vec![row_to_post(&row)?];
+    attach_tags(state, channel_id, &mut posts).await?;
+    Ok(posts.remove(0))
+}
+
+/// The tags a channel offers, by name.
+async fn list_tags(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((server_id, channel_id)): Path<(String, String)>,
+) -> Result<Json<ForumTagsResponse>> {
+    let server_id = routes::parse_uuid(&server_id)?;
+    let channel_id = routes::parse_uuid(&channel_id)?;
+    permissions::check(
+        &state,
+        user.id,
+        Action::ViewChannel,
+        server_id,
+        Some(channel_id),
+    )
+    .await?;
+    require_forum(&state, channel_id).await?;
+    let rows = sqlx::query(
+        "SELECT id, channel_id, name FROM forum_tags WHERE channel_id = ? ORDER BY name, id",
+    )
+    .bind(channel_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let mut tags = Vec::with_capacity(rows.len());
+    for row in &rows {
+        tags.push(tag_from_row(row)?);
+    }
+    Ok(Json(ForumTagsResponse { tags }))
+}
+
+fn tag_from_row(row: &SqliteRow) -> Result<ForumTag> {
+    Ok(ForumTag {
+        id: routes::uuid_of(row, "id")?,
+        channel_id: routes::uuid_of(row, "channel_id")?,
+        name: row.try_get("name").map_err(AppError::Internal)?,
+    })
+}
+
+/// Add a tag to a forum channel. Needs Manage Channels, checked on the server:
+/// a member without it is refused whatever the client shows.
+async fn create_tag(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((server_id, channel_id)): Path<(String, String)>,
+    Json(body): Json<CreateForumTagRequest>,
+) -> Result<(StatusCode, Json<ForumTag>)> {
+    let server_id = routes::parse_uuid(&server_id)?;
+    let channel_id = routes::parse_uuid(&channel_id)?;
+    permissions::check(&state, user.id, Action::ManageChannels, server_id, None).await?;
+    require_forum(&state, channel_id).await?;
+
+    let name = body.name.trim();
+    if name.is_empty() || name.chars().count() > MAX_TAG_LEN {
+        return Err(AppError::BadRequest(format!(
+            "tag name must be 1-{MAX_TAG_LEN} characters"
+        )));
+    }
+    let taken: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM forum_tags WHERE channel_id = ? AND name = ?")
+            .bind(channel_id.to_string())
+            .bind(name)
+            .fetch_optional(&state.db)
+            .await?;
+    if taken.is_some() {
+        return Err(AppError::Conflict(
+            "this channel already has that tag".into(),
+        ));
+    }
+
+    let tag = ForumTag {
+        id: Uuid::new_v4(),
+        channel_id,
+        name: name.to_string(),
+    };
+    sqlx::query("INSERT INTO forum_tags (id, channel_id, name, created_at) VALUES (?, ?, ?, ?)")
+        .bind(tag.id.to_string())
+        .bind(channel_id.to_string())
+        .bind(&tag.name)
+        .bind(now_ms())
+        .execute(&state.db)
+        .await?;
+    Ok((StatusCode::CREATED, Json(tag)))
+}
+
+/// Delete a forum tag. It is removed from every post that carries it; the
+/// posts themselves stay. Needs Manage Channels.
+async fn delete_tag(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((server_id, channel_id, tag_id)): Path<(String, String, String)>,
+) -> Result<StatusCode> {
+    let server_id = routes::parse_uuid(&server_id)?;
+    let channel_id = routes::parse_uuid(&channel_id)?;
+    let tag_id = routes::parse_uuid(&tag_id)?;
+    permissions::check(&state, user.id, Action::ManageChannels, server_id, None).await?;
+    require_forum(&state, channel_id).await?;
+
+    let mut tx = state.db.begin().await?;
+    sqlx::query("DELETE FROM forum_post_tags WHERE tag_id = ?")
+        .bind(tag_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let result = sqlx::query("DELETE FROM forum_tags WHERE id = ? AND channel_id = ?")
+        .bind(tag_id.to_string())
+        .bind(channel_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    if result.rows_affected() == 0 {
+        return Err(AppError::NotFound);
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The tag ids of a new post, checked against the channel's own tags.
+async fn checked_tag_ids(
+    state: &AppState,
+    channel_id: Uuid,
+    requested: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let owned: Vec<String> = sqlx::query_scalar("SELECT id FROM forum_tags WHERE channel_id = ?")
+        .bind(channel_id.to_string())
+        .fetch_all(&state.db)
+        .await?;
+    let mut ids: Vec<Uuid> = Vec::new();
+    for id in requested {
+        if !owned.contains(&id.to_string()) {
+            return Err(AppError::BadRequest(
+                "that tag does not belong to this forum channel".into(),
+            ));
+        }
+        if !ids.contains(id) {
+            ids.push(*id);
+        }
+    }
+    Ok(ids)
 }
 
 async fn list_posts(
@@ -206,7 +393,8 @@ async fn list_posts(
     .bind(channel_id.to_string())
     .fetch_all(&state.db)
     .await?;
-    let posts = rows.iter().map(row_to_post).collect::<Result<_>>()?;
+    let mut posts = rows.iter().map(row_to_post).collect::<Result<Vec<_>>>()?;
+    attach_tags(&state, channel_id, &mut posts).await?;
     Ok(Json(ForumPostsResponse { posts }))
 }
 
