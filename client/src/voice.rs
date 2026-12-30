@@ -7,7 +7,7 @@
 //! on the network or on audio.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,12 +23,26 @@ use livekit::webrtc::audio_source::{AudioSourceOptions, RtcAudioSource};
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use livekit::webrtc::stats::RtcStats;
-use livekit::webrtc::video_source::RtcVideoSource;
+use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
+use livekit::webrtc::video_source::native::NativeVideoSource;
+use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
+use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit::PlatformAudio;
-use tokio::sync::{mpsc, watch};
+use nokhwa::pixel_format::RgbAFormat;
+use nokhwa::utils::{
+    CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution,
+};
+use nokhwa::Camera;
+use tokio::sync::{mpsc, oneshot, watch};
 use webrtc_sys::apm::ffi::create_apm;
 
 use crate::stream::{self, CaptureHandle, FrameSlot};
+
+/// The webcam capture size and frame rate. Small enough to encode and decode
+/// comfortably on a home connection; the media server adapts from here.
+const CAMERA_WIDTH: u32 = 640;
+const CAMERA_HEIGHT: u32 = 480;
+const CAMERA_FPS: u32 = 30;
 
 /// How often the audio levels are read to decide who is speaking.
 const LEVEL_POLL: Duration = Duration::from_millis(150);
@@ -73,6 +87,38 @@ pub struct StreamInfo {
     pub fps: u32,
 }
 
+/// One participant's live webcam video, shared with the UI (ticket #9).
+///
+/// The frame-reading task replaces [`VoiceVideo::frame`] as new frames
+/// arrive; the UI reads the latest one. The `Arc<Mutex<..>>` is shared, so a
+/// clone of a `VoiceVideo` always sees the newest frame.
+#[derive(Clone)]
+pub struct VoiceVideo {
+    /// The participant's identity, a stable key for the video grid.
+    pub identity: String,
+    /// The participant's display name.
+    pub name: String,
+    /// The latest frame, or `None` before the first frame arrives.
+    pub frame: Arc<Mutex<Option<LatestFrame>>>,
+}
+
+/// One decoded video frame. `seq` counts the frames of one track, so the UI
+/// uploads a new texture only when a newer frame has arrived.
+#[derive(Clone)]
+pub struct LatestFrame {
+    pub seq: u64,
+    pub image: egui::ColorImage,
+}
+
+impl std::fmt::Debug for VoiceVideo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceVideo")
+            .field("identity", &self.identity)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Connection state of the voice channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VoiceStatus {
@@ -100,6 +146,17 @@ pub struct VoiceState {
     pub participants: Vec<VoiceParticipant>,
     /// The last error, shown to the user until the next successful join.
     pub error: Option<String>,
+    /// Whether the local user's webcam is being published (ticket #9).
+    pub camera_on: bool,
+    /// Whether the server's token allows publishing webcam video. When false
+    /// the camera button is disabled: the media server would reject the
+    /// publish.
+    pub can_publish_video: bool,
+    /// The last webcam error (no camera found, access denied), shown to the
+    /// user. Cleared on the next successful camera start.
+    pub camera_error: Option<String>,
+    /// Live webcam video from the other participants, for the grid.
+    pub videos: Vec<VoiceVideo>,
     /// Whether the token allows streaming in this channel (ticket #29).
     pub can_stream: bool,
     /// The stream the local user is sending, if any.
@@ -158,7 +215,8 @@ pub enum VoiceCommand {
     /// checking join permission. `can_publish` comes from the server's token
     /// response: when false (a stage audience member) the microphone is not
     /// published at all, because the media server would reject the publish
-    /// and fail the whole connection.
+    /// and fail the whole connection. `can_publish_video` likewise gates the
+    /// webcam (ticket #9).
     Join {
         url: String,
         token: String,
@@ -167,6 +225,7 @@ pub enum VoiceCommand {
         /// Whether microphone noise suppression should be applied.
         noise_suppression: bool,
         can_publish: bool,
+        can_publish_video: bool,
         /// Whether the server allows streaming a game in this channel.
         can_stream: bool,
     },
@@ -185,6 +244,8 @@ pub enum VoiceCommand {
     StopWatching,
     SetMuted(bool),
     SetDeafened(bool),
+    /// Turn the local webcam on or off (ticket #9).
+    SetCamera(bool),
     /// Set how loudly this listener hears one participant. The volume is
     /// stored per participant and survives rejoining and restarting.
     SetVolume {
@@ -304,6 +365,7 @@ impl VoiceManager {
         channel_id: uuid::Uuid,
         noise_suppression: bool,
         can_publish: bool,
+        can_publish_video: bool,
         can_stream: bool,
     ) {
         let _ = self.tx.send(VoiceCommand::Join {
@@ -313,6 +375,7 @@ impl VoiceManager {
             channel_id,
             noise_suppression,
             can_publish,
+            can_publish_video,
             can_stream,
         });
     }
@@ -351,6 +414,11 @@ impl VoiceManager {
         let _ = self.tx.send(VoiceCommand::SetDeafened(deafened));
     }
 
+    /// Turns the local webcam on or off (ticket #9).
+    pub fn set_camera(&self, on: bool) {
+        let _ = self.tx.send(VoiceCommand::SetCamera(on));
+    }
+
     /// Set how loudly this listener hears one participant.
     pub fn set_volume(&self, identity: String, volume: f32) {
         // Update the snapshot right away so the slider reflects the change on
@@ -374,6 +442,14 @@ impl VoiceManager {
     pub fn init_noise_suppression(&self, enabled: bool) {
         self.state.lock().unwrap().noise_suppression = enabled;
     }
+}
+
+/// A running local webcam capture (ticket #9).
+struct CameraHandle {
+    /// Set to true to stop the capture thread and close the camera.
+    stop: Arc<AtomicBool>,
+    /// The published track's SID, used to unpublish when the camera turns off.
+    sid: TrackSid,
 }
 
 /// A live connection to one voice channel.
@@ -402,6 +478,32 @@ struct Session {
     stream: Option<OutgoingStream>,
     /// The stream this user is watching, if any (ticket #29).
     watch: Option<WatchTask>,
+    /// The running webcam capture, if the camera is on.
+    camera: Option<CameraHandle>,
+    /// Live video from remote participants, keyed by identity.
+    videos: BTreeMap<String, RemoteVideo>,
+}
+
+/// One remote participant's subscribed camera track and the task that
+/// decodes its frames.
+struct RemoteVideo {
+    /// The track this entry reads; a new track (republished) gets a new entry.
+    sid: TrackSid,
+    view: VoiceVideo,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Session {
+    /// Leaving or losing the room stops the camera thread and the readers of
+    /// remote video, so nothing keeps running for a call that is over.
+    fn drop(&mut self) {
+        if let Some(camera) = &self.camera {
+            camera.stop.store(true, Ordering::Relaxed);
+        }
+        for video in self.videos.values() {
+            video.reader.abort();
+        }
+    }
 }
 
 /// A screen share this user publishes: its track, and the capture that feeds it.
@@ -472,6 +574,7 @@ async fn do_join<C, Fut>(
     ptt: PttState,
     noise_suppression: bool,
     can_publish: bool,
+    can_publish_video: bool,
     can_stream: bool,
     volumes: &HashMap<String, f32>,
     state: &Arc<Mutex<VoiceState>>,
@@ -487,6 +590,10 @@ async fn do_join<C, Fut>(
 {
     {
         let mut s = state.lock().unwrap();
+        s.status = VoiceStatus::Connecting;
+        s.error = None;
+        s.can_publish_video = can_publish_video;
+        s.camera_error = None;
         s.begin_join();
     }
     ctx.request_repaint();
@@ -517,6 +624,9 @@ async fn do_join<C, Fut>(
                 s.noise_suppression = noise_suppression;
                 s.can_stream = can_stream;
                 s.listen_only = !can_publish;
+                // A fresh connection has no camera running yet.
+                s.camera_on = false;
+                s.videos.clear();
             }
             ctx.request_repaint();
             // Re-apply the user's flags to the fresh room.
@@ -530,6 +640,7 @@ async fn do_join<C, Fut>(
         Err(err) => {
             let mut s = state.lock().unwrap();
             s.fail_join(err);
+            s.videos.clear();
         }
     }
     ctx.request_repaint();
@@ -546,6 +657,8 @@ async fn run(
     // Mute/deafen flags survive a reconnect so the user's choice is kept.
     let mut muted = false;
     let mut deafened = false;
+    // Whether the user wants the webcam on; re-applied after a rejoin.
+    let mut camera_on = false;
     // Per-participant receive volumes, loaded once so they survive restarts.
     let mut volumes = crate::config::VoiceVolumes::load().volumes;
     // Push-to-talk changes arrive on their own channel; the microphone follows
@@ -568,6 +681,7 @@ async fn run(
                         channel_id,
                         noise_suppression: ns,
                         can_publish,
+                        can_publish_video,
                         can_stream,
                     } => {
                         // Copy the PTT state out first: the borrow guard must
@@ -580,6 +694,7 @@ async fn run(
                             ptt,
                             ns,
                             can_publish,
+                            can_publish_video,
                             can_stream,
                             &volumes,
                             &state,
@@ -600,6 +715,7 @@ async fn run(
                     | VoiceCommand::StopWatching => {}
                     VoiceCommand::SetMuted(m) => muted = m,
                     VoiceCommand::SetDeafened(d) => deafened = d,
+                    VoiceCommand::SetCamera(on) => camera_on = on,
                     VoiceCommand::SetVolume { identity, volume } => {
                         let volume = volume.clamp(VOLUME_MIN, VOLUME_MAX);
                         volumes.insert(identity, volume);
@@ -643,6 +759,7 @@ async fn run(
                                     sess.mixer.tap(identity, at);
                                 }
                                 refresh_participants(sess, &state);
+                                refresh_videos(sess, &state, &ctx);
                                 ctx.request_repaint();
                                 // A track published while deafened must start
                                 // disabled.
@@ -655,28 +772,34 @@ async fn run(
                                     sess.mixer.untap(at.sid().as_str());
                                 }
                                 refresh_participants(sess, &state);
+                                refresh_videos(sess, &state, &ctx);
                                 ctx.request_repaint();
                             }
                             RoomEvent::TrackUnpublished { publication, .. } => {
                                 sess.mixer.untap(publication.sid().as_str());
                                 refresh_participants(sess, &state);
+                                refresh_videos(sess, &state, &ctx);
                                 ctx.request_repaint();
                             }
                             RoomEvent::ParticipantDisconnected(p) => {
                                 let identity = p.identity().to_string();
                                 sess.mixer.untap_identity(&identity);
                                 refresh_participants(sess, &state);
+                                refresh_videos(sess, &state, &ctx);
                                 ctx.request_repaint();
                             }
                             RoomEvent::Disconnected { .. } => {
                                 // The server dropped us; the room is final.
                                 let _ = sess.room.close().await;
                                 session = None;
+                                camera_on = false;
                                 let mut s = state.lock().unwrap();
                                 s.status = VoiceStatus::Disconnected;
                                 s.channel_id = None;
                                 s.listen_only = false;
                                 s.participants.clear();
+                                s.videos.clear();
+                                s.camera_on = false;
                                 s.clear_streams();
                             }
                             _ => {}
@@ -702,11 +825,14 @@ async fn run(
                             VoiceCommand::Leave => {
                                 let _ = sess.room.close().await;
                                 session = None;
+                                camera_on = false;
                                 let mut s = state.lock().unwrap();
                                 s.status = VoiceStatus::Disconnected;
                                 s.channel_id = None;
                                 s.listen_only = false;
                                 s.participants.clear();
+                                s.videos.clear();
+                                s.camera_on = false;
                                 s.clear_streams();
                             }
                             VoiceCommand::StartStream { window_id, title, fps } => {
@@ -735,6 +861,10 @@ async fn run(
                                 deafened = d;
                                 apply_deafen(&sess.room, d);
                                 state.lock().unwrap().deafened = d;
+                            }
+                            VoiceCommand::SetCamera(on) => {
+                                camera_on = on;
+                                set_camera(sess, on, &state, &ctx).await;
                             }
                             VoiceCommand::SetVolume { identity, volume } => {
                                 let volume = volume.clamp(VOLUME_MIN, VOLUME_MAX);
@@ -765,6 +895,7 @@ async fn run(
                                 channel_id,
                                 noise_suppression: ns,
                                 can_publish,
+                                can_publish_video,
                                 can_stream,
                             } => {
                                 // Rejoin: switching to another voice channel
@@ -787,6 +918,7 @@ async fn run(
                                     ptt,
                                     ns,
                                     can_publish,
+                                    can_publish_video,
                                     can_stream,
                                     &volumes,
                                     &state,
@@ -798,6 +930,14 @@ async fn run(
                                     connect,
                                 )
                                 .await;
+                                // The camera was running before the rejoin:
+                                // start it again on the new room.
+                                if camera_on {
+                                    if let Some(sess) = session.as_mut() {
+                                        set_camera(sess, true, &state, &ctx).await;
+                                    }
+                                    camera_on = state.lock().unwrap().camera_on;
+                                }
                             }
                         }
                         ctx.request_repaint();
@@ -907,6 +1047,8 @@ async fn connect(
         ns_flag,
         level_poll: tokio::time::interval(LEVEL_POLL),
         last_loud: HashMap::new(),
+        camera: None,
+        videos: BTreeMap::new(),
         volumes,
         mixer,
         stream: None,
@@ -1124,6 +1266,279 @@ fn spawn_capture_task(
             }
         }
     })
+}
+
+/// Turns the local webcam on or off (ticket #9).
+///
+/// A camera that cannot be opened (none plugged in, or access denied) only
+/// sets [`VoiceState::camera_error`]: the user stays in the call. The media
+/// server also refuses the publish when the token lacks the camera source
+/// (a member without the Video permission), which is reported the same way.
+async fn set_camera(
+    sess: &mut Session,
+    on: bool,
+    state: &Arc<Mutex<VoiceState>>,
+    ctx: &egui::Context,
+) {
+    if !on {
+        if let Some(camera) = sess.camera.take() {
+            camera.stop.store(true, Ordering::Relaxed);
+            let _ = sess
+                .room
+                .local_participant()
+                .unpublish_track(&camera.sid)
+                .await;
+        }
+        let mut s = state.lock().unwrap();
+        s.camera_on = false;
+        ctx.request_repaint();
+        return;
+    }
+    if sess.camera.is_some() {
+        return;
+    }
+    if !state.lock().unwrap().can_publish_video {
+        state.lock().unwrap().camera_error =
+            Some("Your role does not allow sharing video in this channel.".into());
+        ctx.request_repaint();
+        return;
+    }
+
+    // Open the camera on its own thread: capture blocks, and the camera
+    // handle must stay on the thread that opened it.
+    let source = NativeVideoSource::new(
+        VideoResolution {
+            width: CAMERA_WIDTH,
+            height: CAMERA_HEIGHT,
+        },
+        false,
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let (opened_tx, opened_rx) = oneshot::channel();
+    {
+        let source = source.clone();
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || capture_camera(source, stop, opened_tx));
+    }
+    match opened_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            stop.store(true, Ordering::Relaxed);
+            set_camera_error(state, ctx, err);
+            return;
+        }
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            set_camera_error(state, ctx, "the camera stopped before it started".into());
+            return;
+        }
+    }
+
+    let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
+    let publish = TrackPublishOptions {
+        source: TrackSource::Camera,
+        ..Default::default()
+    };
+    match sess
+        .room
+        .local_participant()
+        .publish_track(LocalTrack::Video(track), publish)
+        .await
+    {
+        Ok(publication) => {
+            sess.camera = Some(CameraHandle {
+                stop,
+                sid: publication.sid(),
+            });
+            let mut s = state.lock().unwrap();
+            s.camera_on = true;
+            s.camera_error = None;
+        }
+        Err(err) => {
+            stop.store(true, Ordering::Relaxed);
+            set_camera_error(
+                state,
+                ctx,
+                format!("the media server refused the camera: {err}"),
+            );
+        }
+    }
+    ctx.request_repaint();
+}
+
+fn set_camera_error(state: &Arc<Mutex<VoiceState>>, ctx: &egui::Context, err: String) {
+    {
+        let mut s = state.lock().unwrap();
+        s.camera_on = false;
+        s.camera_error = Some(format!("Could not start the camera: {err}"));
+    }
+    ctx.request_repaint();
+}
+
+/// The capture thread: opens the webcam, reports whether that worked, then
+/// feeds frames into `source` until `stop` is set.
+fn capture_camera(
+    source: NativeVideoSource,
+    stop: Arc<AtomicBool>,
+    opened: oneshot::Sender<Result<(), String>>,
+) {
+    let format =
+        RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(CameraFormat::new(
+            Resolution::new(CAMERA_WIDTH, CAMERA_HEIGHT),
+            FrameFormat::MJPEG,
+            CAMERA_FPS,
+        )));
+    let mut camera = match Camera::new(CameraIndex::Index(0), format) {
+        Ok(camera) => camera,
+        Err(err) => {
+            let _ = opened.send(Err(format!("no camera found or access denied ({err})")));
+            return;
+        }
+    };
+    if let Err(err) = camera.open_stream() {
+        let _ = opened.send(Err(format!("the camera would not start ({err})")));
+        return;
+    }
+    let _ = opened.send(Ok(()));
+
+    while !stop.load(Ordering::Relaxed) {
+        let Ok(frame) = camera.frame() else {
+            // A missed frame is not fatal: try the next one.
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let Ok(image) = frame.decode_image::<RgbAFormat>() else {
+            continue;
+        };
+        let (width, height) = (image.width(), image.height());
+        let i420 = rgba_to_i420(&image.into_raw(), width, height);
+        source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, i420));
+    }
+    let _ = camera.stop_stream();
+}
+
+/// Converts packed RGBA pixels to I420 (BT.601). Chroma is sampled from the
+/// top-left pixel of each 2x2 block, which is plenty for a webcam preview.
+fn rgba_to_i420(rgba: &[u8], width: u32, height: u32) -> I420Buffer {
+    // I420 needs even dimensions; the odd last row and column are dropped.
+    let (w, h) = (width & !1, height & !1);
+    let mut buffer = I420Buffer::new(w, h);
+    let (stride_y, stride_u, stride_v) = buffer.strides();
+    let (plane_y, plane_u, plane_v) = buffer.data_mut();
+    let px = |x: u32, y: u32| {
+        let i = (y as usize * width as usize + x as usize) * 4;
+        (rgba[i] as i32, rgba[i + 1] as i32, rgba[i + 2] as i32)
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let (r, g, b) = px(x, y);
+            let luma = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            plane_y[(y * stride_y + x) as usize] = luma.clamp(0, 255) as u8;
+        }
+    }
+    for cy in 0..h / 2 {
+        for cx in 0..w / 2 {
+            let (r, g, b) = px(cx * 2, cy * 2);
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            plane_u[(cy * stride_u + cx) as usize] = u.clamp(0, 255) as u8;
+            plane_v[(cy * stride_v + cx) as usize] = v.clamp(0, 255) as u8;
+        }
+    }
+    buffer
+}
+
+/// Converts a received I420 frame to the RGBA image the UI draws.
+fn i420_to_color_image(buffer: &I420Buffer) -> egui::ColorImage {
+    let (width, height) = (buffer.width(), buffer.height());
+    let (stride_y, stride_u, stride_v) = buffer.strides();
+    let (plane_y, plane_u, plane_v) = buffer.data();
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let luma = plane_y[(y * stride_y + x) as usize] as f32 - 16.0;
+            let cb = plane_u[((y / 2) * stride_u + x / 2) as usize] as f32 - 128.0;
+            let cr = plane_v[((y / 2) * stride_v + x / 2) as usize] as f32 - 128.0;
+            let r = 1.164 * luma + 1.596 * cr;
+            let g = 1.164 * luma - 0.392 * cb - 0.813 * cr;
+            let b = 1.164 * luma + 2.017 * cb;
+            rgba.extend_from_slice(&[
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba)
+}
+
+/// Keeps the grid in step with the remote camera tracks: a reader task per
+/// subscribed camera, and none for a camera that was turned off or whose
+/// participant left.
+fn refresh_videos(sess: &mut Session, state: &Arc<Mutex<VoiceState>>, ctx: &egui::Context) {
+    // The subscribed camera track of every remote participant right now.
+    let mut wanted: BTreeMap<String, (TrackSid, RemoteVideoTrack, String)> = BTreeMap::new();
+    for remote in sess.room.remote_participants().values() {
+        for publication in remote.track_publications().values() {
+            if publication.kind() != TrackKind::Video || publication.source() != TrackSource::Camera
+            {
+                continue;
+            }
+            if let Some(RemoteTrack::Video(track)) = publication.track() {
+                wanted.insert(
+                    remote.identity().to_string(),
+                    (publication.sid(), track, remote.name()),
+                );
+            }
+        }
+    }
+
+    // Drop readers whose track is gone or was replaced.
+    sess.videos.retain(|identity, video| {
+        let keep = wanted
+            .get(identity)
+            .is_some_and(|(sid, _, _)| *sid == video.sid);
+        if !keep {
+            video.reader.abort();
+        }
+        keep
+    });
+
+    // Start a reader for each new track.
+    for (identity, (sid, track, name)) in wanted {
+        if sess.videos.contains_key(&identity) {
+            continue;
+        }
+        let frame = Arc::new(Mutex::new(None));
+        let view = VoiceVideo {
+            identity: identity.clone(),
+            name,
+            frame: Arc::clone(&frame),
+        };
+        let reader = tokio::spawn(read_video(track, frame, ctx.clone()));
+        sess.videos
+            .insert(identity, RemoteVideo { sid, view, reader });
+    }
+
+    let views: Vec<VoiceVideo> = sess.videos.values().map(|v| v.view.clone()).collect();
+    state.lock().unwrap().videos = views;
+}
+
+/// Decodes one remote camera track into its shared frame until it ends.
+async fn read_video(
+    track: RemoteVideoTrack,
+    frame: Arc<Mutex<Option<LatestFrame>>>,
+    ctx: egui::Context,
+) {
+    let mut stream = NativeVideoStream::new(track.rtc_track());
+    let mut seq = 0u64;
+    while let Some(decoded) = stream.next().await {
+        let image = i420_to_color_image(&decoded.buffer.to_i420());
+        seq += 1;
+        *frame.lock().unwrap() = Some(LatestFrame { seq, image });
+        ctx.request_repaint();
+    }
 }
 
 /// Applies the effective local mute to the microphone track.
@@ -1685,6 +2100,27 @@ fn mix_into(data: &mut [f32], state: &Arc<Mutex<MixerState>>) {
 mod tests {
     use super::*;
 
+    /// A solid colour survives the trip camera -> I420 -> the UI's RGBA
+    /// image, within the rounding of the colour conversion (ticket #9).
+    #[test]
+    fn camera_frame_colours_survive_the_round_trip() {
+        for colour in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [128, 128, 128]] {
+            let rgba: Vec<u8> = (0..64 * 48)
+                .flat_map(|_| [colour[0], colour[1], colour[2], 255])
+                .collect();
+            let i420 = rgba_to_i420(&rgba, 64, 48);
+            let image = i420_to_color_image(&i420);
+            assert_eq!(image.resolution(), [64, 48]);
+            let pixel = image.as_raw()[(10 * 64 + 10) * 4..][..4].to_vec();
+            for (got, want) in [pixel[0], pixel[1], pixel[2]].into_iter().zip(colour) {
+                assert!(
+                    (got as i32 - want as i32).abs() <= 6,
+                    "colour {colour:?} came back as {:?}",
+                    [pixel[0], pixel[1], pixel[2]]
+                );
+            }
+        }
+    }
     /// Builds a mixer state with one queue per track: `(sid, owner, samples)`.
     fn state_with(
         tracks: &[(&str, &str, Vec<f32>)],
@@ -1794,6 +2230,7 @@ mod tests {
             PttState::default(),
             true,
             true,
+            false,
             false,
             &HashMap::new(),
             &state,

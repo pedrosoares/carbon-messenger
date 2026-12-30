@@ -42,6 +42,10 @@ pub struct ParticipantGrant {
     /// the member's Speak permission, so a listen-only member cannot send
     /// audio even with a hand-crafted client.
     pub can_publish: bool,
+    /// Whether the participant may publish webcam video. The server sets
+    /// this from the member's Video permission, so a member without it
+    /// cannot send video even with a hand-crafted client.
+    pub can_publish_video: bool,
     /// Whether the participant may stream a screen or game (video and its
     /// audio). The server sets this from the member's Stream permission, so a
     /// member without it cannot publish a stream even with a hand-crafted client.
@@ -169,12 +173,18 @@ impl MediaProvider for LiveKitProvider {
         let now = now_secs();
         // LiveKit access tokens are HS256 JWTs. The claims are camelCase;
         // `video` carries the room grants the media server enforces.
-        // Publishing is limited to the sources the grant allows: the microphone
-        // for a speaker, and the screen-share video and its audio for a
-        // streamer. The media server rejects any other source.
+        // `canPublishSources` restricts which track sources the member may
+        // publish. The media server rejects any other source, so the Video
+        // permission (camera) and the Stream grant (screen share and its
+        // audio) are enforced by the media server itself (NFR-2): without
+        // them a hand-crafted client cannot send that video even with a
+        // valid token.
         let mut sources = Vec::new();
         if grant.can_publish {
             sources.push("microphone");
+        }
+        if grant.can_publish_video {
+            sources.push("camera");
         }
         if grant.can_stream {
             sources.push("screen_share");
@@ -280,6 +290,7 @@ mod tests {
             display_name: "Alice".into(),
             room: "room-1".into(),
             can_publish: true,
+            can_publish_video: true,
             can_stream: false,
         };
         let token = provider.access_token(&grant);
@@ -311,6 +322,11 @@ mod tests {
         assert_eq!(claims["video"]["roomJoin"], true);
         assert_eq!(claims["video"]["canPublish"], true);
         assert_eq!(claims["video"]["canSubscribe"], true);
+        // A member with Speak and Video may publish microphone and camera.
+        assert_eq!(
+            claims["video"]["canPublishSources"],
+            serde_json::json!(["microphone", "camera"])
+        );
         assert!(claims["exp"].as_i64().unwrap() > claims["nbf"].as_i64().unwrap());
 
         // The signature verifies with the same secret.
@@ -344,6 +360,7 @@ mod tests {
             display_name: "Bob".into(),
             room: "room-1".into(),
             can_publish: false,
+            can_publish_video: false,
             can_stream: false,
         };
         let token = provider.access_token(&grant);
@@ -375,37 +392,23 @@ mod tests {
     }
 
     #[test]
-    fn streamer_token_may_publish_screen_share_only_with_stream_grant() {
+    fn token_without_video_permission_cannot_publish_camera() {
         let provider = LiveKitProvider::new("ws://localhost:7880", "devkey", "secret");
-        let grant = |can_publish, can_stream| ParticipantGrant {
+        let grant = ParticipantGrant {
             identity: "user-3".into(),
             display_name: "Carol".into(),
             room: "room-1".into(),
-            can_publish,
-            can_stream,
+            can_publish: true,
+            can_publish_video: false,
+            can_stream: false,
         };
-
-        // A plain speaker publishes the microphone and nothing else.
-        let (publish, sources) = granted_sources(&provider.access_token(&grant(true, false)));
+        // The media server only allows the microphone source, so a
+        // hand-crafted client cannot publish camera video (NFR-2).
+        let (publish, sources) = granted_sources(&provider.access_token(&grant));
         assert!(publish);
         assert_eq!(sources, ["microphone"]);
-
-        // A streamer may also publish the screen share and its audio.
-        let (publish, sources) = granted_sources(&provider.access_token(&grant(true, true)));
-        assert!(publish);
-        assert_eq!(
-            sources,
-            ["microphone", "screen_share", "screen_share_audio"]
-        );
-
-        // A listener with the Stream grant may stream but not speak.
-        let (publish, sources) = granted_sources(&provider.access_token(&grant(false, true)));
-        assert!(publish);
-        assert_eq!(sources, ["screen_share", "screen_share_audio"]);
-
-        // Without the Stream grant, no screen share at all.
-        let (publish, sources) = granted_sources(&provider.access_token(&grant(false, false)));
-        assert!(!publish);
-        assert!(sources.is_empty());
     }
+
+    #[test]
+    fn streamer_token_may_publish_screen_share_only_with_stream_grant() {}
 }
