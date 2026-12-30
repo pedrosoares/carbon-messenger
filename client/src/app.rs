@@ -1,6 +1,6 @@
 //! The Carbonis desktop UI: an egui app built on the `carbonis-ui` widget
 //! crate. Layout is Discord-like: server rail, channel list, message view and
-//! member list, with a dark theme and our own branding.
+//! member list, with a light blue glass theme and our own branding.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use carbonis_protocol::{
     VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
     INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
+use carbonis_ui::theme::Colors;
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, Slider,
     TextField, Toast, Toasts,
@@ -34,12 +35,28 @@ use crate::voice::{
     PttControl, VoiceManager, VoiceState, VoiceStatus, VoiceVideo, VOLUME_MAX, VOLUME_MIN,
 };
 
-/// Carbonis brand accent (teal), applied over the Material dark scheme.
-const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
-const BRAND_ON: Color32 = Color32::from_rgb(0x00, 0x38, 0x2C);
+/// Carbonis brand accent (blue), applied over the light glass scheme.
+const BRAND: Color32 = Color32::from_rgb(0x3B, 0x7D, 0xD8);
+const BRAND_ON: Color32 = Color32::WHITE;
+/// The light blue glass palette of the main screen.
+const GLASS_COLORS: Colors = Colors {
+    primary: BRAND,
+    on_primary: BRAND_ON,
+    secondary: Color32::from_rgb(0xCF, 0xE2, 0xF7),
+    on_secondary: Color32::from_rgb(0x0E, 0x2A, 0x4D),
+    background: Color32::from_rgb(0xDC, 0xEA, 0xF8),
+    surface: Color32::from_rgb(0xEE, 0xF5, 0xFD),
+    on_surface: Color32::from_rgb(0x14, 0x23, 0x3D),
+    on_surface_muted: Color32::from_rgb(0x4A, 0x60, 0x80),
+    control: Color32::from_rgb(0xD3, 0xE3, 0xF5),
+    outline: Color32::from_rgb(0x7F, 0x9C, 0xBF),
+    separator: Color32::from_rgb(0xBF, 0xD3, 0xEA),
+    error: Color32::from_rgb(0xB3, 0x26, 0x1E),
+    on_error: Color32::WHITE,
+};
 /// A subtle tint drawn over the message a search jump landed on, so the user
 /// can find it among the others.
-const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x00, 0xC9, 0xA7, 32);
+const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x3B, 0x7D, 0xD8, 36);
 
 /// The timeout the dialog offers first: ten minutes.
 const DEFAULT_TIMEOUT_SECS: i64 = 10 * 60;
@@ -624,10 +641,10 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, handle: tokio::runtime::Handle) -> Self {
-        // Dark theme with our own brand colour.
+        // Light blue glass theme with our own brand colour.
         carbonis_ui::set_theme(
             &cc.egui_ctx,
-            Arc::new(Material::new(true).with_primary(BRAND, BRAND_ON)),
+            Arc::new(Material::new(false).with_colors(GLASS_COLORS)),
         );
 
         let session = Session::load();
@@ -4143,7 +4160,7 @@ impl App {
         // all the remaining height would push the panel (and the Sign out
         // button) off the edge and clip it away.
         egui::Panel::bottom("user_panel")
-            .exact_size(52.0)
+            .exact_size(60.0)
             .show(ui, |ui| {
                 ui.separator();
                 self.ui_user_panel(ui);
@@ -4156,9 +4173,31 @@ impl App {
             .show(ui, |ui| {
                 let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
 
+                // The open server: its name and connection state, in a card at
+                // the top of the sidebar.
+                if let Some(server) = &self.current_server {
+                    Card::new().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(&server.name).strong().size(16.0));
+                        ui.label(
+                            RichText::new(if self.ws_connected {
+                                "connected"
+                            } else {
+                                "connecting…"
+                            })
+                            .small()
+                            .color(if self.ws_connected {
+                                colors.on_surface_muted
+                            } else {
+                                Color32::from_rgb(0xF2, 0xB8, 0xB5)
+                            }),
+                        );
+                    });
+                    ui.add_space(10.0);
+                }
+
                 // Direct messages (ticket #48). Shown whatever server is open,
                 // or none at all.
-                ui.add_space(10.0);
                 ui.label(RichText::new("DIRECT MESSAGES").small().weak());
                 let conversations = self.conversations.clone();
                 let open_id = self.open_conversation.as_ref().map(|c| c.id);
@@ -4179,30 +4218,6 @@ impl App {
                 }
                 if conversations.is_empty() {
                     ui.label(RichText::new("No direct messages yet.").small().weak());
-                }
-                ui.separator();
-
-                // Server header
-                if let Some(server) = &self.current_server {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&server.name).heading().size(18.0));
-                    });
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(if self.ws_connected {
-                            "connected"
-                        } else {
-                            "connecting…"
-                        })
-                        .small()
-                        .color(if self.ws_connected {
-                            colors.on_surface_muted
-                        } else {
-                            Color32::from_rgb(0xF2, 0xB8, 0xB5)
-                        }),
-                    );
-                    ui.add_space(8.0);
                 }
                 ui.separator();
 
@@ -4414,8 +4429,19 @@ impl App {
     fn ui_user_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if let Some(user) = &self.user {
-                avatar_circle(ui, &user.username, 28.0, BRAND, BRAND_ON);
-                ui.label(RichText::new(&user.username).strong());
+                avatar_circle(ui, &user.username, 32.0, BRAND, BRAND_ON);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&user.username).strong());
+                    ui.label(
+                        RichText::new(if self.ws_connected {
+                            "Online"
+                        } else {
+                            "Connecting…"
+                        })
+                        .small()
+                        .weak(),
+                    );
+                });
             }
             // Push the buttons to the right edge.
             ui.add_space((ui.available_width() - 80.0).max(0.0));
@@ -4580,67 +4606,80 @@ impl App {
         // Header
         ui.add_space(6.0);
         let mut open_follows = false;
-        ui.horizontal(|ui| {
-            // Cloned so the channel-settings button can call `&mut self`
-            // methods while the header is being drawn.
-            if let Some(channel) = self.current_channel.clone() {
-                ui.label(
-                    RichText::new(format!("{} {}", channel_marker(channel.kind), channel.name))
-                        .heading()
-                        .size(18.0),
-                );
-                ui.add_space(8.0);
-                if ui
-                    .add(IconButton::new(icon::SHARE, "Create an invite"))
-                    .clicked()
-                {
-                    if let Some(server) = &self.current_server {
-                        self.net.send(Command::CreateInvite {
-                            server_id: server.id,
-                        });
+        let header_colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+        egui::Frame::new()
+            .fill(header_colors.surface)
+            .inner_margin(egui::Margin::symmetric(16, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    // Cloned so the channel-settings button can call `&mut self`
+                    // methods while the header is being drawn.
+                    if let Some(channel) = self.current_channel.clone() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                channel_marker(channel.kind),
+                                channel.name
+                            ))
+                            .heading()
+                            .size(18.0),
+                        );
+                        ui.add_space(8.0);
+                        if ui
+                            .add(IconButton::new(icon::SHARE, "Create an invite"))
+                            .clicked()
+                        {
+                            if let Some(server) = &self.current_server {
+                                self.net.send(Command::CreateInvite {
+                                    server_id: server.id,
+                                });
+                            }
+                        }
+                        // Channel settings: per-channel role overrides (ticket #43).
+                        // Only shown to users who may manage roles.
+                        if self.can_manage_roles()
+                            && ui
+                                .add(IconButton::new(icon::SETTINGS, "Channel settings"))
+                                .clicked()
+                        {
+                            self.open_channel_overrides(channel.id);
+                        }
+                        // Threads started from this channel's messages (ticket #20).
+                        // Voice channels have no message timeline to thread from.
+                        let is_voice = channel.kind == ChannelKind::Voice;
+                        if !is_voice
+                            && ui
+                                .add(Button::tonal(if self.show_threads {
+                                    "Hide threads"
+                                } else {
+                                    "Threads"
+                                }))
+                                .on_hover_text("Threads started from a message")
+                                .clicked()
+                        {
+                            self.show_threads = !self.show_threads;
+                            if self.show_threads {
+                                self.load_threads();
+                            }
+                        }
+                        // An announcement channel can be followed into other servers'
+                        // channels.
+                        if channel.kind == ChannelKind::Announcement
+                            && ui
+                                .add(Button::tonal("Follow"))
+                                .on_hover_text(
+                                    "Copy new announcements into a channel of your server",
+                                )
+                                .clicked()
+                        {
+                            open_follows = true;
+                        }
+                    } else {
+                        ui.label(RichText::new("Carbonis").heading().size(18.0));
                     }
-                }
-                // Channel settings: per-channel role overrides (ticket #43).
-                // Only shown to users who may manage roles.
-                if self.can_manage_roles()
-                    && ui
-                        .add(IconButton::new(icon::SETTINGS, "Channel settings"))
-                        .clicked()
-                {
-                    self.open_channel_overrides(channel.id);
-                }
-                // Threads started from this channel's messages (ticket #20).
-                // Voice channels have no message timeline to thread from.
-                let is_voice = channel.kind == ChannelKind::Voice;
-                if !is_voice
-                    && ui
-                        .add(Button::tonal(if self.show_threads {
-                            "Hide threads"
-                        } else {
-                            "Threads"
-                        }))
-                        .on_hover_text("Threads started from a message")
-                        .clicked()
-                {
-                    self.show_threads = !self.show_threads;
-                    if self.show_threads {
-                        self.load_threads();
-                    }
-                }
-                // An announcement channel can be followed into other servers'
-                // channels.
-                if channel.kind == ChannelKind::Announcement
-                    && ui
-                        .add(Button::tonal("Follow"))
-                        .on_hover_text("Copy new announcements into a channel of your server")
-                        .clicked()
-                {
-                    open_follows = true;
-                }
-            } else {
-                ui.label(RichText::new("Carbonis").heading().size(18.0));
-            }
-        });
+                });
+            });
         if open_follows {
             self.open_follows();
         }
@@ -4723,12 +4762,13 @@ impl App {
         // anything already typed is kept.
         let timed_out_until = self.my_timeout_until();
         self.sync_slash_commands();
-        let panel_height = (if replying { 92.0 } else { 64.0 })
+        let panel_height = (if replying { 120.0 } else { 92.0 })
             + if has_pending { 48.0 } else { 0.0 }
             + if timed_out_until.is_some() { 28.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
             .exact_size(panel_height)
             .show(ui, |ui| {
+                let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
                 ui.add_space(6.0);
                 if let Some(until) = timed_out_until {
                     ui.label(
@@ -4767,48 +4807,67 @@ impl App {
                         }
                     });
                 }
-                ui.horizontal(|ui| {
-                    // The attach button opens the native file picker.
-                    if ui
-                        .add(IconButton::new(icon::UPLOAD, "Attach a file"))
-                        .on_hover_text("Attach a file")
-                        .clicked()
-                    {
-                        self.attach_files();
-                    }
-                    // The Send button is added first so it keeps its width; the
-                    // field asks for every pixel that is left and fills the rest.
-                    let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
-                    let field = TextField::new(&mut self.input, "").hint(format!(
-                        "Message #{}",
-                        self.current_channel
-                            .as_ref()
-                            .map(|c| c.name.as_str())
-                            .unwrap_or("")
-                    ));
-                    let response = ui.add(field);
-                    if std::mem::take(&mut self.refocus_input) {
-                        response.request_focus();
-                        let end = egui::text::CCursor::new(self.input.chars().count());
-                        if let Some(mut edit) =
-                            egui::text_edit::TextEditState::load(ui.ctx(), response.id)
-                        {
-                            edit.cursor
-                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
-                            edit.store(ui.ctx(), response.id);
-                        }
-                    }
-                    // A single-line field gives up focus on Enter, so that is
-                    // the frame to look for; take the focus back afterwards.
-                    let entered = response.lost_focus() && ctx_input_enter(ui);
-                    if entered {
-                        response.request_focus();
-                    }
-                    if entered || send_clicked {
-                        self.send_message();
-                    }
-                    self.ui_slash_popup(ui.ctx(), response.rect);
-                });
+                // The composer is one rounded box: attach button, the field
+                // filling the middle, and the Send button at the right edge.
+                egui::Frame::new()
+                    .fill(colors.control)
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            // The attach button opens the native file picker.
+                            if ui
+                                .add(IconButton::new(icon::UPLOAD, "Attach a file"))
+                                .on_hover_text("Attach a file")
+                                .clicked()
+                            {
+                                self.attach_files();
+                            }
+                            // The field takes the width that is left after the Send
+                            // button, which keeps its width at the right edge.
+                            let send_width = 72.0;
+                            let field_width =
+                                (ui.available_width() - send_width - ui.spacing().item_spacing.x)
+                                    .max(80.0);
+                            let field = TextField::new(&mut self.input, "").hint(format!(
+                                "Message #{}",
+                                self.current_channel
+                                    .as_ref()
+                                    .map(|c| c.name.as_str())
+                                    .unwrap_or("")
+                            ));
+                            let response = ui
+                                .scope(|ui| {
+                                    ui.set_width(field_width);
+                                    ui.add(field)
+                                })
+                                .inner;
+                            let send_clicked = ui
+                                .add(Button::filled("Send").min_width(send_width))
+                                .clicked();
+                            if std::mem::take(&mut self.refocus_input) {
+                                response.request_focus();
+                                let end = egui::text::CCursor::new(self.input.chars().count());
+                                if let Some(mut edit) =
+                                    egui::text_edit::TextEditState::load(ui.ctx(), response.id)
+                                {
+                                    edit.cursor
+                                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                    edit.store(ui.ctx(), response.id);
+                                }
+                            }
+                            // A single-line field gives up focus on Enter, so that is
+                            // the frame to look for; take the focus back afterwards.
+                            let entered = response.lost_focus() && ctx_input_enter(ui);
+                            if entered {
+                                response.request_focus();
+                            }
+                            if entered || send_clicked {
+                                self.send_message();
+                            }
+                            self.ui_slash_popup(ui.ctx(), response.rect);
+                        });
+                    });
             });
 
         // Message list fills the space above the input bar.
@@ -5317,11 +5376,14 @@ impl App {
 
     fn ui_message(&mut self, ui: &mut Ui, message: &Message, me: Option<Uuid>, in_thread: bool) {
         let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+        // Reserved behind the row, so a hovered row can be tinted once its
+        // extent is known.
+        let hover_slot = ui.painter().add(egui::Shape::Noop);
         let response = ui.horizontal_top(|ui| {
             avatar_circle(
                 ui,
                 &message.author_name,
-                32.0,
+                40.0,
                 if message.author_id == me.unwrap_or_default() {
                     BRAND
                 } else {
@@ -5464,6 +5526,20 @@ impl App {
                 self.new_thread = Some((message.id, String::new()));
             }
         });
+        // A message under the pointer is tinted, so the row it belongs to is
+        // easy to follow across the reply, reaction and thread buttons.
+        if response.response.hovered() {
+            ui.painter().set(
+                hover_slot,
+                egui::epaint::RectShape::new(
+                    response.response.rect,
+                    6.0,
+                    colors.surface,
+                    egui::Stroke::NONE,
+                    egui::StrokeKind::Inside,
+                ),
+            );
+        }
         // Remember where this message was drawn so a reply quote can jump to it.
         self.message_rects
             .insert(message.id, response.response.rect);
@@ -7902,7 +7978,7 @@ fn role_is_privileged(permissions: Permissions) -> bool {
     (permissions.bits() & PRIVILEGED) != 0
 }
 
-/// A round server button with the server's initials. Returns true when clicked.
+/// A rounded-square server button with the server's initials. Returns true when clicked.
 fn server_circle(ui: &mut Ui, server: &Server, selected: bool) -> bool {
     let size = 40.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
@@ -7926,7 +8002,7 @@ fn server_circle(ui: &mut Ui, server: &Server, selected: bool) -> bool {
     } else {
         colors.on_surface
     };
-    ui.painter().circle_filled(rect.center(), size / 2.0, fill);
+    ui.painter().rect_filled(rect, 14.0, fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
