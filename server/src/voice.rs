@@ -8,7 +8,11 @@
 //! and a signed access token from the voice-token route, which checks join
 //! permission first (NFR-2).
 //!
+//! The Cloudflare Realtime backend lives in [`crate::voice_cloudflare`]; it is
+//! selected by the same configuration mechanism.
+//!
 //! Configuration comes from environment variables:
+//!   CARBONIS_VOICE_BACKEND  `livekit` (default) or `cloudflare`
 //!   CARBONIS_VOICE_URL    media server URL, default ws://localhost:7880
 //!                         (what `livekit-server --dev` listens on)
 //!   LIVEKIT_API_KEY       media server API key, default devkey
@@ -73,6 +77,38 @@ pub trait MediaProvider: Send + Sync {
         identity: &'a str,
         can_publish: bool,
     ) -> MediaFuture<'a, Result<(), String>>;
+}
+
+/// Which voice backend the server runs, chosen by `CARBONIS_VOICE_BACKEND`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceBackendKind {
+    /// The self-hosted LiveKit media server (the default; no third-party account).
+    LiveKit,
+    /// Cloudflare Realtime SFU with Realtime TURN.
+    Cloudflare,
+}
+
+impl VoiceBackendKind {
+    /// The name the protocol and the client use for this backend.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VoiceBackendKind::LiveKit => "livekit",
+            VoiceBackendKind::Cloudflare => "cloudflare",
+        }
+    }
+
+    /// Parse `CARBONIS_VOICE_BACKEND`. Unset or empty means LiveKit; any other
+    /// unknown value is an error, so a typo cannot silently pick a backend.
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var("CARBONIS_VOICE_BACKEND").unwrap_or_default();
+        match raw.trim() {
+            "" | "livekit" => Ok(VoiceBackendKind::LiveKit),
+            "cloudflare" => Ok(VoiceBackendKind::Cloudflare),
+            other => Err(format!(
+                "CARBONIS_VOICE_BACKEND must be \"livekit\" or \"cloudflare\", not {other:?}"
+            )),
+        }
+    }
 }
 
 /// The self-hosted LiveKit backend.

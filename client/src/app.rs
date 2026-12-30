@@ -1050,6 +1050,7 @@ impl App {
                 can_publish,
                 can_publish_video,
                 can_stream,
+                media,
             } => {
                 // Screen sharing is allowed only if the server said so
                 // (ticket #28); the media server enforces it too.
@@ -1072,6 +1073,7 @@ impl App {
                     can_publish,
                     can_publish_video,
                     can_stream,
+                    media,
                 );
             }
             // The live state of a stage channel changed (ticket #11). Update

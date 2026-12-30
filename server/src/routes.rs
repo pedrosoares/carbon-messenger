@@ -62,6 +62,24 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/channels/{channel_id}/voice-token",
             post(voice_token),
         )
+        // Cloudflare Realtime voice backend (ticket #10): SDP relay and the
+        // published-microphone list. Used only when that backend is configured.
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/voice/cloudflare/publish",
+            post(crate::voice_cloudflare::publish),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/voice/cloudflare/publishers",
+            get(crate::voice_cloudflare::publishers),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/voice/cloudflare/subscribe",
+            post(crate::voice_cloudflare::subscribe),
+        )
+        .route(
+            "/api/servers/{id}/channels/{channel_id}/voice/cloudflare",
+            delete(crate::voice_cloudflare::leave),
+        )
         // Stage channels (ticket #11): the live state, raising a hand, and
         // the moderator actions (invite / move back / start / end).
         .route(
@@ -726,16 +744,60 @@ async fn voice_token(
 ) -> Result<Json<VoiceTokenResponse>> {
     let server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
-    permissions::check(
-        &state,
-        user.id,
-        Action::Connect,
-        server_id,
-        Some(channel_id),
-    )
-    .await?;
+    let access = voice_access(&state, user.id, server_id, channel_id).await?;
+
+    // Cloudflare Realtime (ticket #10): the join creates the member's
+    // Cloudflare session; the client then does SDP through the
+    // /voice/cloudflare routes. Only the TURN credentials go to the client.
+    // Video and streams are not supported on this backend yet, so their
+    // flags stay false.
+    if let Some(cf) = state.cloudflare.clone() {
+        let session_id = cf.api.create_session().await?;
+        let ice_servers = cf.api.turn_credentials().await?;
+        cf.join(channel_id, user.id, session_id);
+        return Ok(Json(VoiceTokenResponse {
+            url: String::new(),
+            token: String::new(),
+            can_publish: access.can_publish,
+            can_publish_video: false,
+            can_stream: false,
+            backend: crate::voice::VoiceBackendKind::Cloudflare.as_str().into(),
+            ice_servers,
+        }));
+    }
+
+    let token = state.voice.access_token(&ParticipantGrant {
+        identity: user.id.to_string(),
+        display_name: user.username.clone(),
+        room: channel_id.to_string(),
+        can_publish: access.can_publish,
+        can_publish_video: access.can_publish_video,
+        can_stream: access.can_stream,
+    });
+    Ok(Json(VoiceTokenResponse {
+        url: state.voice.url().to_string(),
+        token,
+        can_publish: access.can_publish,
+        can_publish_video: access.can_publish_video,
+        can_stream: access.can_stream,
+        backend: crate::voice::VoiceBackendKind::LiveKit.as_str().into(),
+        ice_servers: Vec::new(),
+    }))
+}
+
+/// The checks every voice join passes, whichever backend is configured (NFR-2):
+/// the caller must hold Connect on the channel, must not be timed out, and the
+/// channel must be a voice or stage channel. Returns whether the caller may
+/// publish audio in it.
+pub(crate) async fn voice_access(
+    state: &AppState,
+    user_id: Uuid,
+    server_id: Uuid,
+    channel_id: Uuid,
+) -> Result<VoiceAccess> {
+    permissions::check(state, user_id, Action::Connect, server_id, Some(channel_id)).await?;
     // A timed-out member cannot speak (ticket #7).
-    permissions::require_not_timed_out(&state, user.id, server_id).await?;
+    permissions::require_not_timed_out(state, user_id, server_id).await?;
 
     // The channel must exist in this server and be a voice or stage channel.
     let row = sqlx::query("SELECT kind FROM channels WHERE id = ? AND server_id = ?")
@@ -754,7 +816,7 @@ async fn voice_token(
     // Publish only when the member may speak in this channel; everyone else
     // gets a listen-only token.
     let can_publish =
-        permissions::check(&state, user.id, Action::Speak, server_id, Some(channel_id))
+        permissions::check(state, user_id, Action::Speak, server_id, Some(channel_id))
             .await
             .is_ok();
 
@@ -763,7 +825,7 @@ async fn voice_token(
     // Speak, so the media server — not just the UI — stops them from
     // publishing audio. Only invited speakers publish.
     let can_publish = if kind == "stage" {
-        crate::stage::is_speaker(&state, channel_id, user.id).await?
+        crate::stage::is_speaker(state, channel_id, user_id).await?
     } else {
         can_publish
     };
@@ -772,7 +834,7 @@ async fn voice_token(
     // on top of being allowed to publish at all. The token's
     // `canPublishSources` grant then lets the media server enforce it.
     let can_publish_video = can_publish
-        && permissions::check(&state, user.id, Action::Video, server_id, Some(channel_id))
+        && permissions::check(state, user_id, Action::Video, server_id, Some(channel_id))
             .await
             .is_ok();
     // Screen sharing (ticket #28) and game streaming (ticket #29): the Stream
@@ -780,26 +842,23 @@ async fn voice_token(
     // speaker may stream, the same rule that decides who publishes audio
     // there. The media server enforces it through the token.
     let can_stream =
-        permissions::check(&state, user.id, Action::Stream, server_id, Some(channel_id))
+        permissions::check(state, user_id, Action::Stream, server_id, Some(channel_id))
             .await
             .is_ok()
             && (kind != "stage" || can_publish);
 
-    let token = state.voice.access_token(&ParticipantGrant {
-        identity: user.id.to_string(),
-        display_name: user.username.clone(),
-        room: channel_id.to_string(),
+    Ok(VoiceAccess {
         can_publish,
         can_publish_video,
         can_stream,
-    });
-    Ok(Json(VoiceTokenResponse {
-        url: state.voice.url().to_string(),
-        token,
-        can_publish,
-        can_publish_video,
-        can_stream,
-    }))
+    })
+}
+
+/// What a member may do in a voice channel, decided on the server.
+pub(crate) struct VoiceAccess {
+    pub can_publish: bool,
+    pub can_publish_video: bool,
+    pub can_stream: bool,
 }
 
 // ---------------------------------------------------------------------------

@@ -111,8 +111,13 @@ pub struct AppState {
     /// In-memory tracking of who is taking part in which Activity (ticket
     /// #17). Shared by every clone so the relay sees one consistent view.
     pub activities: Arc<crate::activities::ActivityRegistry>,
-    /// The voice media backend, chosen by configuration (NFR-4).
+    /// The voice media backend, chosen by configuration (NFR-4). Used when the
+    /// LiveKit backend is configured.
     pub voice: Arc<dyn crate::voice::MediaProvider>,
+    /// The Cloudflare Realtime backend (ticket #10), set only when
+    /// `CARBONIS_VOICE_BACKEND=cloudflare`. When set, voice joins use it
+    /// instead of `voice`.
+    pub cloudflare: Option<Arc<crate::voice_cloudflare::CloudflareVoice>>,
     /// Directory where uploaded files are stored on disk (self-hosted, no
     /// third-party storage). Created on demand by the uploads module.
     pub storage_dir: std::path::PathBuf,
@@ -131,13 +136,46 @@ pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
 /// Default time a bot has to answer a slash command.
 pub const DEFAULT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The LiveKit provider and the optional Cloudflare backend, as built by
+/// [`voice_from_env`].
+pub type VoiceBackends = (
+    Arc<dyn crate::voice::MediaProvider>,
+    Option<Arc<crate::voice_cloudflare::CloudflareVoice>>,
+);
+
+/// Build the voice backend selected by `CARBONIS_VOICE_BACKEND` (ticket #10).
+/// Returns the LiveKit provider always (it is cheap and holds only config),
+/// and the Cloudflare backend when that one is selected. A misconfigured
+/// Cloudflare backend is an error here, so the server can stop at startup.
+pub fn voice_from_env() -> std::result::Result<VoiceBackends, String> {
+    let kind = crate::voice::VoiceBackendKind::from_env()?;
+    let livekit: Arc<dyn crate::voice::MediaProvider> =
+        Arc::new(crate::voice::LiveKitProvider::from_env());
+    match kind {
+        crate::voice::VoiceBackendKind::LiveKit => Ok((livekit, None)),
+        crate::voice::VoiceBackendKind::Cloudflare => {
+            let config = crate::voice_cloudflare::CloudflareConfig::from_env()?;
+            let api = crate::voice_cloudflare::CloudflareRealtime::new(config);
+            Ok((
+                livekit,
+                Some(Arc::new(crate::voice_cloudflare::CloudflareVoice::new(api))),
+            ))
+        }
+    }
+}
+
 impl AppState {
+    /// Build state with the voice backend from the environment. Panics on a
+    /// misconfigured backend; `main` checks [`voice_from_env`] first and exits
+    /// with the message instead.
     pub fn new(db: Db, hub: SharedHub) -> Self {
+        let (voice, cloudflare) = voice_from_env().unwrap_or_else(|e| panic!("{e}"));
         Self {
             db,
             hub,
             activities: Arc::new(crate::activities::ActivityRegistry::default()),
-            voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
+            voice,
+            cloudflare,
             storage_dir: std::path::PathBuf::from("uploads"),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             interactions: Arc::default(),
@@ -154,11 +192,13 @@ impl AppState {
         storage_dir: impl Into<std::path::PathBuf>,
         max_upload_bytes: u64,
     ) -> Self {
+        let (voice, cloudflare) = voice_from_env().unwrap_or_else(|e| panic!("{e}"));
         Self {
             db,
             hub,
-            voice: Arc::new(crate::voice::LiveKitProvider::from_env()),
             activities: Arc::new(crate::activities::ActivityRegistry::default()),
+            voice,
+            cloudflare,
             storage_dir: storage_dir.into(),
             max_upload_bytes,
             interactions: Arc::default(),

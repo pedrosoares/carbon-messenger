@@ -30,6 +30,13 @@ pub enum AppError {
     /// A bot did not answer a slash command.
     #[error("{0}")]
     BotTimeout(String),
+    /// The voice media backend is not configured or refused the configured
+    /// credentials. Maps to 503 with a message the operator can act on.
+    #[error("{0}")]
+    MediaUnavailable(String),
+    /// The voice media backend could not complete the request. Maps to 502.
+    #[error("{0}")]
+    MediaFailed(String),
     #[error("internal error")]
     Internal(#[from] sqlx::Error),
 }
@@ -46,6 +53,8 @@ impl AppError {
             AppError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             AppError::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             AppError::BotTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            AppError::MediaUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            AppError::MediaFailed(_) => StatusCode::BAD_GATEWAY,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

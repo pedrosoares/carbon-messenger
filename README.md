@@ -201,9 +201,26 @@ changes and no client rebuilds are needed to switch:
 - **Self-hosted LiveKit** (default, bundled in the compose stack): the client
   connects to `CARBONIS_VOICE_URL` with a token the server signs with
   `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`. Needs no third-party account.
-- **Cloudflare Realtime**: set `CARBONIS_VOICE_URL` to the Cloudflare
-  endpoint and the Cloudflare credentials instead (see ticket #10 for the
-  Cloudflare backend). Clients keep talking to the URL they were given.
+- **Cloudflare Realtime** (voice only; video and streams are not supported on
+  this backend yet): set `CARBONIS_VOICE_BACKEND=cloudflare` and the four
+  credentials below. The server calls Cloudflare's Realtime SFU API and TURN
+  API with them; clients get only SDP answers relayed by the server and
+  short-lived TURN credentials, never the app secret or the TURN API token.
+  Members who may not connect or speak are refused by the same checks as on
+  LiveKit. Switching back to LiveKit is `CARBONIS_VOICE_BACKEND=livekit` (or
+  unset) and a restart.
+
+  | Variable | Meaning |
+  | --- | --- |
+  | `CARBONIS_VOICE_BACKEND` | `livekit` (default) or `cloudflare` |
+  | `CLOUDFLARE_REALTIME_APP_ID` | Realtime app id |
+  | `CLOUDFLARE_REALTIME_APP_SECRET` | Realtime app secret (server only) |
+  | `CLOUDFLARE_TURN_KEY_ID` | Realtime TURN key id |
+  | `CLOUDFLARE_TURN_KEY_API_TOKEN` | TURN key API token (server only) |
+  | `CLOUDFLARE_REALTIME_API_URL` | optional; default `https://rtc.live.cloudflare.com` |
+
+  The server stops at startup and names any missing variable. A member who
+  joins with refused credentials gets a 503 that names the variables to check.
 
 ### TLS
 
