@@ -139,10 +139,11 @@ pub enum Command {
     LoadServerChannels {
         server_id: Uuid,
     },
-    /// The posts of a forum channel, newest first.
+    /// The posts of a forum channel, in the given order (ticket #59).
     LoadPosts {
         server_id: Uuid,
         channel_id: Uuid,
+        sort: carbonis_protocol::PostSort,
     },
     CreatePost {
         server_id: Uuid,
@@ -1018,11 +1019,16 @@ async fn handle_command(
         Command::LoadPosts {
             server_id,
             channel_id,
+            sort,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
+            let sort = match sort {
+                carbonis_protocol::PostSort::LatestActivity => "latest_activity",
+                carbonis_protocol::PostSort::Newest => "newest",
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts?sort={sort}");
             match get_json::<ForumPostsResponse>(&state.http, &state.base_url, &path, Some(&token))
                 .await
             {

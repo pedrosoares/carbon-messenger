@@ -86,6 +86,28 @@ pub struct ForumPost {
     /// The id of that message, which is what a search hit points at.
     pub message_id: i64,
     pub created_at: i64,
+    /// The time of the newest reply, or the post's creation time when it has
+    /// none (ticket #59). The "Latest activity" order uses it.
+    pub last_activity_at: i64,
+}
+
+/// How a forum channel's post list is ordered (ticket #59).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostSort {
+    /// By the time of the newest reply, or the post's creation time when it
+    /// has none. Replies move a post to the top.
+    #[default]
+    LatestActivity,
+    /// By creation time. Replies do not move a post.
+    Newest,
+}
+
+/// The query of the post list: how to order it.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct ListPostsQuery {
+    #[serde(default)]
+    pub sort: PostSort,
 }
 
 /// Creating a forum post.
@@ -100,7 +122,7 @@ pub struct CreateForumPostRequest {
 /// The posts of a forum channel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ForumPostsResponse {
-    /// Newest first.
+    /// In the order asked for by `ListPostsQuery::sort`.
     pub posts: Vec<ForumPost>,
 }
 
