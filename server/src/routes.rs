@@ -743,11 +743,13 @@ async fn voice_token(
 ) -> Result<Json<VoiceTokenResponse>> {
     let server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
-    let can_publish = voice_access(&state, user.id, server_id, channel_id).await?;
+    let access = voice_access(&state, user.id, server_id, channel_id).await?;
 
     // Cloudflare Realtime (ticket #10): the join creates the member's
     // Cloudflare session; the client then does SDP through the
     // /voice/cloudflare routes. Only the TURN credentials go to the client.
+    // Video and streams are not supported on this backend yet, so their
+    // flags stay false.
     if let Some(cf) = state.cloudflare.clone() {
         let session_id = cf.api.create_session().await?;
         let ice_servers = cf.api.turn_credentials().await?;
@@ -755,7 +757,9 @@ async fn voice_token(
         return Ok(Json(VoiceTokenResponse {
             url: String::new(),
             token: String::new(),
-            can_publish,
+            can_publish: access.can_publish,
+            can_publish_video: false,
+            can_stream: false,
             backend: crate::voice::VoiceBackendKind::Cloudflare.as_str().into(),
             ice_servers,
         }));
@@ -765,12 +769,16 @@ async fn voice_token(
         identity: user.id.to_string(),
         display_name: user.username.clone(),
         room: channel_id.to_string(),
-        can_publish,
+        can_publish: access.can_publish,
+        can_publish_video: access.can_publish_video,
+        can_stream: access.can_stream,
     });
     Ok(Json(VoiceTokenResponse {
         url: state.voice.url().to_string(),
         token,
-        can_publish,
+        can_publish: access.can_publish,
+        can_publish_video: access.can_publish_video,
+        can_stream: access.can_stream,
         backend: crate::voice::VoiceBackendKind::LiveKit.as_str().into(),
         ice_servers: Vec::new(),
     }))
@@ -785,7 +793,7 @@ pub(crate) async fn voice_access(
     user_id: Uuid,
     server_id: Uuid,
     channel_id: Uuid,
-) -> Result<bool> {
+) -> Result<VoiceAccess> {
     permissions::check(state, user_id, Action::Connect, server_id, Some(channel_id)).await?;
     // A timed-out member cannot speak (ticket #7).
     permissions::require_not_timed_out(state, user_id, server_id).await?;
@@ -815,11 +823,40 @@ pub(crate) async fn voice_access(
     // may talk. Audience members get a listen-only token even when they hold
     // Speak, so the media server — not just the UI — stops them from
     // publishing audio. Only invited speakers publish.
-    if kind == "stage" {
-        crate::stage::is_speaker(state, channel_id, user_id).await
+    let can_publish = if kind == "stage" {
+        crate::stage::is_speaker(state, channel_id, user_id).await?
     } else {
-        Ok(can_publish)
-    }
+        can_publish
+    };
+
+    // Webcam video (ticket #9): publishing video needs the Video permission
+    // on top of being allowed to publish at all. The token's
+    // `canPublishSources` grant then lets the media server enforce it.
+    let can_publish_video = can_publish
+        && permissions::check(state, user_id, Action::Video, server_id, Some(channel_id))
+            .await
+            .is_ok();
+    // Streaming (ticket #29): the Stream permission decides, checked on this
+    // channel. In a stage channel only a speaker may stream, the same rule
+    // that decides who publishes audio there.
+    let can_stream =
+        permissions::check(state, user_id, Action::Stream, server_id, Some(channel_id))
+            .await
+            .is_ok()
+            && (kind != "stage" || can_publish);
+
+    Ok(VoiceAccess {
+        can_publish,
+        can_publish_video,
+        can_stream,
+    })
+}
+
+/// What a member may do in a voice channel, decided on the server.
+pub(crate) struct VoiceAccess {
+    pub can_publish: bool,
+    pub can_publish_video: bool,
+    pub can_stream: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,8 +1156,10 @@ pub(crate) async fn send_message(
     // (ticket #31). Enforced here so a direct API call cannot bypass it.
     crate::verification::check_can_post(&state, server_id, user.id).await?;
 
+    // A message is text, files, or both: the text may be empty when files are
+    // attached, but a message with neither is refused.
     let content = body.content.trim();
-    if content.is_empty() || content.len() > MAX_MESSAGE_LEN {
+    if content.len() > MAX_MESSAGE_LEN || (content.is_empty() && body.attachment_ids.is_empty()) {
         return Err(AppError::BadRequest(format!(
             "message must be 1-{} characters",
             MAX_MESSAGE_LEN
@@ -1164,6 +1203,7 @@ pub(crate) async fn send_message(
     // any attachment id is invalid (missing, from another channel, already
     // attached, or uploaded by someone else) the whole send is rolled back, so
     // a rejected send never leaves a message in history or half-linked files.
+    // The transaction is dropped without commit on error, which rolls back.
     let mut tx = state.db.begin().await?;
     let result = sqlx::query(
         "INSERT INTO messages (channel_id, author_id, content, reply_to, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -1970,6 +2010,9 @@ async fn timeout_member(
     )
     .await?;
     tx.commit().await?;
+
+    // A member already in a voice channel stops being heard at once (ticket #51).
+    crate::voice::silence_timed_out_member(&state, server_id, target_id).await;
 
     // Tell everyone the member is muted until `expires_at`.
     let member_ids = permissions::member_ids(&state, server_id).await;

@@ -196,6 +196,7 @@ async fn create_post(
         .json(&CreateForumPostRequest {
             title: title.into(),
             content: content.into(),
+            tag_ids: Vec::new(),
         })
         .send()
         .await
@@ -215,6 +216,7 @@ async fn create_reply(
         .json(&CreateForumPostRequest {
             title: String::new(),
             content: content.into(),
+            tag_ids: Vec::new(),
         })
         .send()
         .await

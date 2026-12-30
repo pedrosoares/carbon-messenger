@@ -445,7 +445,9 @@ pub async fn publish(
     let server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
     let cf = cloudflare(&state)?;
-    let can_publish = voice_access(&state, user.id, server_id, channel_id).await?;
+    let can_publish = voice_access(&state, user.id, server_id, channel_id)
+        .await?
+        .can_publish;
     if !can_publish {
         return Err(AppError::Denied(
             "you may not publish audio in this channel".into(),
