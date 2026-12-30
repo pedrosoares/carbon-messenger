@@ -9,15 +9,15 @@ use carbonis_protocol::{
     ChannelKind, ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
     CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, ForumPost,
     Invite, InvokeCommandRequest, Member, Message, ModerationAction, OnboardingAnswer,
-    OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, ReplyReference, Role,
-    RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail, ServerEvent,
-    SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, PostSort, ReplyReference,
+    Role, RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
+    ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
     VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
     INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
-    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
-    Toast, Toasts,
+    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, Slider,
+    TextField, Toast, Toasts,
 };
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
@@ -28,7 +28,7 @@ use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
 use crate::slash;
 use crate::stream;
-use crate::voice::{PttControl, VoiceManager, VoiceStatus};
+use crate::voice::{PttControl, VoiceManager, VoiceStatus, VOLUME_MAX, VOLUME_MIN};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -39,6 +39,10 @@ const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x00, 0xC9, 0xA
 
 /// The timeout the dialog offers first: ten minutes.
 const DEFAULT_TIMEOUT_SECS: i64 = 10 * 60;
+
+/// The longest timeout the dialog accepts, in minutes: 28 days, the server's
+/// `MAX_TIMEOUT_SECS`.
+const MAX_TIMEOUT_MINUTES: i64 = 28 * 24 * 60;
 
 /// The durations the timeout dialog offers, as (label, seconds).
 const TIMEOUT_PRESETS: &[(&str, i64)] = &[
@@ -394,6 +398,8 @@ pub struct App {
     dm_messages: Vec<ConversationMessage>,
     /// The text in the conversation composer.
     dm_input: String,
+    /// The caller's conversations, for the direct-messages list (ticket #48).
+    conversations: Vec<Conversation>,
 
     // file attachments (ticket #21)
     /// Files uploaded to the current channel that are waiting to be sent with
@@ -424,8 +430,10 @@ pub struct App {
     scroll_pending: bool,
 
     // forum channels
-    /// The current forum channel's posts, newest first.
+    /// The current forum channel's posts, in the order `post_sort` picks.
     posts: Vec<ForumPost>,
+    /// How the post list is ordered: Latest activity by default (ticket #59).
+    post_sort: PostSort,
     /// The post being read; `None` shows the list.
     open_post: Option<ForumPost>,
     /// The "New post" form, when open: (title, text).
@@ -550,6 +558,8 @@ pub struct App {
     timeout_target: Option<Uuid>,
     /// The duration picked in the timeout dialog, in seconds.
     timeout_duration_secs: i64,
+    /// The text typed in the dialog's Minutes field, kept as typed.
+    timeout_minutes_text: String,
     /// The member whose timeout is about to be ended early.
     end_timeout_target: Option<Uuid>,
     /// The reason typed in either timeout dialog, for the audit log.
@@ -670,6 +680,7 @@ impl App {
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
             open_conversation: None,
+            conversations: Vec::new(),
             dm_messages: Vec::new(),
             dm_input: String::new(),
             pending_attachments: Vec::new(),
@@ -682,6 +693,7 @@ impl App {
             scroll_to_message: None,
             scroll_pending: false,
             posts: Vec::new(),
+            post_sort: PostSort::default(),
             open_post: None,
             post_draft: None,
             posting: false,
@@ -733,6 +745,7 @@ impl App {
             confirm_delete_role: None,
             timeout_target: None,
             timeout_duration_secs: DEFAULT_TIMEOUT_SECS,
+            timeout_minutes_text: (DEFAULT_TIMEOUT_SECS / 60).to_string(),
             end_timeout_target: None,
             moderation_reason: String::new(),
             audit_entries: Vec::new(),
@@ -773,6 +786,7 @@ impl App {
                 self.session.server_url = server_url;
                 self.session.save();
                 self.net.send(Command::RefreshServers);
+                self.net.send(Command::LoadConversations);
             }
             Event::AuthFailed(msg) => {
                 // Stored session no longer valid: back to sign-in.
@@ -905,6 +919,7 @@ impl App {
                     return; // stale
                 }
                 self.posts = posts;
+                sort_posts(&mut self.posts, self.post_sort);
                 if let Some(target) = self.pending_post_message.take() {
                     if let Some(post) = self.posts.iter().find(|p| p.message_id == target).cloned()
                     {
@@ -1062,6 +1077,11 @@ impl App {
                 self.net.send(Command::OpenConversation {
                     conversation_id: conversation.id,
                 });
+                // A new DM belongs in the list too (ticket #48).
+                self.net.send(Command::LoadConversations);
+            }
+            Event::Conversations(list) => {
+                self.conversations = list;
             }
             Event::ConversationMessages {
                 conversation_id,
@@ -1129,6 +1149,8 @@ impl App {
                 self.ws_connected = true;
                 // Catch up on posts created while disconnected.
                 self.load_posts();
+                // And on direct messages (ticket #48).
+                self.net.send(Command::LoadConversations);
             }
             Event::WsDisconnected => self.ws_connected = false,
             Event::InviteCreated(invite) => {
@@ -1194,6 +1216,13 @@ impl App {
                 post_id,
                 message,
             } => {
+                // The list moves the post with its newest reply (ticket #59),
+                // for every member viewing the channel, not only the reader.
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                {
+                    self.bump_post_activity(post_id, message.created_at);
+                }
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
                     && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
                     && self.open_post.as_ref().map(|p| p.id) == Some(post_id)
@@ -1523,6 +1552,11 @@ impl App {
                 conversation_id,
                 message,
             } => {
+                // A conversation we do not list yet (a first message from
+                // someone): reload the list so it shows up (ticket #48).
+                if !self.conversations.iter().any(|c| c.id == conversation_id) {
+                    self.net.send(Command::LoadConversations);
+                }
                 if self
                     .open_conversation
                     .as_ref()
@@ -1900,13 +1934,21 @@ impl App {
         }
     }
 
-    /// Put a post in the list, keeping it newest first and without duplicates.
+    /// Put a post in the list in the chosen order, without duplicates.
     fn add_post(&mut self, post: ForumPost) {
         if !self.posts.iter().any(|p| p.id == post.id) {
-            let at = self
-                .posts
-                .partition_point(|p| p.message_id > post.message_id);
-            self.posts.insert(at, post);
+            self.posts.push(post);
+            sort_posts(&mut self.posts, self.post_sort);
+        }
+    }
+
+    /// A reply moved a post's latest activity forward. Re-order the list so
+    /// "Latest activity" brings the post to the top; "Newest" ignores it
+    /// because the order does not look at activity (ticket #59).
+    fn bump_post_activity(&mut self, post_id: Uuid, at: i64) {
+        if let Some(post) = self.posts.iter_mut().find(|p| p.id == post_id) {
+            post.last_activity_at = post.last_activity_at.max(at);
+            sort_posts(&mut self.posts, self.post_sort);
         }
     }
 
@@ -1917,6 +1959,7 @@ impl App {
                 self.net.send(Command::LoadPosts {
                     server_id: server.id,
                     channel_id: channel.id,
+                    sort: self.post_sort,
                 });
             }
         }
@@ -2236,6 +2279,20 @@ impl App {
                     ui.label(RichText::new("(streaming)").small().weak());
                 }
             });
+            // Per-user receive volume: how loudly *this* listener hears that
+            // participant. Only for other people; your own voice is not
+            // attenuated for yourself.
+            if !p.is_self {
+                let mut volume = p.volume;
+                let resp = ui.add(
+                    Slider::new(&mut volume, VOLUME_MIN..=VOLUME_MAX, "Volume")
+                        .step(0.05)
+                        .format(|v| format!("{}%", (v * 100.0).round() as i32)),
+                );
+                if resp.changed() {
+                    self.voice.set_volume(p.identity.clone(), volume);
+                }
+            }
             // Viewers pick whose stream to watch; one at a time (ticket #29).
             if p.streaming && !p.is_self {
                 let watching_this = state.watching.as_deref() == Some(p.identity.as_str());
@@ -3704,6 +3761,33 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+
+                // Direct messages (ticket #48). Shown whatever server is open,
+                // or none at all.
+                ui.add_space(10.0);
+                ui.label(RichText::new("DIRECT MESSAGES").small().weak());
+                let conversations = self.conversations.clone();
+                let open_id = self.open_conversation.as_ref().map(|c| c.id);
+                for conversation in &conversations {
+                    let title = match (&conversation.recipient, &conversation.name) {
+                        (Some(user), _) => user.username.clone(),
+                        (None, Some(name)) => name.clone(),
+                        (None, None) => "Group".to_string(),
+                    };
+                    if dm_row(ui, &title, Some(conversation.id) == open_id) {
+                        self.open_conversation = Some(conversation.clone());
+                        self.dm_messages.clear();
+                        self.dm_input = String::new();
+                        self.net.send(Command::OpenConversation {
+                            conversation_id: conversation.id,
+                        });
+                    }
+                }
+                if conversations.is_empty() {
+                    ui.label(RichText::new("No direct messages yet.").small().weak());
+                }
+                ui.separator();
+
                 // Server header
                 if let Some(server) = &self.current_server {
                     ui.add_space(10.0);
@@ -4078,6 +4162,7 @@ impl App {
             } else {
                 self.timeout_target = Some(user_id);
                 self.timeout_duration_secs = DEFAULT_TIMEOUT_SECS;
+                self.timeout_minutes_text = (DEFAULT_TIMEOUT_SECS / 60).to_string();
             }
         }
         // Open a direct message with the chosen member (ticket #47).
@@ -4661,6 +4746,22 @@ impl App {
             ui.separator();
         } else if ui.add(Button::filled("New post")).clicked() {
             self.post_draft = Some(Default::default());
+        }
+        ui.add_space(6.0);
+
+        // The order is applied here, on the posts already loaded, so changing
+        // it needs no reload (ticket #59).
+        let mut sort = self.post_sort;
+        let mut select = Select::new(&mut sort, "Sort posts");
+        select = select.option(PostSort::LatestActivity, "Latest activity");
+        select = select.option(PostSort::Newest, "Newest");
+        ui.horizontal(|ui| {
+            ui.set_width(280.0);
+            ui.add(select);
+        });
+        if sort != self.post_sort {
+            self.post_sort = sort;
+            sort_posts(&mut self.posts, sort);
         }
         ui.add_space(6.0);
 
@@ -6454,45 +6555,53 @@ impl App {
                             };
                             if ui.add(button).clicked() {
                                 self.timeout_duration_secs = *secs;
+                                self.timeout_minutes_text = (secs / 60).to_string();
                             }
                         }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label("Minutes:");
-                        let mut minutes = self.timeout_duration_secs.div_euclid(60).to_string();
-                        let field = TextField::new(&mut minutes, "").hint("10");
-                        if ui.add(field).changed() {
-                            self.timeout_duration_secs = minutes
-                                .trim()
-                                .parse::<i64>()
-                                .map(|m| m.saturating_mul(60))
-                                .unwrap_or(DEFAULT_TIMEOUT_SECS);
-                        }
+                        ui.add(TextField::new(&mut self.timeout_minutes_text, "").hint("10"));
                     });
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format_duration(self.timeout_duration_secs))
-                            .small()
-                            .weak(),
-                    );
+                    match parse_timeout_minutes(&self.timeout_minutes_text) {
+                        Ok(minutes) => {
+                            self.timeout_duration_secs = minutes * 60;
+                            ui.label(
+                                RichText::new(format_duration(self.timeout_duration_secs))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        Err(message) => {
+                            ui.label(
+                                RichText::new(message)
+                                    .small()
+                                    .color(ui.visuals().error_fg_color),
+                            );
+                        }
+                    }
                     ui.add_space(8.0);
                     reason_field(ui, &mut self.moderation_reason);
                 });
             // Only close on an answer: `chosen` is `None` on every frame the
-            // dialog is simply still open.
+            // dialog is simply still open. An invalid length sends nothing and
+            // keeps the dialog open, showing the allowed range.
             if chosen.is_some() {
-                if let (Some(server), Some(target)) =
-                    (self.current_server.as_ref(), self.timeout_target)
-                {
-                    self.net.send(Command::TimeoutMember {
-                        server_id: server.id,
-                        user_id: target,
-                        duration_secs: self.timeout_duration_secs,
-                        reason: typed_reason(&self.moderation_reason),
-                    });
+                if let Ok(minutes) = parse_timeout_minutes(&self.timeout_minutes_text) {
+                    if let (Some(server), Some(target)) =
+                        (self.current_server.as_ref(), self.timeout_target)
+                    {
+                        self.net.send(Command::TimeoutMember {
+                            server_id: server.id,
+                            user_id: target,
+                            duration_secs: minutes * 60,
+                            reason: typed_reason(&self.moderation_reason),
+                        });
+                    }
+                    self.timeout_target = None;
                 }
-                self.timeout_target = None;
             } else if !open {
                 self.timeout_target = None;
             }
@@ -7331,6 +7440,37 @@ fn avatar_circle(ui: &mut Ui, name: &str, size: f32, fill: Color32, text: Color3
     );
 }
 
+/// A clickable direct-message row across the sidebar (ticket #48). Returns
+/// true when clicked.
+fn dm_row(ui: &mut Ui, title: &str, selected: bool) -> bool {
+    let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    let fill = if selected {
+        colors.control
+    } else if response.hovered() {
+        colors.surface
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let text_color = if selected {
+        colors.on_surface
+    } else {
+        colors.on_surface_muted
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(15.0, egui::FontFamily::Proportional),
+        text_color,
+    );
+    response.clicked()
+}
+
 /// A clickable channel row. Returns true when clicked.
 fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
@@ -7380,6 +7520,20 @@ fn event_start_notice(servers: &[Server], server_id: Uuid, event_name: &str) -> 
     match servers.iter().find(|s| s.id == server_id) {
         Some(server) => format!("“{event_name}” is starting now in {}", server.name),
         None => format!("“{event_name}” is starting now"),
+    }
+}
+
+/// Order forum posts for the list (ticket #59). Latest activity puts the post
+/// with the newest reply, or the newest post, first. Newest orders by
+/// creation time alone.
+fn sort_posts(posts: &mut [ForumPost], sort: PostSort) {
+    match sort {
+        PostSort::LatestActivity => {
+            posts.sort_by_key(|p| std::cmp::Reverse((p.last_activity_at, p.message_id)));
+        }
+        PostSort::Newest => {
+            posts.sort_by_key(|p| std::cmp::Reverse((p.created_at, p.message_id)));
+        }
     }
 }
 
@@ -7573,6 +7727,17 @@ fn typed_reason(reason: &str) -> Option<String> {
     Some(reason.trim().to_string()).filter(|r| !r.is_empty())
 }
 
+/// The whole minutes the timeout dialog's Minutes field holds, from 1 to
+/// [`MAX_TIMEOUT_MINUTES`]. The error names the allowed range.
+fn parse_timeout_minutes(text: &str) -> Result<i64, String> {
+    match text.trim().parse::<i64>() {
+        Ok(minutes) if (1..=MAX_TIMEOUT_MINUTES).contains(&minutes) => Ok(minutes),
+        _ => Err(format!(
+            "Enter whole minutes from 1 to {MAX_TIMEOUT_MINUTES} (28 days)."
+        )),
+    }
+}
+
 /// Format a duration in seconds the way the timeout dialog shows it.
 fn format_duration(secs: i64) -> String {
     let secs = secs.max(0);
@@ -7735,5 +7900,30 @@ mod tests {
         assert!(same_local_day(now, now));
         // More than 24 hours ahead is always a different local day.
         assert!(!same_local_day(now, now + 25 * 3_600 * 1_000));
+    }
+
+    #[test]
+    fn timeout_minutes_accept_whole_minutes_in_range() {
+        assert_eq!(parse_timeout_minutes("45"), Ok(45));
+        assert_eq!(parse_timeout_minutes(" 1 "), Ok(1));
+        assert_eq!(parse_timeout_minutes("40320"), Ok(40_320));
+    }
+
+    #[test]
+    fn timeout_minutes_refuse_empty_zero_non_numeric_and_too_long() {
+        for text in [
+            "",
+            "   ",
+            "0",
+            "-5",
+            "40321",
+            "1.5",
+            "ten",
+            "99999999999999999999",
+        ] {
+            assert!(parse_timeout_minutes(text).is_err(), "accepted {text:?}");
+        }
+        let message = parse_timeout_minutes("0").unwrap_err();
+        assert!(message.contains("1 to 40320"), "{message}");
     }
 }
