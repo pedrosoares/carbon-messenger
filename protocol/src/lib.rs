@@ -575,6 +575,16 @@ pub enum SearchPlace {
         channel_id: Uuid,
         channel_name: String,
     },
+    /// A post in a forum channel (ticket #62), found by its title, its text
+    /// or one of its replies. Clicking opens the post.
+    Post {
+        server_id: Uuid,
+        server_name: String,
+        channel_id: Uuid,
+        channel_name: String,
+        post_id: Uuid,
+        post_title: String,
+    },
     /// A message in a DM/group conversation.
     Dm {
         conversation_id: Uuid,
