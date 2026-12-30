@@ -1,6 +1,6 @@
 //! The Carbonis desktop UI: an egui app built on the `carbonis-ui` widget
 //! crate. Layout is Discord-like: server rail, channel list, message view and
-//! member list, with a dark theme and our own branding.
+//! member list, with a light blue glass theme and our own branding.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use carbonis_protocol::{
     VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
     INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
+use carbonis_ui::theme::Colors;
 use carbonis_ui::{
     icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, Slider,
     TextField, Toast, Toasts,
@@ -34,12 +35,28 @@ use crate::voice::{
     PttControl, VoiceManager, VoiceState, VoiceStatus, VoiceVideo, VOLUME_MAX, VOLUME_MIN,
 };
 
-/// Carbonis brand accent (teal), applied over the Material dark scheme.
-const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
-const BRAND_ON: Color32 = Color32::from_rgb(0x00, 0x38, 0x2C);
+/// Carbonis brand accent (blue), applied over the light glass scheme.
+const BRAND: Color32 = Color32::from_rgb(0x3B, 0x7D, 0xD8);
+const BRAND_ON: Color32 = Color32::WHITE;
+/// The light blue glass palette of the main screen.
+const GLASS_COLORS: Colors = Colors {
+    primary: BRAND,
+    on_primary: BRAND_ON,
+    secondary: Color32::from_rgb(0xCF, 0xE2, 0xF7),
+    on_secondary: Color32::from_rgb(0x0E, 0x2A, 0x4D),
+    background: Color32::from_rgb(0xDC, 0xEA, 0xF8),
+    surface: Color32::from_rgb(0xEE, 0xF5, 0xFD),
+    on_surface: Color32::from_rgb(0x14, 0x23, 0x3D),
+    on_surface_muted: Color32::from_rgb(0x4A, 0x60, 0x80),
+    control: Color32::from_rgb(0xD3, 0xE3, 0xF5),
+    outline: Color32::from_rgb(0x7F, 0x9C, 0xBF),
+    separator: Color32::from_rgb(0xBF, 0xD3, 0xEA),
+    error: Color32::from_rgb(0xB3, 0x26, 0x1E),
+    on_error: Color32::WHITE,
+};
 /// A subtle tint drawn over the message a search jump landed on, so the user
 /// can find it among the others.
-const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x00, 0xC9, 0xA7, 32);
+const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x3B, 0x7D, 0xD8, 36);
 
 /// The timeout the dialog offers first: ten minutes.
 const DEFAULT_TIMEOUT_SECS: i64 = 10 * 60;
@@ -624,10 +641,10 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, handle: tokio::runtime::Handle) -> Self {
-        // Dark theme with our own brand colour.
+        // Light blue glass theme with our own brand colour.
         carbonis_ui::set_theme(
             &cc.egui_ctx,
-            Arc::new(Material::new(true).with_primary(BRAND, BRAND_ON)),
+            Arc::new(Material::new(false).with_colors(GLASS_COLORS)),
         );
 
         let session = Session::load();
@@ -7961,7 +7978,7 @@ fn role_is_privileged(permissions: Permissions) -> bool {
     (permissions.bits() & PRIVILEGED) != 0
 }
 
-/// A round server button with the server's initials. Returns true when clicked.
+/// A rounded-square server button with the server's initials. Returns true when clicked.
 fn server_circle(ui: &mut Ui, server: &Server, selected: bool) -> bool {
     let size = 40.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
@@ -7985,7 +8002,7 @@ fn server_circle(ui: &mut Ui, server: &Server, selected: bool) -> bool {
     } else {
         colors.on_surface
     };
-    ui.painter().circle_filled(rect.center(), size / 2.0, fill);
+    ui.painter().rect_filled(rect, 14.0, fill);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
