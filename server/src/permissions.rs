@@ -73,6 +73,8 @@ pub enum Action {
     Connect,
     /// Speak in a voice channel (publish audio).
     Speak,
+    /// Share webcam video in a voice channel (publish video).
+    Video,
     /// Manage a stage channel: invite speakers, move them back to the
     /// audience, and start or end the stage with a topic (ticket #11).
     ManageStage,
@@ -97,6 +99,7 @@ impl Action {
             Action::ViewAuditLog => Permissions::VIEW_AUDIT_LOG,
             Action::Connect => Permissions::CONNECT,
             Action::Speak => Permissions::SPEAK,
+            Action::Video => Permissions::VIDEO,
             Action::ManageStage => Permissions::MANAGE_STAGE,
         }
     }

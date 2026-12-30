@@ -453,6 +453,8 @@ pub enum Event {
         url: String,
         token: String,
         can_publish: bool,
+        /// Whether the token allows publishing webcam video (ticket #9).
+        can_publish_video: bool,
     },
     /// The live state of a stage channel (ticket #11): speakers, raised
     /// hands and topic. Sent after loading and after every change.
@@ -1817,6 +1819,7 @@ async fn handle_command(
                     url: resp.url,
                     token: resp.token,
                     can_publish: resp.can_publish,
+                    can_publish_video: resp.can_publish_video,
                 }),
                 Err(e) => send(Event::Error(e)),
             }

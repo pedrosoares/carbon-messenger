@@ -2,6 +2,7 @@
 //! crate. Layout is Discord-like: server rail, channel list, message view and
 //! member list, with a dark theme and our own branding.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use carbonis_protocol::{
@@ -24,7 +25,7 @@ use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
 use crate::slash;
-use crate::voice::{PttControl, VoiceManager, VoiceStatus};
+use crate::voice::{PttControl, VoiceManager, VoiceStatus, VoiceVideo};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -490,6 +491,9 @@ pub struct App {
     /// Why the global hotkey could not be registered, shown in the voice
     /// settings dialog.
     ptt_error: Option<String>,
+    /// One texture per participant with a live camera, with the frame number
+    /// it shows (ticket #9). Entries go when the participant's video does.
+    voice_textures: HashMap<String, (u64, egui::TextureHandle)>,
     /// The voice settings dialog is open.
     voice_settings_open: bool,
     /// The dialog is waiting for the next key press to bind.
@@ -643,6 +647,7 @@ impl App {
             ptt_error,
             voice_settings_open: false,
             ptt_capturing: false,
+            voice_textures: HashMap::new(),
         }
     }
 
@@ -839,16 +844,19 @@ impl App {
                 url,
                 token,
                 can_publish,
+                can_publish_video,
             } => {
                 // The server checked join permission before issuing the token;
                 // connect to the media server with it. A listen-only token
-                // (stage audience) connects without publishing the mic.
+                // (stage audience) connects without publishing the mic, and
+                // a token without the Video permission cannot publish camera.
                 let name = self
                     .user
                     .as_ref()
                     .map(|u| u.username.clone())
                     .unwrap_or_default();
-                self.voice.join(url, token, name, channel_id, can_publish);
+                self.voice
+                    .join(url, token, name, channel_id, can_publish, can_publish_video);
             }
             // The live state of a stage channel changed (ticket #11). Update
             // the panel, and if the local user's speaker status changed while
@@ -1794,6 +1802,9 @@ impl App {
             });
         }
 
+        // Webcam video (ticket #9): everyone else's cameras, in a grid.
+        self.ui_video_grid(ui, &state.videos);
+
         // The controls wrap so they never overflow the narrow sidebar: Mute
         // and Deafen share a row when they fit, Disconnect gets its own row.
         ui.add_space(4.0);
@@ -1815,6 +1826,36 @@ impl App {
                 self.voice.set_deafened(!state.deafened);
             }
         });
+        // Camera (ticket #9). Without the Video permission the button is
+        // disabled: the server would refuse the publish anyway.
+        ui.horizontal_wrapped(|ui| {
+            let camera_label = if state.camera_on {
+                "Camera off"
+            } else {
+                "Camera on"
+            };
+            let hover = if state.can_publish_video {
+                "Show your webcam to the call"
+            } else {
+                "Your role does not allow sharing video in this channel"
+            };
+            let button = ui
+                .add_enabled(
+                    state.can_publish_video,
+                    egui::Button::new(RichText::new(camera_label).small()),
+                )
+                .on_hover_text(hover);
+            if button.clicked() {
+                self.voice.set_camera(!state.camera_on);
+            }
+        });
+        if let Some(err) = &state.camera_error {
+            ui.label(
+                RichText::new(err)
+                    .small()
+                    .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+            );
+        }
         if ui.small_button("Disconnect").clicked() {
             self.voice.leave();
         }
@@ -1834,6 +1875,89 @@ impl App {
                     .weak(),
             );
         }
+    }
+
+    /// The grid of other participants' webcam video (ticket #9). Two tiles
+    /// per row when the sidebar is wide enough, one otherwise. A tile shows a
+    /// placeholder until its first frame arrives.
+    fn ui_video_grid(&mut self, ui: &mut Ui, videos: &[VoiceVideo]) {
+        // Drop the textures of anyone whose camera is off now.
+        self.voice_textures
+            .retain(|identity, _| videos.iter().any(|v| &v.identity == identity));
+        if videos.is_empty() {
+            return;
+        }
+        let columns = if ui.available_width() >= 260.0 { 2 } else { 1 };
+        let spacing = ui.spacing().item_spacing.x;
+        let tile_width = (ui.available_width() - spacing * (columns as f32 - 1.0)) / columns as f32;
+        let tile_size = Vec2::new(tile_width, tile_width * 0.75);
+
+        ui.add_space(6.0);
+        for row in videos.chunks(columns) {
+            ui.horizontal(|ui| {
+                for video in row {
+                    self.ui_video_tile(ui, video, tile_size);
+                }
+            });
+        }
+        ui.add_space(4.0);
+    }
+
+    /// One participant's video tile: the newest frame, scaled to fit, with
+    /// their name under it.
+    fn ui_video_tile(&mut self, ui: &mut Ui, video: &VoiceVideo, size: Vec2) {
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        ui.painter()
+            .rect_filled(rect, 4.0, Color32::from_rgb(0x12, 0x12, 0x14));
+
+        // Upload a texture only when a newer frame has arrived.
+        if let Some(frame) = video.frame.lock().unwrap().as_ref() {
+            let seen = self
+                .voice_textures
+                .get(&video.identity)
+                .map(|(seq, _)| *seq);
+            if seen != Some(frame.seq) {
+                let options = egui::TextureOptions::LINEAR;
+                match self.voice_textures.get_mut(&video.identity) {
+                    Some((seq, handle)) => {
+                        handle.set(frame.image.clone(), options);
+                        *seq = frame.seq;
+                    }
+                    None => {
+                        let handle = ui.ctx().load_texture(
+                            format!("video-{}", video.identity),
+                            frame.image.clone(),
+                            options,
+                        );
+                        self.voice_textures
+                            .insert(video.identity.clone(), (frame.seq, handle));
+                    }
+                }
+            }
+        }
+
+        match self.voice_textures.get(&video.identity) {
+            Some((_, handle)) => {
+                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter().image(handle.id(), rect, uv, Color32::WHITE);
+            }
+            None => {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Connecting video…",
+                    FontId::proportional(12.0),
+                    Color32::GRAY,
+                );
+            }
+        }
+        ui.painter().text(
+            rect.left_bottom() + Vec2::new(6.0, -6.0),
+            Align2::LEFT_BOTTOM,
+            &video.name,
+            FontId::proportional(12.0),
+            Color32::WHITE,
+        );
     }
 
     /// Handles push-to-talk input (ticket #26).

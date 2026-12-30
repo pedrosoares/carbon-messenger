@@ -386,3 +386,80 @@ async fn timed_out_member_cannot_get_voice_token() {
 
     server.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// webcam video permission (ticket #9): the token only allows camera sources
+// when the member holds Video
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn voice_token_video_permission_controls_camera_source() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+
+    let srv = create_server(&server, &alice.token, "Voice").await;
+    let voice = create_channel(&server, &alice.token, srv.id, "Lounge", ChannelKind::Voice).await;
+    let invite = create_invite(&server, &alice.token, srv.id).await;
+    join(&server, &bob.token, &invite.code).await;
+    let path = voice_token_path(srv.id, voice.id);
+
+    // With the default @everyone permissions (which include Video), Bob may
+    // publish microphone and camera.
+    let resp = reqwest::Client::new()
+        .post(server.url(&path))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: VoiceTokenResponse = resp.json().await.unwrap();
+    assert!(body.can_publish);
+    assert!(body.can_publish_video);
+    let claims = jwt_claims(&body.token);
+    assert_eq!(
+        claims["video"]["canPublishSources"],
+        serde_json::json!([2, 1])
+    );
+
+    // The owner strips Video from @everyone. Bob keeps Speak, so he can still
+    // join and talk, but the token no longer allows a camera source: the
+    // media server refuses any video he tries to publish (NFR-2).
+    let detail = server_detail(&server, &alice.token, srv.id).await;
+    let everyone = detail.roles.iter().find(|r| r.name == "@everyone").unwrap();
+    let resp = reqwest::Client::new()
+        .patch(server.url(&format!("/api/servers/{}/roles/{}", srv.id, everyone.id)))
+        .bearer_auth(&alice.token)
+        .json(&carbonis_protocol::UpdateRoleRequest {
+            name: None,
+            permissions: Some(
+                Permissions::VIEW_SERVER
+                    | Permissions::VIEW_CHANNEL
+                    | Permissions::POST_MESSAGE
+                    | Permissions::CONNECT
+                    | Permissions::SPEAK,
+            ),
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let resp = reqwest::Client::new()
+        .post(server.url(&path))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: VoiceTokenResponse = resp.json().await.unwrap();
+    assert!(body.can_publish);
+    assert!(!body.can_publish_video);
+    let claims = jwt_claims(&body.token);
+    assert_eq!(claims["video"]["canPublishSources"], serde_json::json!([2]));
+
+    server.stop().await;
+}

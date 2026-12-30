@@ -36,6 +36,10 @@ pub struct ParticipantGrant {
     /// the member's Speak permission, so a listen-only member cannot send
     /// audio even with a hand-crafted client.
     pub can_publish: bool,
+    /// Whether the participant may publish webcam video. The server sets
+    /// this from the member's Video permission, so a member without it
+    /// cannot send video even with a hand-crafted client.
+    pub can_publish_video: bool,
 }
 
 /// A voice media backend.
@@ -87,23 +91,39 @@ impl MediaProvider for LiveKitProvider {
         let now = now_secs();
         // LiveKit access tokens are HS256 JWTs. The claims are camelCase;
         // `video` carries the room grants the media server enforces.
+        // `canPublishSources` restricts which track sources the member may
+        // publish, so the Video permission is enforced by the media server
+        // itself (NFR-2): without it a hand-crafted client cannot send
+        // camera video even with a valid token.
+        let mut video = serde_json::json!({
+            "room": grant.room,
+            "roomJoin": true,
+            "canPublish": grant.can_publish,
+            "canSubscribe": true,
+            "canPublishData": true,
+        });
+        if grant.can_publish {
+            let mut sources = vec![TRACK_SOURCE_MICROPHONE];
+            if grant.can_publish_video {
+                sources.push(TRACK_SOURCE_CAMERA);
+            }
+            video["canPublishSources"] = serde_json::json!(sources);
+        }
         let claims = serde_json::json!({
             "exp": now + TOKEN_TTL_SECS,
             "iss": self.api_key,
             "nbf": now,
             "sub": grant.identity,
             "name": grant.display_name,
-            "video": {
-                "room": grant.room,
-                "roomJoin": true,
-                "canPublish": grant.can_publish,
-                "canSubscribe": true,
-                "canPublishData": true,
-            },
+            "video": video,
         });
         sign_hs256(&self.api_secret, &claims)
     }
 }
+
+/// LiveKit `TrackSource` values used in `canPublishSources` grants.
+const TRACK_SOURCE_CAMERA: i32 = 1;
+const TRACK_SOURCE_MICROPHONE: i32 = 2;
 
 /// How long an access token stays valid.
 const TOKEN_TTL_SECS: i64 = 60 * 60 * 6;
@@ -147,6 +167,7 @@ mod tests {
             display_name: "Alice".into(),
             room: "room-1".into(),
             can_publish: true,
+            can_publish_video: true,
         };
         let token = provider.access_token(&grant);
 
@@ -177,6 +198,11 @@ mod tests {
         assert_eq!(claims["video"]["roomJoin"], true);
         assert_eq!(claims["video"]["canPublish"], true);
         assert_eq!(claims["video"]["canSubscribe"], true);
+        // A member with Speak and Video may publish microphone and camera.
+        assert_eq!(
+            claims["video"]["canPublishSources"],
+            serde_json::json!([2, 1])
+        );
         assert!(claims["exp"].as_i64().unwrap() > claims["nbf"].as_i64().unwrap());
 
         // The signature verifies with the same secret.
@@ -202,6 +228,7 @@ mod tests {
             display_name: "Bob".into(),
             room: "room-1".into(),
             can_publish: false,
+            can_publish_video: false,
         };
         let token = provider.access_token(&grant);
         let claims: serde_json::Value = serde_json::from_slice(
@@ -212,5 +239,28 @@ mod tests {
         .unwrap();
         assert_eq!(claims["video"]["canPublish"], false);
         assert_eq!(claims["video"]["canSubscribe"], true);
+    }
+
+    #[test]
+    fn token_without_video_permission_cannot_publish_camera() {
+        let provider = LiveKitProvider::new("ws://localhost:7880", "devkey", "secret");
+        let grant = ParticipantGrant {
+            identity: "user-3".into(),
+            display_name: "Carol".into(),
+            room: "room-1".into(),
+            can_publish: true,
+            can_publish_video: false,
+        };
+        let token = provider.access_token(&grant);
+        let claims: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        // The media server only allows the microphone source, so a
+        // hand-crafted client cannot publish camera video (NFR-2).
+        assert_eq!(claims["video"]["canPublish"], true);
+        assert_eq!(claims["video"]["canPublishSources"], serde_json::json!([2]));
     }
 }

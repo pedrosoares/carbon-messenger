@@ -298,8 +298,8 @@ impl Permissions {
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
     /// The permissions every member gets through the server's `@everyone`
-    /// role: enough to use a text server and drop into voice, nothing that
-    /// manages it.
+    /// role: enough to use a text server, drop into voice and share webcam
+    /// video, nothing that manages it.
     pub const DEFAULT: Self = Self(
         Self::VIEW_SERVER.bits()
             | Self::VIEW_CHANNEL.bits()
@@ -307,7 +307,8 @@ impl Permissions {
             | Self::CREATE_CHANNEL.bits()
             | Self::CREATE_INVITE.bits()
             | Self::CONNECT.bits()
-            | Self::SPEAK.bits(),
+            | Self::SPEAK.bits()
+            | Self::VIDEO.bits(),
     );
 
     /// The raw bitset.
@@ -1024,6 +1025,12 @@ pub struct VoiceTokenResponse {
     /// microphone when this is false: the media server would reject the
     /// publish and fail the whole connection.
     pub can_publish: bool,
+    /// Whether the token allows publishing webcam video. The server sets
+    /// this from the member's Video permission (ticket #9); it is only true
+    /// when [`can_publish`](Self::can_publish) is also true. The client must
+    /// not publish the camera when this is false: the media server would
+    /// reject the publish.
+    pub can_publish_video: bool,
 }
 
 /// The body for creating an incoming webhook.

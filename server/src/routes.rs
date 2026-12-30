@@ -751,16 +751,26 @@ async fn voice_token(
         can_publish
     };
 
+    // Webcam video (ticket #9): publishing video needs the Video permission
+    // on top of being allowed to publish at all. The token's
+    // `canPublishSources` grant then lets the media server enforce it.
+    let can_publish_video = can_publish
+        && permissions::check(&state, user.id, Action::Video, server_id, Some(channel_id))
+            .await
+            .is_ok();
+
     let token = state.voice.access_token(&ParticipantGrant {
         identity: user.id.to_string(),
         display_name: user.username.clone(),
         room: channel_id.to_string(),
         can_publish,
+        can_publish_video,
     });
     Ok(Json(VoiceTokenResponse {
         url: state.voice.url().to_string(),
         token,
         can_publish,
+        can_publish_video,
     }))
 }
 

@@ -23,6 +23,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 livekit = "0.15"
+# Webcam capture (ticket #9): cross-platform camera access (V4L2 on Linux,
+# Media Foundation on Windows) so the voice panel can publish video. The
+# `decoding` feature adds MJPEG decoding, which many webcams use natively.
+nokhwa = { version = "0.10", default-features = false, features = ["input-native", "decoding"] }
 # File attachments (ticket #21): a native file picker for the attach button and
 # an image decoder so image attachments can be previewed inline.
 rfd = "0.15"
