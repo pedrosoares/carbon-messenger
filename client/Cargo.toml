@@ -30,6 +30,9 @@ webrtc-sys = "0.4.2"
 # an image decoder so image attachments can be previewed inline.
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Manual receive-audio mixing so each remote participant can have their own
+# volume (livekit 0.15 has no per-track receive volume). cpal plays the mixed
+# output; the platform ADM playout is disabled while mixing is active.
 cpal = "0.18.2"
 global-hotkey = "0.11.0"
 # Activities (ticket #17): a sandboxed webview for embedded games and apps.
