@@ -23,6 +23,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 livekit = "0.15"
+# Webcam capture (ticket #9): cross-platform camera access (V4L2 on Linux,
+# Media Foundation on Windows) so the voice panel can publish video. The
+# `decoding` feature adds MJPEG decoding, which many webcams use natively.
+nokhwa = { version = "0.10", default-features = false, features = ["input-native", "decoding"] }
 # Client-side microphone noise suppression (ticket #25): the WebRTC audio
 # processing module, already built as a transitive dependency of livekit.
 webrtc-sys = "0.4.2"
@@ -49,7 +53,9 @@ tao = { version = "0.34", features = ["x11"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
-# Screen sharing (ticket #28): X11 screen and window capture on Linux.
+# Screen sharing (ticket #28): X11 screen and window capture on Linux. Game
+# streaming (ticket #29) lists and captures X11 windows too, in pure Rust.
+# X11 windows include XWayland windows on a Wayland desktop.
 x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
 # Screen sharing on Wayland (ticket #28): the desktop's ScreenCast portal
 # picks the screen or window, and PipeWire delivers its frames. `ashpd` uses

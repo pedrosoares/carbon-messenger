@@ -89,6 +89,31 @@ pub struct ForumPost {
     /// The time of the newest reply, or the post's creation time when it has
     /// none (ticket #59). The "Latest activity" order uses it.
     pub last_activity_at: i64,
+    /// The forum tags picked for this post (ticket #60), by name order.
+    #[serde(default)]
+    pub tags: Vec<ForumTag>,
+}
+
+/// A tag a forum channel's managers define, which members put on posts
+/// (ticket #60). Useful for bug reports and feedback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumTag {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub name: String,
+}
+
+/// Adding a tag to a forum channel. Needs Manage Channels.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateForumTagRequest {
+    /// 1-30 characters, unique within the channel.
+    pub name: String,
+}
+
+/// The tags of a forum channel, by name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForumTagsResponse {
+    pub tags: Vec<ForumTag>,
 }
 
 /// How a forum channel's post list is ordered (ticket #59).
@@ -117,6 +142,10 @@ pub struct CreateForumPostRequest {
     pub title: String,
     /// 1-2000 characters.
     pub content: String,
+    /// The channel's tags to put on the post (ticket #60). Only used when a
+    /// post is created; replies leave it empty.
+    #[serde(default)]
+    pub tag_ids: Vec<Uuid>,
 }
 
 /// The posts of a forum channel.
@@ -300,7 +329,7 @@ impl Permissions {
     pub const PRIORITY_SPEAKER: Self = Self(1u64 << 12);
     /// Turn on the camera (video; enforced by a later ticket).
     pub const VIDEO: Self = Self(1u64 << 13);
-    /// Share a screen or game (streaming; enforced by a later ticket).
+    /// Share a screen or game into a voice channel (streaming, ticket #29).
     pub const STREAM: Self = Self(1u64 << 14);
     /// Create, edit and cancel the server's scheduled events.
     pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
@@ -316,12 +345,15 @@ impl Permissions {
     /// Manage a stage channel: invite speakers, move them back to the
     /// audience, and start or end the stage with a topic (ticket #11).
     pub const MANAGE_STAGE: Self = Self(1u64 << 20);
+    /// Manage a forum channel's tags: add and delete them (ticket #60). Not
+    /// part of [`Permissions::DEFAULT`]; the server owner always holds it.
+    pub const MANAGE_CHANNELS: Self = Self(1u64 << 21);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
     /// The permissions every member gets through the server's `@everyone`
-    /// role: enough to use a text server and drop into voice, nothing that
-    /// manages it.
+    /// role: enough to use a text server, drop into voice and share webcam
+    /// video, nothing that manages it.
     pub const DEFAULT: Self = Self(
         Self::VIEW_SERVER.bits()
             | Self::VIEW_CHANNEL.bits()
@@ -329,7 +361,8 @@ impl Permissions {
             | Self::CREATE_CHANNEL.bits()
             | Self::CREATE_INVITE.bits()
             | Self::CONNECT.bits()
-            | Self::SPEAK.bits(),
+            | Self::SPEAK.bits()
+            | Self::VIDEO.bits(),
     );
 
     /// The raw bitset.
@@ -392,6 +425,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
     (Permissions::VIEW_AUDIT_LOG, "View Audit Log"),
     (Permissions::MANAGE_STAGE, "Manage Stage"),
+    (Permissions::MANAGE_CHANNELS, "Manage Channels"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -541,6 +575,16 @@ pub enum SearchPlace {
         server_name: String,
         channel_id: Uuid,
         channel_name: String,
+    },
+    /// A post in a forum channel (ticket #62), found by its title, its text
+    /// or one of its replies. Clicking opens the post.
+    Post {
+        server_id: Uuid,
+        server_name: String,
+        channel_id: Uuid,
+        channel_name: String,
+        post_id: Uuid,
+        post_title: String,
     },
     /// A message in a DM/group conversation.
     Dm {
@@ -1046,8 +1090,15 @@ pub struct VoiceTokenResponse {
     /// microphone when this is false: the media server would reject the
     /// publish and fail the whole connection.
     pub can_publish: bool,
+    /// Whether the token allows publishing webcam video. The server sets
+    /// this from the member's Video permission (ticket #9); it is only true
+    /// when [`can_publish`](Self::can_publish) is also true. The client must
+    /// not publish the camera when this is false: the media server would
+    /// reject the publish.
+    pub can_publish_video: bool,
     /// Whether the token allows sharing a screen, window or game. The server
-    /// sets this from the member's Stream permission (ticket #28). Missing in
+    /// sets this from the member's Stream permission and, in a stage channel,
+    /// from whether they are a speaker (tickets #28, #29). Missing in
     /// responses from older servers, which means no share.
     #[serde(default)]
     pub can_stream: bool,
