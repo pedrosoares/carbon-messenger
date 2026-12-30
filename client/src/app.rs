@@ -5655,6 +5655,9 @@ impl App {
             .exact_size(left_w)
             .resizable(false)
             .show(ui, |ui| {
+                // The list's fixed inner width, read once: every row fits its
+                // name and buttons inside it.
+                let list_width = ui.available_width();
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     if ui.add(Button::filled("New role").full_width()).clicked() {
@@ -5674,13 +5677,27 @@ impl App {
                         let is_selected = selected == Some(role.id);
                         let editable = manageable(role);
 
+                        // An arrow is enabled only if the server would accept
+                        // the step: the role and its neighbour are not
+                        // @everyone, and a manager may not move a role up
+                        // onto a role they cannot manage.
+                        let can_up = editable
+                            && !role.managed
+                            && index > 0
+                            && !ordered[index - 1].managed
+                            && manageable(&ordered[index - 1]);
+                        let can_down = editable
+                            && !role.managed
+                            && ordered.get(index + 1).is_some_and(|next| !next.managed);
+
                         let response = role_row(
                             ui,
+                            list_width,
                             role,
                             is_selected,
                             editable,
-                            index > 0,
-                            index + 1 < ordered.len(),
+                            can_up,
+                            can_down,
                         );
                         if response.edit && editable {
                             action = Some(RoleAction::Edit(role.id));
@@ -5959,8 +5976,8 @@ impl App {
             RoleAction::AskDelete(role_id) => {
                 self.confirm_delete_role = Some(role_id);
             }
-            RoleAction::MoveUp(role_id) => self.move_role(server, role_id, 1),
-            RoleAction::MoveDown(role_id) => self.move_role(server, role_id, -1),
+            RoleAction::MoveUp(role_id) => self.move_role(server, role_id, true),
+            RoleAction::MoveDown(role_id) => self.move_role(server, role_id, false),
             RoleAction::Assign {
                 user_id,
                 role_id,
@@ -5991,37 +6008,14 @@ impl App {
         }
     }
 
-    /// Swap a role's position with its neighbour, which is how reordering is
-    /// expressed over the API (there is no bulk reorder endpoint).
-    fn move_role(&mut self, server: &Server, role_id: Uuid, direction: i64) {
-        let ordered = sort_roles(self.roles.clone());
-        let Some(index) = ordered.iter().position(|r| r.id == role_id) else {
-            return;
-        };
-        let target = index as i64 + direction;
-        if target < 0 || target >= ordered.len() as i64 {
-            return;
-        }
-        let Some(neighbour) = ordered.get(target as usize).cloned() else {
-            return;
-        };
-        let Some(role) = ordered.get(index).cloned() else {
-            return;
-        };
-        // Exchange the two positions.
-        self.net.send(Command::UpdateRole {
+    /// Move a role one step up or down the list. The server swaps it with its
+    /// neighbour in one request, so the order is never half changed; the arrows
+    /// are disabled where that would not be allowed.
+    fn move_role(&mut self, server: &Server, role_id: Uuid, up: bool) {
+        self.net.send(Command::MoveRole {
             server_id: server.id,
-            role_id: role.id,
-            name: role.name.clone(),
-            permissions: role.permissions.bits(),
-            position: neighbour.position,
-        });
-        self.net.send(Command::UpdateRole {
-            server_id: server.id,
-            role_id: neighbour.id,
-            name: neighbour.name.clone(),
-            permissions: neighbour.permissions.bits(),
-            position: role.position,
+            role_id,
+            up,
         });
     }
 
@@ -8128,6 +8122,7 @@ struct RoleRowResponse {
 /// their buttons disabled.
 fn role_row(
     ui: &mut Ui,
+    list_width: f32,
     role: &Role,
     selected: bool,
     editable: bool,
@@ -8152,10 +8147,12 @@ fn role_row(
         .inner_margin(egui::Margin::symmetric(6, 4));
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
-            // Reserve the button strip first so a long role name truncates
-            // instead of pushing the buttons out of the panel.
+            // The name gets the list's width minus the frame's horizontal
+            // margins (6 px each side) and the button strip, derived from the
+            // fixed list width rather than this row's available width, so a
+            // long name truncates and the buttons stay inside the panel.
             let strip = 104.0_f32;
-            let name_width = (ui.available_width() - strip).max(40.0);
+            let name_width = (list_width - 12.0 - strip).max(40.0);
 
             let name = if role.managed {
                 format!("@{}", role.name.trim_start_matches('@'))
@@ -8175,23 +8172,21 @@ fn role_row(
             if label.clicked() && editable {
                 out.edit = true;
             }
-            // Pad out to the reserved width so the buttons start at the same
-            // x on every row, whatever the name length.
-            ui.add_space((name_width - label.rect.width()).max(0.0));
-
             // The icon set has no up/down arrows, so reorder uses text.
-            let up = ui.add_sized(
-                Vec2::new(24.0, 20.0),
-                egui::Button::new(RichText::new("\u{25B2}").size(10.0)),
+            let up = ui.add_enabled(
+                can_up,
+                egui::Button::new(RichText::new("\u{25B2}").size(10.0))
+                    .min_size(Vec2::new(24.0, 20.0)),
             );
-            if up.on_hover_text("Move this role up").clicked() && editable && can_up {
+            if up.on_hover_text("Move this role up").clicked() && can_up {
                 out.up = true;
             }
-            let down = ui.add_sized(
-                Vec2::new(24.0, 20.0),
-                egui::Button::new(RichText::new("\u{25BC}").size(10.0)),
+            let down = ui.add_enabled(
+                can_down,
+                egui::Button::new(RichText::new("\u{25BC}").size(10.0))
+                    .min_size(Vec2::new(24.0, 20.0)),
             );
-            if down.on_hover_text("Move this role down").clicked() && editable && can_down {
+            if down.on_hover_text("Move this role down").clicked() && can_down {
                 out.down = true;
             }
             let delete = ui
@@ -8212,12 +8207,14 @@ fn role_row(
     out
 }
 
-/// Order roles the way the list is shown: highest position first, ties broken
-/// by name so the order is stable.
+/// Order roles the way the list is shown: the managed `@everyone` role last,
+/// the others highest position first, ties broken by name so the order is
+/// stable. The server orders its reorder the same way.
 fn sort_roles(mut roles: Vec<Role>) -> Vec<Role> {
     roles.sort_by(|a, b| {
-        b.position
-            .cmp(&a.position)
+        a.managed
+            .cmp(&b.managed)
+            .then_with(|| b.position.cmp(&a.position))
             .then_with(|| a.name.cmp(&b.name))
     });
     roles
