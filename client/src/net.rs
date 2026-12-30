@@ -564,6 +564,8 @@ pub enum Event {
         width: u32,
         height: u32,
     },
+    /// An attachment's preview download failed, so it can be requested again.
+    AttachmentImageFailed(Uuid),
     /// An attachment was downloaded and saved to disk (ticket #21).
     AttachmentDownloaded(String),
     /// The Activities registered on the server (ticket #17).
@@ -1003,13 +1005,20 @@ async fn handle_command(
             let Some(token) = state.token.clone() else {
                 return;
             };
-            if let Some((rgba, width, height)) = fetch_attachment_image(state, id, &token).await {
-                send(Event::AttachmentImage {
+            match fetch_attachment_image(state, id, &token).await {
+                Ok(Some((rgba, width, height))) => send(Event::AttachmentImage {
                     id,
                     rgba,
                     width,
                     height,
-                });
+                }),
+                // Not an image we can show: the file keeps only its download chip.
+                Ok(None) => {}
+                // The download failed: let a later message list load retry it.
+                Err(e) => {
+                    tracing::debug!("attachment preview {id} failed: {e}");
+                    send(Event::AttachmentImageFailed(id));
+                }
             }
         }
         Command::DownloadAttachment { id, filename, path } => {
@@ -2702,7 +2711,6 @@ fn guess_content_type(path: &std::path::Path) -> &'static str {
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
         Some("txt") => "text/plain",
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
@@ -2750,26 +2758,41 @@ async fn upload_attachment_file(
 }
 
 /// Download an attachment's bytes and decode them to RGBA for an inline image
-/// preview. Returns `None` if the download fails or the bytes are not a
-/// decodable image.
+/// preview. `Err` means the download failed (worth retrying later); `Ok(None)`
+/// means the bytes are not an image we can decode (never worth retrying).
 async fn fetch_attachment_image(
     state: &State,
     id: Uuid,
     token: &str,
-) -> Option<(Vec<u8>, u32, u32)> {
+) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
     let url = format!(
         "{}/api/attachments/{id}",
         state.base_url.trim_end_matches('/')
     );
-    let resp = state.http.get(&url).bearer_auth(token).send().await.ok()?;
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(net_err)?;
     if !resp.status().is_success() {
-        return None;
+        return Err(api_error(resp).await);
     }
-    let bytes = resp.bytes().await.ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let rgba = img.to_rgba8();
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    // Decoding is CPU-bound, so keep it off the async worker threads.
+    let decoded = tokio::task::spawn_blocking(move || {
+        image::load_from_memory(&bytes)
+            .ok()
+            .map(|img| img.to_rgba8())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(rgba) = decoded else {
+        return Ok(None);
+    };
     let (width, height) = rgba.dimensions();
-    Some((rgba.into_raw(), width, height))
+    Ok(Some((rgba.into_raw(), width, height)))
 }
 
 /// Download an attachment's bytes and write them to `path`. Returns the server

@@ -396,6 +396,10 @@ pub struct App {
     /// Decoded image previews, keyed by attachment id, so an image attachment
     /// can be shown inline without re-downloading on every frame.
     attachment_images: std::collections::HashMap<Uuid, egui::ColorImage>,
+    /// Attachments whose preview has been requested, so each is fetched once.
+    attachment_requested: std::collections::HashSet<Uuid>,
+    /// Uploaded textures for the decoded previews, created once per image.
+    attachment_textures: std::collections::HashMap<Uuid, egui::TextureHandle>,
 
     // message search (ticket #6)
     /// The text in the search box.
@@ -668,6 +672,8 @@ impl App {
             dm_input: String::new(),
             pending_attachments: Vec::new(),
             attachment_images: std::collections::HashMap::new(),
+            attachment_requested: std::collections::HashSet::new(),
+            attachment_textures: std::collections::HashMap::new(),
             search_query: String::new(),
             search_results: Vec::new(),
             search_ran: false,
@@ -999,8 +1005,7 @@ impl App {
                 }
                 self.pending_attachments.push(attachment.clone());
                 if self.is_image(&attachment) {
-                    self.net
-                        .send(Command::FetchAttachmentImage { id: attachment.id });
+                    self.request_preview(attachment.id);
                 }
             }
             // An attachment's image was decoded: cache it for the preview.
@@ -1015,6 +1020,11 @@ impl App {
                     &rgba,
                 );
                 self.attachment_images.insert(id, image);
+            }
+            // A preview download failed: forget the request so that the next
+            // message list load can try it again.
+            Event::AttachmentImageFailed(id) => {
+                self.attachment_requested.remove(&id);
             }
             // An attachment was saved to disk: confirm it.
             Event::AttachmentDownloaded(filename) => {
@@ -1041,6 +1051,8 @@ impl App {
                 } else {
                     self.append_messages(messages);
                 }
+                // Older pages bring images too: fetch their previews.
+                self.request_missing_previews();
             }
             Event::SearchResults(results) => {
                 self.search_results = results;
@@ -1107,6 +1119,7 @@ impl App {
                 self.message_rects.clear();
                 self.scroll_to_message = Some(target);
                 self.scroll_pending = true;
+                self.request_missing_previews();
             }
             Event::Live(event) => self.handle_live(event),
             Event::Commands { channel_id, result } => {
@@ -2059,19 +2072,45 @@ impl App {
         attachment.content_type.starts_with("image/")
     }
 
-    /// Ask the background task to download and decode any image attachment
-    /// that is not yet cached, so the message list can show a preview.
+    /// Ask the background task to download and decode an image attachment's
+    /// preview, once. Later calls for the same attachment send nothing, so
+    /// previews are never re-downloaded when messages are appended or reloaded.
+    fn request_preview(&mut self, id: Uuid) {
+        if self.attachment_requested.insert(id) {
+            self.net.send(Command::FetchAttachmentImage { id });
+        }
+    }
+
+    /// Request the previews of every image attachment in the message list that
+    /// has not been requested yet (history, older pages, live messages).
     fn request_missing_previews(&mut self) {
         let missing: Vec<Uuid> = self
             .messages
             .iter()
             .flat_map(|m| m.attachments.iter())
-            .filter(|a| self.is_image(a) && !self.attachment_images.contains_key(&a.id))
+            .filter(|a| self.is_image(a))
             .map(|a| a.id)
             .collect();
         for id in missing {
-            self.net.send(Command::FetchAttachmentImage { id });
+            self.request_preview(id);
         }
+    }
+
+    /// The uploaded texture for a decoded attachment preview. The texture is
+    /// created the first time it is needed and reused every frame after that.
+    /// `None` until the image has been decoded.
+    fn attachment_texture(&mut self, ctx: &egui::Context, id: Uuid) -> Option<egui::TextureHandle> {
+        if let Some(texture) = self.attachment_textures.get(&id) {
+            return Some(texture.clone());
+        }
+        let image = self.attachment_images.get(&id)?;
+        let texture = ctx.load_texture(
+            format!("attachment-{id}"),
+            image.clone(),
+            egui::TextureOptions::LINEAR,
+        );
+        self.attachment_textures.insert(id, texture.clone());
+        Some(texture)
     }
 
     fn select_channel(&mut self, channel: Channel) {
@@ -4436,13 +4475,8 @@ impl App {
         ui.horizontal(|ui| {
             // Image thumbnail, if we have one decoded.
             if self.is_image(attachment) {
-                if let Some(image) = self.attachment_images.get(&attachment.id) {
-                    let texture = ui.ctx().load_texture_cached(
-                        format!("attachment-{}", attachment.id),
-                        egui::Id::unique(attachment.id),
-                        image.clone(),
-                        egui::TextureOptions::LINEAR,
-                    );
+                let ctx = ui.ctx().clone();
+                if let Some(texture) = self.attachment_texture(&ctx, attachment.id) {
                     ui.add(egui::Image::from_texture(&texture).max_size(egui::vec2(32.0, 32.0)));
                 }
             }
@@ -4467,13 +4501,8 @@ impl App {
             ui.add_space(4.0);
             // Image preview, when it is an image and we have it decoded.
             if self.is_image(attachment) {
-                if let Some(image) = self.attachment_images.get(&attachment.id) {
-                    let texture = ui.ctx().load_texture_cached(
-                        format!("attachment-{}", attachment.id),
-                        egui::Id::unique(attachment.id),
-                        image.clone(),
-                        egui::TextureOptions::LINEAR,
-                    );
+                let ctx = ui.ctx().clone();
+                if let Some(texture) = self.attachment_texture(&ctx, attachment.id) {
                     ui.add(egui::Image::from_texture(&texture).max_size(egui::vec2(240.0, 180.0)));
                 }
             }
