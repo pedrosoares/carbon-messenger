@@ -1,0 +1,403 @@
+//! The look of the main chat screen (ticket #66): glossy light blue panels
+//! with compact controls.
+//!
+//! The widgets are the ones of `carbonis-ui`; [`Glass`] is only a theme for
+//! them. It takes everything from the app's Material theme and overrides the
+//! sizes, radii and fills that make the chat screen. The dialogs and the other
+//! central views keep the Material theme.
+
+use std::sync::Arc;
+
+use carbonis_ui::theme::{
+    ButtonStyle, CardStyle, IconButtonStyle, Interaction, ListRowStyle, ListSectionStyle,
+    SliderStyle, TextFieldStyle, Theme, Tokens,
+};
+use carbonis_ui::{with_theme, ButtonVariant, Material};
+use egui::epaint::{Mesh, RectShape};
+use egui::{
+    Align2, Color32, CornerRadius, FontFamily, Frame, Margin, Rect, RichText, Sense, Shadow, Shape,
+    Stroke, StrokeKind, TextStyle, Ui, Vec2,
+};
+
+use crate::app::{BRAND, BRAND_ON, GLASS_COLORS};
+
+/// The window behind the panels, from top to bottom.
+const BACKDROP_TOP: Color32 = Color32::from_rgb(0x5E, 0x9C, 0xEA);
+const BACKDROP_BOTTOM: Color32 = Color32::from_rgb(0xBC, 0xDA, 0xFA);
+/// The glass of a panel, from top to bottom.
+const PANEL_TOP: Color32 = Color32::from_rgb(0xE4, 0xF0, 0xFF);
+const PANEL_BOTTOM: Color32 = Color32::from_rgb(0xF6, 0xFA, 0xFF);
+/// The bright edge of glass.
+const EDGE: Color32 = Color32::from_rgb(0xFA, 0xFD, 0xFF);
+/// The line around controls.
+const CONTROL_LINE: Color32 = Color32::from_rgb(0x9C, 0xBE, 0xE8);
+/// Behind the selected channel or conversation.
+const SELECTED: Color32 = Color32::from_rgb(0xA9, 0xCB, 0xF5);
+/// The shine over the upper half of a glossy control.
+const SHINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 46);
+
+const PANEL_RADIUS: u8 = 10;
+
+/// Avatar colours, picked by name so a person always has the same one. All are
+/// dark enough for white initials.
+const AVATARS: [Color32; 6] = [
+    Color32::from_rgb(0xC9, 0x3A, 0x6E),
+    Color32::from_rgb(0x3F, 0x85, 0x1C),
+    Color32::from_rgb(0xAD, 0x61, 0x06),
+    Color32::from_rgb(0x7B, 0x4F, 0xC4),
+    Color32::from_rgb(0x0B, 0x7F, 0x8C),
+    Color32::from_rgb(0xB8, 0x46, 0x2E),
+];
+
+/// Which part of the chat screen a [`Glass`] theme is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// The sidebars, the message header and the message list.
+    Panel,
+    /// A row of the sidebar that is open.
+    SelectedRow,
+    /// The server buttons.
+    Rail,
+    /// Small buttons next to a message, a member or a voice participant.
+    Mini,
+    /// The box around the message field.
+    Composer,
+}
+
+struct Glass {
+    base: Material,
+    tokens: Tokens,
+    part: Part,
+}
+
+impl Glass {
+    fn theme(part: Part) -> Arc<dyn Theme> {
+        let base = Material::new(false).with_colors(GLASS_COLORS);
+        let mut tokens = *base.tokens();
+        tokens.body_size = 15.0;
+        tokens.spacing = 6.0;
+        tokens.card_radius = 8;
+        tokens.control_radius = 6;
+        tokens.touch_target = 32.0;
+        match part {
+            Part::Mini => {
+                tokens.label_size = 12.0;
+                tokens.touch_target = 24.0;
+            }
+            Part::Rail => tokens.touch_target = 46.0,
+            // A text field always has a label line above it. The composer's
+            // label is empty, so its line is made as low as possible to keep
+            // the field level with the buttons beside it.
+            Part::Composer => tokens.caption_size = 1.0,
+            Part::Panel | Part::SelectedRow => {}
+        }
+        Arc::new(Self { base, tokens, part })
+    }
+
+    /// The compact shape and the line of a button, over its Material colours.
+    fn shape(&self, variant: ButtonVariant, line: Color32, style: ButtonStyle) -> ButtonStyle {
+        let (radius, padding_x) = match self.part {
+            Part::Rail => (0.5 * self.tokens.touch_target, 4.0),
+            Part::Mini => (5.0, 8.0),
+            _ => (6.0, 14.0),
+        };
+        ButtonStyle {
+            stroke: match variant {
+                ButtonVariant::Filled | ButtonVariant::Tonal => Stroke::new(1.0, line),
+                ButtonVariant::Outlined | ButtonVariant::Text => style.stroke,
+            },
+            radius,
+            height: self.tokens.touch_target,
+            padding_x,
+            ..style
+        }
+    }
+}
+
+impl Theme for Glass {
+    fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+
+    fn font(&self, style: &TextStyle) -> FontFamily {
+        self.base.font(style)
+    }
+
+    fn button(&self, variant: ButtonVariant, state: Interaction) -> ButtonStyle {
+        let line = if variant == ButtonVariant::Filled {
+            Color32::from_rgb(0x2B, 0x62, 0xB4)
+        } else {
+            CONTROL_LINE
+        };
+        self.shape(variant, line, self.base.button(variant, state))
+    }
+
+    fn destructive_button(&self, variant: ButtonVariant, state: Interaction) -> ButtonStyle {
+        let style = self.base.destructive_button(variant, state);
+        self.shape(variant, GLASS_COLORS.error, style)
+    }
+
+    fn icon_button(&self, state: Interaction) -> IconButtonStyle {
+        let style = self.base.icon_button(state);
+        IconButtonStyle {
+            // On the backdrop, an icon alone would be hard to see.
+            fill: if self.part == Part::Rail {
+                SHINE.blend(style.fill)
+            } else {
+                style.fill
+            },
+            size: self.tokens.touch_target,
+            icon_size: if self.part == Part::Mini { 17.0 } else { 20.0 },
+            ..style
+        }
+    }
+
+    fn card(&self) -> CardStyle {
+        CardStyle {
+            fill: Color32::from_rgb(0xD0, 0xE3, 0xFB),
+            stroke: Stroke::new(1.0, EDGE),
+            shadow: Shadow {
+                offset: [0, 1],
+                blur: 4,
+                spread: 0,
+                color: Color32::from_rgba_unmultiplied_const(0x2B, 0x62, 0xB4, 60),
+            },
+            radius: self.tokens.card_radius,
+            padding: 10,
+        }
+    }
+
+    fn text_field(&self, state: Interaction, error: bool) -> TextFieldStyle {
+        let style = self.base.text_field(state, error);
+        TextFieldStyle {
+            // The composer's box is the frame of its field.
+            stroke: if self.part == Part::Composer && !state.focused {
+                Stroke::new(1.0, Color32::TRANSPARENT)
+            } else {
+                Stroke::new(1.0, style.stroke.color)
+            },
+            padding: Vec2::new(10.0, 6.0),
+            height: 36.0,
+            ..style
+        }
+    }
+
+    fn slider(&self, state: Interaction) -> SliderStyle {
+        self.base.slider(state)
+    }
+
+    fn list_row(&self, state: Interaction) -> ListRowStyle {
+        ListRowStyle {
+            height_one_line: 30.0,
+            height_two_lines: 44.0,
+            padding_x: 10.0,
+            padding_y: 4.0,
+            gap: 8.0,
+            ..self.base.list_row(state)
+        }
+    }
+
+    fn list_section(&self) -> ListSectionStyle {
+        ListSectionStyle {
+            fill: if self.part == Part::SelectedRow {
+                SELECTED
+            } else {
+                Color32::TRANSPARENT
+            },
+            radius: 6,
+            gap: 0.0,
+            ..self.base.list_section()
+        }
+    }
+}
+
+/// Add the contents of a sidebar, the message header or the message list.
+pub fn panel<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    with_theme(ui, Glass::theme(Part::Panel), add)
+}
+
+/// Add small buttons that belong to a message, a member or a participant.
+pub fn mini<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    with_theme(ui, Glass::theme(Part::Mini), add)
+}
+
+/// Add a round server button.
+pub fn rail<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    with_theme(ui, Glass::theme(Part::Rail), add)
+}
+
+/// Add one row of the sidebar.
+pub fn row<R>(ui: &mut Ui, selected: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let part = if selected {
+        Part::SelectedRow
+    } else {
+        Part::Panel
+    };
+    with_theme(ui, Glass::theme(part), add)
+}
+
+/// The white box holding the message field and its buttons.
+pub fn composer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    Frame::new()
+        .fill(Color32::WHITE)
+        .stroke(Stroke::new(1.0, CONTROL_LINE))
+        .corner_radius(8.0)
+        .inner_margin(Margin {
+            left: 6,
+            right: 6,
+            top: 3,
+            bottom: 6,
+        })
+        .show(ui, |ui| with_theme(ui, Glass::theme(Part::Composer), add))
+        .inner
+}
+
+/// The frame of a panel, without a fill: [`paint_panel`] paints it.
+pub fn panel_frame() -> Frame {
+    Frame::new()
+        .outer_margin(Margin::same(4))
+        .inner_margin(Margin::same(8))
+}
+
+/// Text that names a person, a channel or a server.
+pub fn name(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text)
+        .text_style(TextStyle::Button)
+        .size(size)
+        .strong()
+}
+
+/// Paint the window behind the panels.
+pub fn paint_backdrop(ui: &Ui) {
+    gradient(ui, ui.max_rect(), 0, BACKDROP_TOP, BACKDROP_BOTTOM);
+}
+
+/// Paint the glass behind the contents of a panel with a [`panel_frame`]. Call
+/// it first in the panel.
+pub fn paint_panel(ui: &Ui) {
+    let rect = ui.max_rect().expand(8.0);
+    gradient(ui, rect, PANEL_RADIUS, PANEL_TOP, PANEL_BOTTOM);
+    ui.painter().rect_stroke(
+        rect,
+        PANEL_RADIUS,
+        Stroke::new(1.0, EDGE),
+        StrokeKind::Inside,
+    );
+}
+
+/// Fill a rounded rectangle with a vertical gradient. The rounded ends are
+/// plain and the part between them is a mesh.
+fn gradient(ui: &Ui, rect: Rect, radius: u8, top: Color32, bottom: Color32) {
+    // The panel's own clip rectangle ends at its contents.
+    let painter = ui.painter().with_clip_rect(rect);
+    let r = f32::from(radius);
+    if r > 0.0 {
+        let caps = [
+            (
+                Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + r)),
+                CornerRadius {
+                    nw: radius,
+                    ne: radius,
+                    sw: 0,
+                    se: 0,
+                },
+                top,
+            ),
+            (
+                Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - r), rect.max),
+                CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: radius,
+                    se: radius,
+                },
+                bottom,
+            ),
+        ];
+        for (cap, corners, color) in caps {
+            painter.add(RectShape::filled(cap, corners, color));
+        }
+    }
+    let middle = rect.shrink2(Vec2::new(0.0, r));
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(middle.left_top(), top);
+    mesh.colored_vertex(middle.right_top(), top);
+    mesh.colored_vertex(middle.right_bottom(), bottom);
+    mesh.colored_vertex(middle.left_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(mesh);
+}
+
+/// Paint a shine over the upper half of a control.
+pub fn shine(ui: &Ui, rect: Rect, radius: f32) {
+    let upper = Rect::from_min_max(
+        rect.min + Vec2::splat(1.0),
+        egui::pos2(rect.right() - 1.0, rect.center().y),
+    );
+    let top = radius.min(upper.height()) as u8;
+    ui.painter().rect_filled(
+        upper,
+        CornerRadius {
+            nw: top,
+            ne: top,
+            sw: 0,
+            se: 0,
+        },
+        SHINE,
+    );
+}
+
+/// A round glossy avatar with initials. The signed-in user's is in the brand
+/// colour.
+pub fn avatar(ui: &mut Ui, name: &str, initials: &str, size: f32, own: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let fill = if own { BRAND } else { avatar_color(name) };
+    let painter = ui.painter();
+    painter.circle_filled(rect.center(), 0.5 * size, fill);
+    painter.add(Shape::ellipse_filled(
+        rect.center() - Vec2::new(0.0, 0.22 * size),
+        Vec2::new(0.36, 0.23) * size,
+        SHINE,
+    ));
+    painter.circle_stroke(rect.center(), 0.5 * size - 0.5, Stroke::new(1.0, EDGE));
+    let mut font = TextStyle::Button.resolve(ui.style());
+    font.size = 0.38 * size;
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initials,
+        font,
+        BRAND_ON,
+    );
+}
+
+fn avatar_color(name: &str) -> Color32 {
+    let sum = name
+        .bytes()
+        .fold(0usize, |sum, b| sum.wrapping_mul(17).wrapping_add(b.into()));
+    AVATARS[sum % AVATARS.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_always_has_the_same_avatar_colour() {
+        assert_eq!(avatar_color("marina"), avatar_color("marina"));
+        assert!(AVATARS.contains(&avatar_color("")));
+    }
+
+    #[test]
+    fn small_buttons_are_as_high_as_their_target() {
+        for part in [Part::Panel, Part::Rail, Part::Mini, Part::Composer] {
+            let theme = Glass::theme(part);
+            let target = theme.tokens().touch_target;
+            let state = Interaction::default();
+            let button = theme.button(ButtonVariant::Tonal, state);
+            let destructive = theme.destructive_button(ButtonVariant::Text, state);
+            assert_eq!((button.height, destructive.height), (target, target));
+        }
+    }
+}
