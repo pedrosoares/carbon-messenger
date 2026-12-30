@@ -17,11 +17,17 @@
 //! The defaults match `livekit-server --dev`, so a local dev server needs no
 //! configuration and no third-party account.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+
+/// A boxed future returned by [`MediaProvider`] methods that call the media
+/// server over the network.
+pub type MediaFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What the server knows about one participant joining a voice room.
 #[derive(Clone, Debug)]
@@ -48,6 +54,16 @@ pub trait MediaProvider: Send + Sync {
 
     /// Issue an access token for one participant joining `grant.room`.
     fn access_token(&self, grant: &ParticipantGrant) -> String;
+
+    /// Change whether `identity`, who is already in `room`, may publish audio.
+    /// The media server enforces it, so a member whose publish right is taken
+    /// away stops being heard even if their client keeps sending (ticket #51).
+    fn set_can_publish<'a>(
+        &'a self,
+        room: &'a str,
+        identity: &'a str,
+        can_publish: bool,
+    ) -> MediaFuture<'a, Result<(), String>>;
 }
 
 /// The self-hosted LiveKit backend.
@@ -55,17 +71,17 @@ pub struct LiveKitProvider {
     url: String,
     api_key: String,
     api_secret: String,
+    http: reqwest::Client,
 }
 
 impl LiveKitProvider {
     /// Build the provider from the environment (see the module docs).
     pub fn from_env() -> Self {
-        Self {
-            url: std::env::var("CARBONIS_VOICE_URL")
-                .unwrap_or_else(|_| "ws://localhost:7880".into()),
-            api_key: std::env::var("LIVEKIT_API_KEY").unwrap_or_else(|_| "devkey".into()),
-            api_secret: std::env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".into()),
-        }
+        Self::new(
+            &std::env::var("CARBONIS_VOICE_URL").unwrap_or_else(|_| "ws://localhost:7880".into()),
+            &std::env::var("LIVEKIT_API_KEY").unwrap_or_else(|_| "devkey".into()),
+            &std::env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".into()),
+        )
     }
 
     /// Build the provider from explicit values (used by tests).
@@ -74,13 +90,75 @@ impl LiveKitProvider {
             url: url.into(),
             api_key: api_key.into(),
             api_secret: api_secret.into(),
+            http: reqwest::Client::new(),
         }
+    }
+
+    /// The HTTP base URL of the server's Twirp API: the same host as the
+    /// WebSocket URL, with `ws` swapped for `http` and `wss` for `https`.
+    fn http_url(&self) -> String {
+        let base = if let Some(rest) = self.url.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = self.url.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            self.url.clone()
+        };
+        base.trim_end_matches('/').to_string()
     }
 }
 
 impl MediaProvider for LiveKitProvider {
     fn url(&self) -> &str {
         &self.url
+    }
+
+    fn set_can_publish<'a>(
+        &'a self,
+        room: &'a str,
+        identity: &'a str,
+        can_publish: bool,
+    ) -> MediaFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            // The RoomService call needs a short-lived admin grant for the room.
+            let now = now_secs();
+            let admin = sign_hs256(
+                &self.api_secret,
+                &serde_json::json!({
+                    "exp": now + 60,
+                    "iss": self.api_key,
+                    "nbf": now,
+                    "sub": "carbonis-server",
+                    "video": { "roomAdmin": true, "room": room },
+                }),
+            );
+            let body = serde_json::json!({
+                "room": room,
+                "identity": identity,
+                "permission": {
+                    "canPublish": can_publish,
+                    "canSubscribe": true,
+                    "canPublishData": true,
+                },
+            });
+            let url = format!(
+                "{}/twirp/livekit.RoomService/UpdateParticipant",
+                self.http_url()
+            );
+            let resp = self
+                .http
+                .post(url)
+                .bearer_auth(admin)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("media server answered {}", resp.status()))
+            }
+        })
     }
 
     fn access_token(&self, grant: &ParticipantGrant) -> String {
@@ -102,6 +180,45 @@ impl MediaProvider for LiveKitProvider {
             },
         });
         sign_hs256(&self.api_secret, &claims)
+    }
+}
+
+/// Stop a member being heard in the voice and stage rooms of `server_id`
+/// (ticket #51). A member already connected keeps the publish grant from the
+/// token they joined with, so when a timeout starts the media server is told
+/// to take it away in every room of the server. A room the member is not in
+/// answers "not found", which is expected and ignored.
+pub async fn silence_timed_out_member(
+    state: &crate::state::AppState,
+    server_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+) {
+    use sqlx::Row;
+
+    let rows = match sqlx::query(
+        "SELECT id FROM channels WHERE server_id = ? AND kind IN ('voice', 'stage')",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("could not list voice rooms to silence a timed-out member: {e}");
+            return;
+        }
+    };
+    for row in rows {
+        let Ok(room) = row.try_get::<String, _>("id") else {
+            continue;
+        };
+        if let Err(e) = state
+            .voice
+            .set_can_publish(&room, &user_id.to_string(), false)
+            .await
+        {
+            tracing::debug!("member {user_id} not silenced in room {room}: {e}");
+        }
     }
 }
 
@@ -192,6 +309,14 @@ mod tests {
         let wrong = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(mac.finalize().into_bytes().as_slice());
         assert_ne!(parts[2], wrong);
+    }
+
+    #[test]
+    fn twirp_base_url_uses_the_same_host_over_http() {
+        let ws = LiveKitProvider::new("ws://localhost:7880/", "devkey", "secret");
+        assert_eq!(ws.http_url(), "http://localhost:7880");
+        let wss = LiveKitProvider::new("wss://media.example.com", "devkey", "secret");
+        assert_eq!(wss.http_url(), "https://media.example.com");
     }
 
     #[test]

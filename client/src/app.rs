@@ -2233,13 +2233,29 @@ impl App {
         }
     }
 
+    /// Tell a timed-out member why they cannot be heard in voice (ticket #51).
+    /// The server refuses their join and silences them; this is the reason.
+    fn ui_voice_timeout_notice(&self, ui: &mut Ui) {
+        if self.my_timeout_until().is_some() {
+            ui.label(
+                RichText::new(
+                    "You are timed out in this server, so others cannot hear you in voice.",
+                )
+                .small()
+                .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+            );
+        }
+    }
+
     /// The panel shown under the voice channel list while connected: who is
     /// in the channel, who is speaking, and the mute/deafen/disconnect
     /// controls.
     fn ui_voice_panel(&mut self, ui: &mut Ui) {
         let state = self.voice.state();
         let Some(channel_id) = state.channel_id else {
-            // Not connected: surface the last join error, if any.
+            // Not connected: say why a join is refused, then surface the last
+            // join error, if any.
+            self.ui_voice_timeout_notice(ui);
             if let Some(err) = state.error {
                 ui.add_space(6.0);
                 ui.label(
@@ -2275,6 +2291,7 @@ impl App {
             };
             ui.label(RichText::new(status).small().weak());
         });
+        self.ui_voice_timeout_notice(ui);
 
         // Participants: the local user first, then everyone else. Speaking
         // participants are highlighted in the brand colour.

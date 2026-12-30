@@ -1932,6 +1932,9 @@ async fn timeout_member(
     .await?;
     tx.commit().await?;
 
+    // A member already in a voice channel stops being heard at once (ticket #51).
+    crate::voice::silence_timed_out_member(&state, server_id, target_id).await;
+
     // Tell everyone the member is muted until `expires_at`.
     let member_ids = permissions::member_ids(&state, server_id).await;
     state
