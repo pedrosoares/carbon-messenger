@@ -1,39 +1,59 @@
-//! The Cloudflare Realtime voice backend, client side (ticket #10).
+//! The Cloudflare Realtime voice backend, client side (tickets #10, #30).
 //!
 //! The server issues the join and holds every Cloudflare credential; this
 //! module only does what a WebRTC client must do itself:
 //!
-//! - it opens one connection to Cloudflare for its own microphone (sendonly)
-//!   and one per other member's microphone (recvonly);
+//! - it opens one connection to Cloudflare per track it publishes (the
+//!   microphone, and while on, the webcam or a screen or game share), each
+//!   sendonly;
+//! - it opens one connection per other member's track it listens to or
+//!   watches (recvonly);
 //! - each connection's SDP offer goes to the server's `/voice/cloudflare`
 //!   routes, which relay it to Cloudflare and return the answer;
 //! - the TURN servers the server handed out are used for ICE, so the client
 //!   never sees the Cloudflare app secret or the TURN API token.
 //!
 //! Remote audio plays through the platform audio device module, which the
-//! voice task keeps alive, the same as for LiveKit.
+//! voice task keeps alive, the same as for LiveKit. Remote video is handed to
+//! the voice task as decodable tracks ([`RemoteVideo`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carbonis_protocol::{
-    CloudflarePublisher, CloudflareSdp, CloudflareSubscribeRequest, IceServer,
+    cloudflare_source, CloudflarePublishRequest, CloudflarePublisher, CloudflareSdp,
+    CloudflareSubscribeRequest, IceServer,
 };
 use livekit::rtc_engine::lk_runtime::LkRuntime;
 use livekit::webrtc::media_stream_track::MediaStreamTrack;
 use livekit::webrtc::peer_connection::{IceGatheringState, OfferOptions, PeerConnection};
+use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use livekit::webrtc::peer_connection_factory::{IceServer as RtcIceServer, RtcConfiguration};
 use livekit::webrtc::rtp_transceiver::{RtpTransceiverDirection, RtpTransceiverInit};
 use livekit::webrtc::session_description::{SdpType, SessionDescription};
+use livekit::webrtc::video_source::native::NativeVideoSource;
+use livekit::webrtc::video_track::RtcVideoTrack;
 use livekit::webrtc::MediaType;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-/// How often the server is asked which microphones are published.
+/// How often the server is asked which tracks are published.
 const SYNC_EVERY: Duration = Duration::from_secs(1);
 /// How long ICE may take to gather candidates before the join fails.
 const ICE_GATHER_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Whether a published track is a screen or game share, which the call panel
+/// shows as a stream (ticket #28, #29).
+pub fn is_share_track(track_name: &str) -> bool {
+    track_name == cloudflare_source::SCREEN_SHARE || track_name == cloudflare_source::GAME_STREAM
+}
+
+/// Whether a published track carries video (a webcam or a share); the others
+/// carry audio.
+fn is_video_track(track_name: &str) -> bool {
+    track_name == cloudflare_source::CAMERA || is_share_track(track_name)
+}
 
 /// What the client needs to reach the server's Cloudflare routes. The bearer
 /// token is the member's Carbonis session token, not a Cloudflare credential.
@@ -60,25 +80,46 @@ pub enum VoiceMedia {
     Cloudflare(CloudflareLink),
 }
 
-/// One connection to another member's microphone.
+/// One connection to another member's published track.
 struct Subscription {
     pc: PeerConnection,
+    /// Who publishes the track, as the server listed it.
+    publisher: CloudflarePublisher,
+    /// The received video, for a camera or share track.
+    video: Option<RtcVideoTrack>,
 }
 
-/// A live Cloudflare call: our microphone upload and the other members'
-/// microphones we listen to.
+/// A remote video track this call receives: another member's camera, or
+/// their screen or game share.
+#[derive(Clone)]
+pub struct RemoteVideo {
+    /// The publisher's identity: their Carbonis user id, as text (the same
+    /// identity the LiveKit backend uses).
+    pub identity: String,
+    /// The publisher's display name.
+    pub name: String,
+    /// The published track's source name (see `cloudflare_source`).
+    pub track_name: String,
+    /// Identifies this track while it is subscribed: its session and name.
+    pub key: String,
+    /// The decodable track.
+    pub track: RtcVideoTrack,
+}
+
+/// A live Cloudflare call: our published tracks and the other members'
+/// tracks we listen to or watch.
 pub struct CloudflareCall {
     http: reqwest::Client,
     link: CloudflareLink,
     runtime: Arc<LkRuntime>,
     rtc_servers: Vec<RtcIceServer>,
-    /// Our microphone upload connection; `None` for a listen-only member.
-    publisher: Option<PeerConnection>,
+    /// Our own connections, one per published track, by source name.
+    publishers: HashMap<String, PeerConnection>,
     /// Our microphone track, kept so mute and push-to-talk can switch it.
     mic: Option<MediaStreamTrack>,
     /// Listening connections, keyed by (Cloudflare session, track name).
     subscriptions: HashMap<(String, String), Subscription>,
-    /// The other members publishing a microphone, as the server last said.
+    /// The tracks other members publish, as the server last said.
     members: Vec<CloudflarePublisher>,
     /// Our own display name, for the participant list.
     display_name: String,
@@ -91,7 +132,7 @@ pub struct CloudflareCall {
 
 impl CloudflareCall {
     /// Join: publish `mic` to Cloudflare (none for a listen-only member) and
-    /// listen to the members who are already publishing.
+    /// listen to the tracks that are already published.
     pub async fn join(
         link: CloudflareLink,
         mic: Option<MediaStreamTrack>,
@@ -113,18 +154,13 @@ impl CloudflareCall {
             })
             .collect();
 
-        let publisher = match &mic {
-            Some(track) => Some(publish(&http, &link, &runtime, &rtc_servers, track).await?),
-            None => None,
-        };
-
         let mut call = Self {
             http,
             link,
             runtime,
             rtc_servers,
-            publisher,
-            mic,
+            publishers: HashMap::new(),
+            mic: mic.clone(),
             subscriptions: HashMap::new(),
             members: Vec::new(),
             display_name,
@@ -132,6 +168,9 @@ impl CloudflareCall {
             last_sync: None,
             _events: events,
         };
+        if let Some(track) = mic {
+            call.publish(cloudflare_source::MICROPHONE, track).await?;
+        }
         call.sync().await?;
         Ok(call)
     }
@@ -154,9 +193,9 @@ impl CloudflareCall {
         self.last_sync.is_none_or(|at| at.elapsed() >= SYNC_EVERY)
     }
 
-    /// Ask the server who publishes a microphone now, listen to new members
-    /// and stop listening to members who left. Returns whether the member
-    /// list changed.
+    /// Ask the server which tracks are published now, listen to new ones and
+    /// stop listening to tracks that went away. Returns whether the list
+    /// changed.
     pub async fn sync(&mut self) -> Result<bool, String> {
         self.last_sync = Some(Instant::now());
         let path = "/publishers";
@@ -207,10 +246,37 @@ impl CloudflareCall {
         Ok(changed)
     }
 
-    /// The other members publishing a microphone, as the server last listed
-    /// them, with their display names.
+    /// The tracks other members publish, as the server last listed them. A
+    /// member publishing several tracks (microphone, camera, share) appears
+    /// once per track.
     pub fn members(&self) -> &[CloudflarePublisher] {
         &self.members
+    }
+
+    /// Whether the member with this identity (their user id, as text)
+    /// publishes a screen or game share.
+    pub fn is_streaming(&self, identity: &str) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.user_id.to_string() == identity && is_share_track(&m.track_name))
+    }
+
+    /// The remote video tracks this call receives: the cameras and shares of
+    /// the other members, as far as they have been negotiated.
+    pub fn remote_videos(&self) -> Vec<RemoteVideo> {
+        self.subscriptions
+            .iter()
+            .filter_map(|((session, track_name), sub)| {
+                let track = sub.video.clone()?;
+                Some(RemoteVideo {
+                    identity: sub.publisher.user_id.to_string(),
+                    name: sub.publisher.display_name.clone(),
+                    track_name: track_name.clone(),
+                    key: format!("{session}/{track_name}"),
+                    track,
+                })
+            })
+            .collect()
     }
 
     /// Our own display name.
@@ -218,12 +284,32 @@ impl CloudflareCall {
         &self.display_name
     }
 
+    /// Publish our webcam or screen frames under `source` (a
+    /// `cloudflare_source` name) on their own connection.
+    pub async fn publish_video(
+        &mut self,
+        source: &str,
+        frames: NativeVideoSource,
+    ) -> Result<(), String> {
+        let track = self.runtime.pc_factory().create_video_track(source, frames);
+        self.publish(source, MediaStreamTrack::from(track)).await
+    }
+
+    /// Stop publishing the track under `source`: close our connection and
+    /// tell the server to close the track.
+    pub async fn unpublish(&mut self, source: &str) -> Result<(), String> {
+        if let Some(pc) = self.publishers.remove(source) {
+            pc.close();
+        }
+        delete(&self.http, &self.link, &format!("/publish/{source}")).await
+    }
+
     /// Leave: close the connections and tell the server.
     pub async fn leave(mut self) {
         for (_, sub) in self.subscriptions.drain() {
             sub.pc.close();
         }
-        if let Some(publisher) = &self.publisher {
+        for (_, publisher) in self.publishers.drain() {
             publisher.close();
         }
         let url = format!(
@@ -243,10 +329,49 @@ impl CloudflareCall {
         }
     }
 
+    /// Publish one track on its own sendonly connection, negotiated with the
+    /// server's relay. A track of the same source replaces the earlier one.
+    async fn publish(&mut self, source: &str, track: MediaStreamTrack) -> Result<(), String> {
+        let pc = new_connection(&self.runtime, &self.rtc_servers)?;
+        pc.add_transceiver(
+            track,
+            RtpTransceiverInit {
+                direction: RtpTransceiverDirection::SendOnly,
+                stream_ids: Vec::new(),
+                send_encodings: Vec::new(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        let offer = negotiate_offer(&pc).await?;
+        let answer: CloudflareSdp = post(
+            &self.http,
+            &self.link,
+            "/publish",
+            &CloudflarePublishRequest {
+                sdp: offer,
+                source: source.to_string(),
+            },
+        )
+        .await?;
+        pc.set_remote_description(parse_answer(&answer.sdp)?)
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(old) = self.publishers.insert(source.to_string(), pc) {
+            old.close();
+        }
+        Ok(())
+    }
+
     async fn subscribe(&self, publisher: &CloudflarePublisher) -> Result<Subscription, String> {
+        let video = is_video_track(&publisher.track_name);
+        let media = if video {
+            MediaType::Video
+        } else {
+            MediaType::Audio
+        };
         let pc = new_connection(&self.runtime, &self.rtc_servers)?;
         pc.add_transceiver_for_media(
-            MediaType::Audio,
+            media,
             RtpTransceiverInit {
                 direction: RtpTransceiverDirection::RecvOnly,
                 stream_ids: Vec::new(),
@@ -269,13 +394,30 @@ impl CloudflareCall {
         pc.set_remote_description(parse_answer(&answer.sdp)?)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Subscription { pc })
+        let video_track = if video {
+            pc.receivers()
+                .iter()
+                .find_map(|receiver| match receiver.track() {
+                    Some(MediaStreamTrack::Video(track)) => Some(track),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        Ok(Subscription {
+            pc,
+            publisher: publisher.clone(),
+            video: video_track,
+        })
     }
 
     /// Apply the deafen flag to every remote audio track, including tracks
-    /// that arrived after the flag was set.
+    /// that arrived after the flag was set. Video is not muted by deafening.
     fn apply_deafen(&self) {
         for sub in self.subscriptions.values() {
+            if sub.video.is_some() {
+                continue;
+            }
             for receiver in sub.pc.receivers() {
                 if let Some(track) = receiver.track() {
                     track.set_enabled(!self.deafened);
@@ -283,33 +425,6 @@ impl CloudflareCall {
             }
         }
     }
-}
-
-/// Publish a microphone track: one sendonly connection, negotiated with the
-/// server's relay.
-async fn publish(
-    http: &reqwest::Client,
-    link: &CloudflareLink,
-    runtime: &LkRuntime,
-    ice_servers: &[RtcIceServer],
-    track: &MediaStreamTrack,
-) -> Result<PeerConnection, String> {
-    let pc = new_connection(runtime, ice_servers)?;
-    pc.add_transceiver(
-        track.clone(),
-        RtpTransceiverInit {
-            direction: RtpTransceiverDirection::SendOnly,
-            stream_ids: Vec::new(),
-            send_encodings: Vec::new(),
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    let offer = negotiate_offer(&pc).await?;
-    let answer: CloudflareSdp = post(http, link, "/publish", &CloudflareSdp { sdp: offer }).await?;
-    pc.set_remote_description(parse_answer(&answer.sdp)?)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(pc)
 }
 
 /// A connection with the given ICE servers, from the shared WebRTC factory
@@ -384,6 +499,27 @@ async fn post<Req: serde::Serialize, T: serde::de::DeserializeOwned>(
         .await
         .map_err(|e| format!("connection to the server failed: {e}"))?;
     decode(resp).await
+}
+
+/// DELETE a Cloudflare-route; a refusal carries the server's message.
+async fn delete(http: &reqwest::Client, link: &CloudflareLink, path: &str) -> Result<(), String> {
+    let url = route_url(link, path);
+    let resp = http
+        .delete(url)
+        .bearer_auth(&link.auth)
+        .send()
+        .await
+        .map_err(|e| format!("connection to the server failed: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let text = resp.text().await.unwrap_or_default();
+    let message = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    Err(message)
 }
 
 /// Decode a route's answer; a refusal carries the server's message.

@@ -27,6 +27,7 @@ use livekit::webrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRot
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution};
 use livekit::webrtc::video_stream::native::NativeVideoStream;
+use livekit::webrtc::video_track::RtcVideoTrack;
 use livekit::PlatformAudio;
 use nokhwa::pixel_format::RgbAFormat;
 use nokhwa::utils::{
@@ -38,7 +39,10 @@ use webrtc_sys::apm::ffi::create_apm;
 
 use crate::screen::{self, CaptureTarget, ScreenCapture, ShareFrame};
 use crate::stream::{self, CaptureHandle, FrameSlot};
-use crate::voice_cloudflare::{CloudflareCall, VoiceMedia};
+use crate::voice_cloudflare::{
+    is_share_track, CloudflareCall, RemoteVideo as CloudflareVideo, VoiceMedia,
+};
+use carbonis_protocol::cloudflare_source;
 
 /// The webcam capture size and frame rate. Small enough to encode and decode
 /// comfortably on a home connection; the media server adapts from here.
@@ -522,7 +526,8 @@ struct CameraHandle {
     /// Set to true to stop the capture thread and close the camera.
     stop: Arc<AtomicBool>,
     /// The published track's SID, used to unpublish when the camera turns off.
-    sid: TrackSid,
+    /// `None` on the Cloudflare backend, which unpublishes by source name.
+    sid: Option<TrackSid>,
 }
 
 /// A live connection to one voice channel.
@@ -571,8 +576,9 @@ struct Session {
 /// One remote participant's subscribed camera track and the task that
 /// decodes its frames.
 struct RemoteVideo {
-    /// The track this entry reads; a new track (republished) gets a new entry.
-    sid: TrackSid,
+    /// The track this entry reads, as its SID (LiveKit) or session and track
+    /// name (Cloudflare); a new track (republished) gets a new entry.
+    sid: String,
     view: VoiceVideo,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -597,13 +603,15 @@ impl Drop for Session {
 /// The local user's running screen share: the published track and the capture
 /// that feeds it. Dropping it stops the capture.
 struct Share {
-    sid: TrackSid,
+    /// `None` on the Cloudflare backend, which unpublishes by source name.
+    sid: Option<TrackSid>,
     _capture: ScreenCapture,
 }
 
 /// A screen share this user publishes: its track, and the capture that feeds it.
 struct OutgoingStream {
-    sid: TrackSid,
+    /// `None` on the Cloudflare backend, which unpublishes by source name.
+    sid: Option<TrackSid>,
     /// Stops the window capture when the stream ends.
     _capture: CaptureHandle,
 }
@@ -920,6 +928,12 @@ async fn run(
                         if refresh_participants(sess, &state) {
                             ctx.request_repaint();
                         }
+                        // Cloudflare has no room events: its cameras and
+                        // shares are looked at on each poll (ticket #30).
+                        if sess.cloudflare.is_some() {
+                            refresh_videos(sess, &state, &ctx);
+                            refresh_shares(sess, &state, &frames, &ctx);
+                        }
                         check_streams(sess, &state).await;
                     }
                     // Push-to-talk: the microphone follows the held key.
@@ -1215,23 +1229,36 @@ async fn start_share(sess: &mut Session, target: CaptureTarget) -> Result<(), St
     if sess.share.is_some() {
         return Err("you are already sharing".into());
     }
-    let Some(room) = sess.room.as_ref() else {
-        return Err("screen sharing is not available on this voice backend".into());
-    };
     let source = NativeVideoSource::new(screen::initial_resolution(&target), true);
     let capture = screen::start(target, source.clone()).await?;
-    let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
-    let publish = TrackPublishOptions {
-        source: TrackSource::Screenshare,
-        ..Default::default()
+    let sid = match (sess.cloudflare.as_mut(), sess.room.as_ref()) {
+        // Cloudflare: the frames go out on their own connection.
+        (Some(call), _) => {
+            call.publish_video(cloudflare_source::SCREEN_SHARE, source)
+                .await
+                .map_err(|e| format!("could not share the screen: {e}"))?;
+            None
+        }
+        (None, Some(room)) => {
+            let track =
+                LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
+            let publish = TrackPublishOptions {
+                source: TrackSource::Screenshare,
+                ..Default::default()
+            };
+            let publication = room
+                .local_participant()
+                .publish_track(LocalTrack::Video(track), publish)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Some(publication.sid())
+        }
+        (None, None) => {
+            return Err("screen sharing is not available on this voice backend".into());
+        }
     };
-    let publication = room
-        .local_participant()
-        .publish_track(LocalTrack::Video(track), publish)
-        .await
-        .map_err(|e| format!("{e}"))?;
     sess.share = Some(Share {
-        sid: publication.sid(),
+        sid,
         _capture: capture,
     });
     Ok(())
@@ -1241,8 +1268,18 @@ async fn start_share(sess: &mut Session, target: CaptureTarget) -> Result<(), St
 /// viewers see it end.
 async fn stop_share(sess: &mut Session) {
     if let Some(share) = sess.share.take() {
-        if let Some(room) = sess.room.as_ref() {
-            let _ = room.local_participant().unpublish_track(&share.sid).await;
+        match (
+            sess.cloudflare.as_mut(),
+            sess.room.as_ref(),
+            share.sid.as_ref(),
+        ) {
+            (Some(call), _, _) => {
+                let _ = call.unpublish(cloudflare_source::SCREEN_SHARE).await;
+            }
+            (None, Some(room), Some(sid)) => {
+                let _ = room.local_participant().unpublish_track(sid).await;
+            }
+            _ => {}
         }
     }
 }
@@ -1260,7 +1297,6 @@ fn refresh_shares(
     let mut shares = Vec::new();
     let mut live: HashMap<String, String> = HashMap::new();
 
-    // No room (the Cloudflare backend) means no screen shares at all.
     let (local, remotes) = match sess.room.as_ref() {
         Some(room) => (Some(room.local_participant()), room.remote_participants()),
         None => (None, HashMap::new()),
@@ -1270,6 +1306,63 @@ fn refresh_shares(
             identity: local.identity().to_string(),
             sharer: local.name(),
             is_self: true,
+        });
+    }
+    // Cloudflare (ticket #30): our own share, and the screen and game tracks
+    // of the other members.
+    if sess.room.is_none() && sess.share.is_some() {
+        let sharer = sess
+            .cloudflare
+            .as_ref()
+            .map(|call| call.display_name().to_string())
+            .unwrap_or_default();
+        shares.push(ScreenShare {
+            identity: String::new(),
+            sharer,
+            is_self: true,
+        });
+    }
+    let cloudflare_shares: Vec<CloudflareVideo> = sess
+        .cloudflare
+        .as_ref()
+        .map(|call| {
+            call.remote_videos()
+                .into_iter()
+                .filter(|video| is_share_track(&video.track_name))
+                .collect()
+        })
+        .unwrap_or_default();
+    for video in cloudflare_shares {
+        // One viewer per sharer, as on LiveKit: a second track of the same
+        // person does not replace the first.
+        if live.contains_key(&video.identity) {
+            continue;
+        }
+        let identity = video.identity.clone();
+        let sid = video.key.clone();
+        let stale = sess
+            .viewers
+            .get(&identity)
+            .is_some_and(|(old, _)| *old != sid);
+        if stale {
+            if let Some((_, handle)) = sess.viewers.remove(&identity) {
+                handle.abort();
+            }
+        }
+        if !sess.viewers.contains_key(&identity) {
+            let handle = spawn_viewer(
+                video.track,
+                identity.clone(),
+                Arc::clone(frames),
+                ctx.clone(),
+            );
+            sess.viewers.insert(identity.clone(), (sid.clone(), handle));
+        }
+        live.insert(identity.clone(), sid);
+        shares.push(ScreenShare {
+            identity,
+            sharer: video.name,
+            is_self: false,
         });
     }
 
@@ -1294,7 +1387,12 @@ fn refresh_shares(
                 }
             }
             if !sess.viewers.contains_key(&identity) {
-                let handle = spawn_viewer(track, identity.clone(), Arc::clone(frames), ctx.clone());
+                let handle = spawn_viewer(
+                    track.rtc_track(),
+                    identity.clone(),
+                    Arc::clone(frames),
+                    ctx.clone(),
+                );
                 sess.viewers.insert(identity.clone(), (sid.clone(), handle));
             }
             live.insert(identity.clone(), sid);
@@ -1328,13 +1426,13 @@ fn refresh_shares(
 /// Decodes one remote screen share into RGBA frames for the UI, keeping only
 /// the latest frame per sharer.
 fn spawn_viewer(
-    track: RemoteVideoTrack,
+    track: RtcVideoTrack,
     identity: String,
     frames: Frames,
     ctx: egui::Context,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut stream = NativeVideoStream::new(track.rtc_track());
+        let mut stream = NativeVideoStream::new(track);
         while let Some(frame) = stream.next().await {
             let decoded = Arc::new(screen::i420_to_rgba(&frame.buffer.to_i420()));
             frames.lock().unwrap().insert(identity.clone(), decoded);
@@ -1590,8 +1688,18 @@ async fn set_camera(
     if !on {
         if let Some(camera) = sess.camera.take() {
             camera.stop.store(true, Ordering::Relaxed);
-            if let Some(local) = sess.room.as_ref().map(|r| r.local_participant()) {
-                let _ = local.unpublish_track(&camera.sid).await;
+            match (
+                sess.cloudflare.as_mut(),
+                sess.room.as_ref(),
+                camera.sid.as_ref(),
+            ) {
+                (Some(call), _, _) => {
+                    let _ = call.unpublish(cloudflare_source::CAMERA).await;
+                }
+                (None, Some(room), Some(sid)) => {
+                    let _ = room.local_participant().unpublish_track(sid).await;
+                }
+                _ => {}
             }
         }
         let mut s = state.lock().unwrap();
@@ -1608,17 +1716,6 @@ async fn set_camera(
         ctx.request_repaint();
         return;
     }
-
-    // The camera is published into the LiveKit room; the Cloudflare call has
-    // no camera support yet (ticket #10 is voice only).
-    let Some(local) = sess.room.as_ref().map(|r| r.local_participant()) else {
-        set_camera_error(
-            state,
-            ctx,
-            "video is not available on this voice backend".into(),
-        );
-        return;
-    };
 
     // Open the camera on its own thread: capture blocks, and the camera
     // handle must stay on the thread that opened it.
@@ -1650,28 +1747,40 @@ async fn set_camera(
         }
     }
 
-    let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
-    let publish = TrackPublishOptions {
-        source: TrackSource::Camera,
-        ..Default::default()
+    // The camera goes out on the Cloudflare call's own connection, or into
+    // the LiveKit room. Either refusal (for example a member without Video)
+    // is shown the same way.
+    let published = match (sess.cloudflare.as_mut(), sess.room.as_ref()) {
+        (Some(call), _) => call
+            .publish_video(cloudflare_source::CAMERA, source)
+            .await
+            .map(|()| None)
+            .map_err(|err| format!("the media server refused the camera: {err}")),
+        (None, Some(room)) => {
+            let track =
+                LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
+            let publish = TrackPublishOptions {
+                source: TrackSource::Camera,
+                ..Default::default()
+            };
+            room.local_participant()
+                .publish_track(LocalTrack::Video(track), publish)
+                .await
+                .map(|publication| Some(publication.sid()))
+                .map_err(|err| format!("the media server refused the camera: {err}"))
+        }
+        (None, None) => Err("video is not available on this voice backend".into()),
     };
-    match local.publish_track(LocalTrack::Video(track), publish).await {
-        Ok(publication) => {
-            sess.camera = Some(CameraHandle {
-                stop,
-                sid: publication.sid(),
-            });
+    match published {
+        Ok(sid) => {
+            sess.camera = Some(CameraHandle { stop, sid });
             let mut s = state.lock().unwrap();
             s.camera_on = true;
             s.camera_error = None;
         }
         Err(err) => {
             stop.store(true, Ordering::Relaxed);
-            set_camera_error(
-                state,
-                ctx,
-                format!("the media server refused the camera: {err}"),
-            );
+            set_camera_error(state, ctx, err);
         }
     }
     ctx.request_repaint();
@@ -1789,7 +1898,15 @@ fn i420_to_color_image(buffer: &I420Buffer) -> egui::ColorImage {
 /// participant left.
 fn refresh_videos(sess: &mut Session, state: &Arc<Mutex<VoiceState>>, ctx: &egui::Context) {
     // The subscribed camera track of every remote participant right now.
-    let mut wanted: BTreeMap<String, (TrackSid, RemoteVideoTrack, String)> = BTreeMap::new();
+    let mut wanted: BTreeMap<String, (String, RtcVideoTrack, String)> = BTreeMap::new();
+    // Cloudflare (ticket #30): the call's camera tracks.
+    if let Some(call) = sess.cloudflare.as_ref() {
+        for video in call.remote_videos() {
+            if video.track_name == cloudflare_source::CAMERA {
+                wanted.insert(video.identity, (video.key, video.track, video.name));
+            }
+        }
+    }
     let remotes = sess
         .room
         .as_ref()
@@ -1804,7 +1921,11 @@ fn refresh_videos(sess: &mut Session, state: &Arc<Mutex<VoiceState>>, ctx: &egui
             if let Some(RemoteTrack::Video(track)) = publication.track() {
                 wanted.insert(
                     remote.identity().to_string(),
-                    (publication.sid(), track, remote.name()),
+                    (
+                        publication.sid().to_string(),
+                        track.rtc_track(),
+                        remote.name(),
+                    ),
                 );
             }
         }
@@ -1843,11 +1964,11 @@ fn refresh_videos(sess: &mut Session, state: &Arc<Mutex<VoiceState>>, ctx: &egui
 
 /// Decodes one remote camera track into its shared frame until it ends.
 async fn read_video(
-    track: RemoteVideoTrack,
+    track: RtcVideoTrack,
     frame: Arc<Mutex<Option<LatestFrame>>>,
     ctx: egui::Context,
 ) {
-    let mut stream = NativeVideoStream::new(track.rtc_track());
+    let mut stream = NativeVideoStream::new(track);
     let mut seq = 0u64;
     while let Some(decoded) = stream.next().await {
         let image = i420_to_color_image(&decoded.buffer.to_i420());
@@ -1976,7 +2097,7 @@ fn is_loud(stats: &[RtcStats]) -> bool {
 }
 
 /// The participant list of a Cloudflare call: the local user, then the other
-/// members publishing a microphone. Speaking detection needs per-track levels,
+/// members publishing any track. Speaking detection needs per-track levels,
 /// which the Cloudflare path does not read, so nobody is shown as speaking.
 fn cloudflare_participants(sess: &Session) -> Vec<VoiceParticipant> {
     let Some(call) = sess.cloudflare.as_ref() else {
@@ -1990,25 +2111,33 @@ fn cloudflare_participants(sess: &Session) -> Vec<VoiceParticipant> {
         is_self: true,
         // The local user's own voice is not attenuated for themselves.
         volume: VOLUME_DEFAULT,
-        streaming: false,
+        streaming: sess.stream.is_some(),
     }];
-    participants.extend(call.members().iter().map(|member| {
-        let identity = member.user_id.to_string();
-        let volume = sess
-            .volumes
-            .get(&identity)
-            .copied()
-            .unwrap_or(VOLUME_DEFAULT);
-        VoiceParticipant {
-            identity,
-            name: member.display_name.clone(),
-            speaking: false,
-            muted: false,
-            is_self: false,
-            volume,
-            streaming: false,
-        }
-    }));
+    // A member publishing several tracks (microphone, camera, share) is one
+    // row, so each member is listed once.
+    let mut listed = std::collections::HashSet::new();
+    participants.extend(
+        call.members()
+            .iter()
+            .filter(|member| listed.insert(member.user_id))
+            .map(|member| {
+                let identity = member.user_id.to_string();
+                let volume = sess
+                    .volumes
+                    .get(&identity)
+                    .copied()
+                    .unwrap_or(VOLUME_DEFAULT);
+                VoiceParticipant {
+                    streaming: call.is_streaming(&identity),
+                    identity,
+                    name: member.display_name.clone(),
+                    speaking: false,
+                    muted: false,
+                    is_self: false,
+                    volume,
+                }
+            }),
+    );
     participants
 }
 
@@ -2030,12 +2159,12 @@ async fn start_stream(
         return;
     }
     // Only owned handles cross the await: the session itself is not Sync.
-    let Some(local) = sess.room.as_ref().map(|r| r.local_participant()) else {
-        state.lock().unwrap().stream_error =
-            Some("Streaming is not available on this voice backend.".into());
-        return;
+    let result = match (sess.cloudflare.as_mut(), sess.room.as_ref()) {
+        (Some(call), _) => share_window_cloudflare(call, window_id, fps).await,
+        (None, Some(room)) => share_window(room.local_participant(), window_id, fps).await,
+        (None, None) => Err("Streaming is not available on this voice backend.".into()),
     };
-    match share_window(local, window_id, fps).await {
+    match result {
         Ok(outgoing) => {
             sess.stream = Some(outgoing);
             let mut s = state.lock().unwrap();
@@ -2072,7 +2201,24 @@ async fn share_window(
         .await
         .map_err(|e| format!("could not share the stream: {e}"))?;
     Ok(OutgoingStream {
-        sid: publication.sid(),
+        sid: Some(publication.sid()),
+        _capture: capture,
+    })
+}
+
+/// Captures the window and publishes it on the Cloudflare call as a game
+/// stream (ticket #30). Like the LiveKit stream, it carries video only.
+async fn share_window_cloudflare(
+    call: &mut CloudflareCall,
+    window_id: u32,
+    fps: u32,
+) -> Result<OutgoingStream, String> {
+    let (source, capture) = stream::start_capture(window_id, fps)?;
+    call.publish_video(cloudflare_source::GAME_STREAM, source)
+        .await
+        .map_err(|e| format!("could not share the stream: {e}"))?;
+    Ok(OutgoingStream {
+        sid: None,
         _capture: capture,
     })
 }
@@ -2080,8 +2226,18 @@ async fn share_window(
 /// Stops the local screen share, if one is running.
 async fn stop_stream(sess: &mut Session, state: &Arc<Mutex<VoiceState>>) {
     if let Some(outgoing) = sess.stream.take() {
-        if let Some(local) = sess.room.as_ref().map(|r| r.local_participant()) {
-            let _ = local.unpublish_track(&outgoing.sid).await;
+        match (
+            sess.cloudflare.as_mut(),
+            sess.room.as_ref(),
+            outgoing.sid.as_ref(),
+        ) {
+            (Some(call), _, _) => {
+                let _ = call.unpublish(cloudflare_source::GAME_STREAM).await;
+            }
+            (None, Some(room), Some(sid)) => {
+                let _ = room.local_participant().unpublish_track(sid).await;
+            }
+            _ => {}
         }
     }
     state.lock().unwrap().streaming = None;
@@ -2089,6 +2245,9 @@ async fn stop_stream(sess: &mut Session, state: &Arc<Mutex<VoiceState>>) {
 
 /// Whether the participant with this identity currently shares a screen.
 fn is_streaming(sess: &Session, identity: &str) -> bool {
+    if let Some(call) = sess.cloudflare.as_ref() {
+        return call.is_streaming(identity);
+    }
     let remotes = sess
         .room
         .as_ref()
@@ -2113,7 +2272,13 @@ fn start_watch(
     identity: String,
 ) {
     sess.watch = None;
-    let mut video = None;
+    // Cloudflare (ticket #30): the stream is one of the call's share tracks.
+    let mut video: Option<RtcVideoTrack> = sess.cloudflare.as_ref().and_then(|call| {
+        call.remote_videos()
+            .into_iter()
+            .find(|v| v.identity == identity && is_share_track(&v.track_name))
+            .map(|v| v.track)
+    });
     let remotes = sess
         .room
         .as_ref()
@@ -2128,7 +2293,7 @@ fn start_watch(
                 continue;
             }
             if let Some(RemoteTrack::Video(track)) = publication.track() {
-                video = Some(track);
+                video = Some(track.rtc_track());
             }
         }
     }
@@ -2136,11 +2301,7 @@ fn start_watch(
         state.lock().unwrap().stream_error = Some("That stream is not live yet.".into());
         return;
     };
-    let task = tokio::spawn(stream::show_stream(
-        track.rtc_track(),
-        Arc::clone(frames),
-        ctx.clone(),
-    ));
+    let task = tokio::spawn(stream::show_stream(track, Arc::clone(frames), ctx.clone()));
     sess.watch = Some(WatchTask {
         identity: identity.clone(),
         task,
