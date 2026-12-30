@@ -291,29 +291,66 @@ mod platform {
         Ok(windows)
     }
 
+    /// The size of a drawable and whether it has pixels (depth 0 means an
+    /// InputOnly window, which has no contents to read).
+    fn size_of(conn: &RustConnection, drawable: u32) -> Result<(u16, u16, u8), String> {
+        let g = conn
+            .get_geometry(drawable)
+            .map_err(err)?
+            .reply()
+            .map_err(err)?;
+        Ok((g.width, g.height, g.depth))
+    }
+
+    /// The drawable whose pixels are the window's contents. A window manager
+    /// hands out the frame it reparents the application into, but OpenGL
+    /// (GLX) draws into a child of that frame, which is empty when read
+    /// through the frame. So descend into the topmost child that covers the
+    /// same area, as long as there is one.
+    fn content_drawable(conn: &RustConnection, window: u32) -> Result<u32, String> {
+        let mut current = window;
+        for _ in 0..8 {
+            let (w, h, _) = size_of(conn, current)?;
+            let tree = conn
+                .query_tree(current)
+                .map_err(err)?
+                .reply()
+                .map_err(err)?;
+            let mut next = None;
+            for child in tree.children.into_iter().rev() {
+                let (cw, ch, depth) = size_of(conn, child)?;
+                if depth != 0 && cw == w && ch == h {
+                    next = Some(child);
+                    break;
+                }
+            }
+            match next {
+                Some(child) => current = child,
+                None => break,
+            }
+        }
+        Ok(current)
+    }
+
     pub struct Grabber {
         conn: RustConnection,
-        window: u32,
+        /// The drawable the pixels are read from.
+        drawable: u32,
     }
 
     impl Grabber {
         pub fn open(window: u32) -> Result<Self, String> {
             let (conn, _) = connect()?;
-            Ok(Self { conn, window })
+            let drawable = content_drawable(&conn, window)?;
+            Ok(Self { conn, drawable })
         }
 
         /// The window's current contents.
         pub fn grab(&mut self) -> Result<RawFrame, String> {
-            let geometry = self
-                .conn
-                .get_geometry(self.window)
-                .map_err(err)?
-                .reply()
-                .map_err(err)?;
-            let (w, h) = (geometry.width, geometry.height);
+            let (w, h, _) = size_of(&self.conn, self.drawable)?;
             let image = self
                 .conn
-                .get_image(ImageFormat::Z_PIXMAP, self.window, 0, 0, w, h, u32::MAX)
+                .get_image(ImageFormat::Z_PIXMAP, self.drawable, 0, 0, w, h, u32::MAX)
                 .map_err(err)?
                 .reply()
                 .map_err(err)?;
