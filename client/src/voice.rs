@@ -493,6 +493,8 @@ async fn run(
                         match evt {
                             RoomEvent::ParticipantConnected(_)
                             | RoomEvent::TrackPublished { .. }
+                            | RoomEvent::TrackMuted { .. }
+                            | RoomEvent::TrackUnmuted { .. }
                             | RoomEvent::ActiveSpeakersChanged { .. } => {
                                 refresh_participants(sess, &state);
                                 ctx.request_repaint();
@@ -575,6 +577,10 @@ async fn run(
                                 muted = m;
                                 apply_mute(sess, m, *ptt_rx.borrow());
                                 state.lock().unwrap().muted = m;
+                                // Our own "(muted)" marker and the others' view
+                                // must follow the press right away.
+                                refresh_participants(sess, &state);
+                                ctx.request_repaint();
                             }
                             VoiceCommand::SetDeafened(d) => {
                                 deafened = d;
