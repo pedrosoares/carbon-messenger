@@ -18,14 +18,15 @@ use carbonis_protocol::{
 };
 use carbonis_ui::theme::Colors;
 use carbonis_ui::{
-    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, Slider,
-    TextField, Toast, Toasts,
+    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, ListRow, ListSection, Material,
+    Select, Slider, TextField, Toast, Toasts,
 };
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
 
 use crate::activity_window::{ActivityWindow, ActivityWindowEvent, WindowCommand};
 use crate::config::Session;
+use crate::glass;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
 use crate::screen;
@@ -36,10 +37,10 @@ use crate::voice::{
 };
 
 /// Carbonis brand accent (blue), applied over the light glass scheme.
-const BRAND: Color32 = Color32::from_rgb(0x3B, 0x7D, 0xD8);
-const BRAND_ON: Color32 = Color32::WHITE;
+pub(crate) const BRAND: Color32 = Color32::from_rgb(0x3B, 0x7D, 0xD8);
+pub(crate) const BRAND_ON: Color32 = Color32::WHITE;
 /// The light blue glass palette of the main screen.
-const GLASS_COLORS: Colors = Colors {
+pub(crate) const GLASS_COLORS: Colors = Colors {
     primary: BRAND,
     on_primary: BRAND_ON,
     secondary: Color32::from_rgb(0xCF, 0xE2, 0xF7),
@@ -2302,7 +2303,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if state.sharing {
                 if ui
-                    .small_button("Stop sharing")
+                    .add(Button::tonal("Stop sharing"))
                     .on_hover_text("End your screen share for everyone")
                     .clicked()
                 {
@@ -2310,7 +2311,7 @@ impl App {
                 }
             } else if state.can_stream
                 && ui
-                    .small_button("Share screen")
+                    .add(Button::tonal("Share screen"))
                     .on_hover_text("Show a screen or window to the channel")
                     .clicked()
             {
@@ -2324,20 +2325,16 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{} is sharing", share.sharer)).small());
                 if self.watching.contains(&share.identity) {
-                    if ui.small_button("Stop watching").clicked() {
+                    if ui.add(Button::tonal("Stop watching")).clicked() {
                         self.watching.remove(&share.identity);
                     }
-                } else if ui.small_button("Watch").clicked() {
+                } else if ui.add(Button::tonal("Watch")).clicked() {
                     self.watching.insert(share.identity.clone());
                 }
             });
         }
         if let Some(err) = &state.error {
-            ui.label(
-                RichText::new(err)
-                    .small()
-                    .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
-            );
+            ui.label(RichText::new(err).small().color(GLASS_COLORS.error));
         }
     }
 
@@ -2392,7 +2389,7 @@ impl App {
                     "You are timed out in this server, so others cannot hear you in voice.",
                 )
                 .small()
-                .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                .color(GLASS_COLORS.error),
             );
         }
     }
@@ -2505,11 +2502,7 @@ impl App {
             self.ui_voice_timeout_notice(ui);
             if let Some(err) = state.error {
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(err)
-                        .small()
-                        .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
-                );
+                ui.label(RichText::new(err).small().color(GLASS_COLORS.error));
             }
             // The setting can be changed before joining as well; it is kept.
             self.ui_noise_suppression(ui, state.noise_suppression);
@@ -2579,10 +2572,10 @@ impl App {
             if p.streaming && !p.is_self {
                 let watching_this = state.watching.as_deref() == Some(p.identity.as_str());
                 if watching_this {
-                    if ui.small_button("Stop watching").clicked() {
+                    if ui.add(Button::tonal("Stop watching")).clicked() {
                         self.voice.stop_watching();
                     }
-                } else if ui.small_button("Watch stream").clicked() {
+                } else if ui.add(Button::tonal("Watch stream")).clicked() {
                     self.voice.watch(p.identity.clone());
                 }
             }
@@ -2614,7 +2607,7 @@ impl App {
             if !state.listen_only {
                 let mute_label = if state.muted { "Unmute" } else { "Mute" };
                 if ui
-                    .small_button(mute_label)
+                    .add(Button::tonal(mute_label))
                     .on_hover_text("Stop others hearing you")
                     .clicked()
                 {
@@ -2623,7 +2616,7 @@ impl App {
             }
             let deafen_label = if state.deafened { "Undeafen" } else { "Deafen" };
             if ui
-                .small_button(deafen_label)
+                .add(Button::tonal(deafen_label))
                 .on_hover_text("Stop hearing others")
                 .clicked()
             {
@@ -2649,23 +2642,16 @@ impl App {
                 "Your role does not allow sharing video in this channel"
             };
             let button = ui
-                .add_enabled(
-                    state.can_publish_video,
-                    egui::Button::new(RichText::new(camera_label).small()),
-                )
+                .add_enabled(state.can_publish_video, Button::tonal(camera_label))
                 .on_hover_text(hover);
             if button.clicked() {
                 self.voice.set_camera(!state.camera_on);
             }
         });
         if let Some(err) = &state.camera_error {
-            ui.label(
-                RichText::new(err)
-                    .small()
-                    .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
-            );
+            ui.label(RichText::new(err).small().color(GLASS_COLORS.error));
         }
-        if ui.small_button("Disconnect").clicked() {
+        if ui.add(Button::tonal("Disconnect")).clicked() {
             self.voice.leave();
         }
         self.ui_screen_share_controls(ui, &state);
@@ -2681,23 +2667,19 @@ impl App {
                             .small(),
                     );
                     ui.label(RichText::new(stream::SHARE_AUDIO_NOTE).small().weak());
-                    if ui.small_button("Stop streaming").clicked() {
+                    if ui.add(Button::tonal("Stop streaming")).clicked() {
                         self.voice.stop_stream();
                     }
                 }
                 None => {
-                    if ui.small_button("Stream a game").clicked() {
+                    if ui.add(Button::tonal("Stream a game")).clicked() {
                         self.open_stream_dialog();
                     }
                 }
             }
         }
         if let Some(err) = &state.stream_error {
-            ui.label(
-                RichText::new(err)
-                    .small()
-                    .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
-            );
+            ui.label(RichText::new(err).small().color(GLASS_COLORS.error));
         }
 
         // Push-to-talk hint (ticket #26): tell the user the key is live while
@@ -3001,7 +2983,7 @@ impl App {
             "Noise suppression: off"
         };
         if ui
-            .small_button(label)
+            .add(Button::tonal(label))
             .on_hover_text("Reduce background noise on your microphone")
             .clicked()
         {
@@ -3092,7 +3074,7 @@ impl App {
                 if can_manage
                     && *speaker != me
                     && ui
-                        .small_button("Move to audience")
+                        .add(Button::tonal("Move to audience"))
                         .on_hover_text("Take this speaker off the stage")
                         .clicked()
                 {
@@ -3117,7 +3099,7 @@ impl App {
                 ui.label(RichText::new(format!("✋ {}", self.member_name(*hand))).small());
                 if can_manage
                     && ui
-                        .small_button("Invite")
+                        .add(Button::tonal("Invite"))
                         .on_hover_text("Invite this member on stage")
                         .clicked()
                 {
@@ -3136,14 +3118,14 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if !connected {
                 if ui
-                    .small_button("Join stage")
+                    .add(Button::tonal("Join stage"))
                     .on_hover_text("Connect to listen")
                     .clicked()
                 {
                     self.join_voice(&channel);
                 }
             } else {
-                if ui.small_button("Leave").clicked() {
+                if ui.add(Button::tonal("Leave")).clicked() {
                     self.voice.leave();
                 }
             }
@@ -3154,7 +3136,7 @@ impl App {
                     "Raise hand"
                 };
                 if ui
-                    .small_button(hand_label)
+                    .add(Button::tonal(hand_label))
                     .on_hover_text("Ask to speak")
                     .clicked()
                 {
@@ -3175,7 +3157,7 @@ impl App {
             ui.label(RichText::new("MODERATE").small().weak());
             if stage.started {
                 if ui
-                    .small_button("End stage")
+                    .add(Button::tonal("End stage"))
                     .on_hover_text("End the current talk")
                     .clicked()
                 {
@@ -3193,7 +3175,7 @@ impl App {
                 });
                 let topic = self.stage_topic_draft.trim().to_string();
                 if ui
-                    .small_button("Start stage")
+                    .add(Button::tonal("Start stage"))
                     .on_hover_text("Begin the talk with this topic")
                     .clicked()
                     && !topic.is_empty()
@@ -3780,7 +3762,7 @@ impl App {
                         );
                     }
                     if typing {
-                        self.ui_slash_suggestions(ui);
+                        glass::panel(ui, |ui| self.ui_slash_suggestions(ui));
                     }
                 });
             });
@@ -3801,18 +3783,15 @@ impl App {
             }
             _ => {
                 let mut picked = None;
-                egui::ScrollArea::vertical()
+                scroll_area(ui.ctx())
                     .id_salt("slash_commands")
                     .max_height(SLASH_LIST_HEIGHT)
                     .show(ui, |ui| {
                         for command in self.slash_suggestions() {
-                            let text = format!(
-                                "{}  —  {}  ({})",
-                                slash::usage(&command.command),
-                                command.command.description,
-                                command.bot_name
+                            let row = ListRow::new(slash::usage(&command.command)).subtitle(
+                                format!("{}  ({})", command.command.description, command.bot_name),
                             );
-                            if ui.selectable_label(false, text).clicked() {
+                            if ui.add(row).clicked() {
                                 picked = Some(command);
                             }
                         }
@@ -4079,44 +4058,62 @@ impl App {
 
 impl App {
     fn ui_main(&mut self, ui: &mut egui::Ui) {
+        glass::paint_backdrop(ui);
         // Panels are added outermost-first; the central panel goes last.
         // Server rail (leftmost)
         egui::Panel::left("rail")
             .exact_size(64.0)
             .resizable(false)
-            .show(ui, |ui| self.ui_rail(ui));
+            .show_separator_line(false)
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 8)))
+            .show(ui, |ui| {
+                glass::panel(ui, |ui| self.ui_rail(ui));
+            });
 
         // Channel list (inside the rail)
         egui::Panel::left("channels")
             .exact_size(220.0)
             .resizable(false)
-            .show(ui, |ui| self.ui_channels(ui));
+            .show_separator_line(false)
+            .frame(glass::panel_frame())
+            .show(ui, |ui| {
+                glass::paint_panel(ui);
+                glass::panel(ui, |ui| self.ui_channels(ui));
+            });
 
         // Member list (right edge)
         egui::Panel::right("members")
-            .exact_size(200.0)
+            .exact_size(216.0)
             .resizable(false)
-            .show(ui, |ui| self.ui_members(ui));
+            .show_separator_line(false)
+            .frame(glass::panel_frame())
+            .show(ui, |ui| {
+                glass::paint_panel(ui);
+                glass::panel(ui, |ui| self.ui_members(ui));
+            });
 
         // Message view (fills the rest, shown last)
-        egui::CentralPanel::default().show(ui, |ui| {
-            // An open conversation replaces the channel view (ticket #47).
-            if self.open_conversation.is_some() {
-                self.ui_conversation(ui);
-            } else {
-                match self.view {
-                    MainView::Chat => self.ui_messages(ui),
-                    MainView::Roles => self.ui_roles(ui),
-                    MainView::Events => self.ui_events(ui),
-                    MainView::Onboarding => self.ui_onboarding(ui),
-                    MainView::Search => self.ui_search(ui),
-                    MainView::Settings => self.ui_server_settings(ui),
-                    MainView::ChannelOverrides => self.ui_channel_overrides(ui),
-                    MainView::Activities => self.ui_activities(ui),
+        egui::CentralPanel::default()
+            .frame(glass::panel_frame())
+            .show(ui, |ui| {
+                glass::paint_panel(ui);
+                // An open conversation replaces the channel view (ticket #47).
+                if self.open_conversation.is_some() {
+                    self.ui_conversation(ui);
+                } else {
+                    match self.view {
+                        MainView::Chat => self.ui_messages(ui),
+                        MainView::Roles => self.ui_roles(ui),
+                        MainView::Events => self.ui_events(ui),
+                        MainView::Onboarding => self.ui_onboarding(ui),
+                        MainView::Search => self.ui_search(ui),
+                        MainView::Settings => self.ui_server_settings(ui),
+                        MainView::ChannelOverrides => self.ui_channel_overrides(ui),
+                        MainView::Activities => self.ui_activities(ui),
+                    }
                 }
-            }
-            self.ui_dialogs(ui);
-        });
+                self.ui_dialogs(ui);
+            });
     }
 
     fn ui_rail(&mut self, ui: &mut Ui) {
@@ -4126,13 +4123,13 @@ impl App {
         // clip it away.
         egui::Panel::bottom("rail_add")
             .exact_size(56.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
-                    if ui
-                        .add(IconButton::new(icon::ADD, "Add or join a server"))
-                        .clicked()
-                    {
+                    let add = IconButton::new(icon::ADD, "Add or join a server");
+                    if glass::rail(ui, |ui| ui.add(add)).clicked() {
                         self.show_add = true;
                     }
                 });
@@ -4160,7 +4157,9 @@ impl App {
         // all the remaining height would push the panel (and the Sign out
         // button) off the edge and clip it away.
         egui::Panel::bottom("user_panel")
-            .exact_size(60.0)
+            .exact_size(52.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.separator();
                 self.ui_user_panel(ui);
@@ -4168,7 +4167,7 @@ impl App {
 
         // The rest scrolls: with a voice panel open, the channels and buttons
         // can be taller than the window.
-        egui::ScrollArea::vertical()
+        scroll_area(ui.ctx())
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
@@ -4178,27 +4177,35 @@ impl App {
                 if let Some(server) = &self.current_server {
                     Card::new().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(&server.name).strong().size(16.0));
-                        ui.label(
-                            RichText::new(if self.ws_connected {
-                                "connected"
-                            } else {
-                                "connecting…"
-                            })
-                            .small()
-                            .color(if self.ws_connected {
-                                colors.on_surface_muted
-                            } else {
-                                Color32::from_rgb(0xF2, 0xB8, 0xB5)
-                            }),
-                        );
+                        ui.horizontal(|ui| {
+                            glass::avatar(ui, &server.name, &initials(&server.name), 38.0, true);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(glass::name(&server.name, 16.0));
+                                ui.label(
+                                    RichText::new(if self.ws_connected {
+                                        "connected"
+                                    } else {
+                                        "connecting…"
+                                    })
+                                    .small()
+                                    .color(
+                                        if self.ws_connected {
+                                            colors.on_surface_muted
+                                        } else {
+                                            GLASS_COLORS.error
+                                        },
+                                    ),
+                                );
+                            });
+                        });
                     });
                     ui.add_space(10.0);
                 }
 
                 // Direct messages (ticket #48). Shown whatever server is open,
                 // or none at all.
-                ui.label(RichText::new("DIRECT MESSAGES").small().weak());
+                ui.horizontal(|ui| sidebar_header(ui, "DIRECT MESSAGES"));
                 let conversations = self.conversations.clone();
                 let open_id = self.open_conversation.as_ref().map(|c| c.id);
                 for conversation in &conversations {
@@ -4225,7 +4232,7 @@ impl App {
                 // with Create Channel; the server refuses the request otherwise).
                 let can_create_channel = self.my_permissions().implies(Permissions::CREATE_CHANNEL);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("TEXT CHANNELS").small().weak());
+                    sidebar_header(ui, "TEXT CHANNELS");
                     if can_create_channel
                         && ui
                             .add(IconButton::new(icon::ADD, "Create channel"))
@@ -4255,7 +4262,7 @@ impl App {
                 // is connected and speaking.
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("VOICE CHANNELS").small().weak());
+                    sidebar_header(ui, "VOICE CHANNELS");
                     if can_create_channel
                         && ui
                             .add(IconButton::new(icon::ADD, "Create channel"))
@@ -4283,13 +4290,13 @@ impl App {
                 }
 
                 // The connected voice channel: participants, mute and deafen.
-                self.ui_voice_panel(ui);
+                glass::mini(ui, |ui| self.ui_voice_panel(ui));
 
                 // Stage channels (ticket #11): a larger-talk format where only
                 // invited speakers talk. Clicking one opens the stage panel.
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("STAGE CHANNELS").small().weak());
+                    sidebar_header(ui, "STAGE CHANNELS");
                     if can_create_channel
                         && ui
                             .add(IconButton::new(icon::ADD, "Create channel"))
@@ -4323,7 +4330,7 @@ impl App {
 
                 // The open stage channel: speakers, audience, raised hands and
                 // the moderator controls.
-                self.ui_stage_panel(ui);
+                glass::mini(ui, |ui| self.ui_stage_panel(ui));
 
                 // Message search. Every member may search the messages they can
                 // see; the server filters results by permission.
@@ -4429,9 +4436,10 @@ impl App {
     fn ui_user_panel(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if let Some(user) = &self.user {
-                avatar_circle(ui, &user.username, 32.0, BRAND, BRAND_ON);
+                glass::avatar(ui, &user.username, &initials(&user.username), 34.0, true);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&user.username).strong());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(glass::name(&user.username, 14.0));
                     ui.label(
                         RichText::new(if self.ws_connected {
                             "Online"
@@ -4444,7 +4452,9 @@ impl App {
                 });
             }
             // Push the buttons to the right edge.
-            ui.add_space((ui.available_width() - 80.0).max(0.0));
+            ui.add_space(
+                (ui.available_width() - 2.0 * 32.0 - ui.spacing().item_spacing.x).max(0.0),
+            );
             // Voice settings (ticket #26): push-to-talk mode and its key.
             if ui
                 .add(IconButton::new(icon::SETTINGS, "Voice settings"))
@@ -4498,21 +4508,27 @@ impl App {
             let timed_out = member.timeout_until.and_then(active_timeout).is_some();
             let can_timeout = self.can_timeout(member);
             ui.horizontal_top(|ui| {
-                avatar_circle(
-                    ui,
-                    &member.username,
-                    24.0,
-                    colors_surface(ui),
-                    Color32::WHITE,
-                );
+                let own = Some(member.user_id) == me;
+                glass::avatar(ui, &member.username, &initials(&member.username), 30.0, own);
+                // The text leaves room for the buttons, so a long name is
+                // shortened instead of pushing them out of the panel.
+                let buttons = if own { 6.0 } else { 36.0 } + if can_timeout { 50.0 } else { 0.0 };
+                let text_width = (ui.available_width() - buttons).max(60.0);
                 ui.vertical(|ui| {
+                    ui.set_width(text_width);
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     ui.horizontal(|ui| {
                         let label = if Some(member.user_id) == me {
                             format!("{} (you)", member.username)
                         } else {
                             member.username.clone()
                         };
-                        ui.label(RichText::new(label).strong());
+                        // A long name leaves room for the bot mark after it.
+                        let mark = if member.is_bot { 34.0 } else { 0.0 };
+                        ui.scope(|ui| {
+                            ui.set_max_width(text_width - mark);
+                            ui.add(egui::Label::new(glass::name(label, 14.0)).truncate());
+                        });
                         // Bots are marked so members can tell them apart at a
                         // glance.
                         if member.is_bot {
@@ -4535,7 +4551,7 @@ impl App {
                         ui.label(
                             RichText::new(format!("TIMED OUT until {when}"))
                                 .small()
-                                .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                                .color(GLASS_COLORS.error),
                         );
                     }
                     if roles.is_empty() {
@@ -4554,33 +4570,33 @@ impl App {
                         }
                     }
                 });
-                // Everyone else can be messaged directly (ticket #47).
-                if Some(member.user_id) != me
-                    && ui
-                        .add(IconButton::new(icon::MAIL, "Message"))
-                        .on_hover_text(format!("Message @{}", member.username))
-                        .clicked()
-                {
-                    dm_target = Some(member.user_id);
-                }
-                // Moderators get one affordance per member they may act on:
-                // start a timeout, or end the running one early.
-                if can_timeout {
-                    let label = if timed_out { "End" } else { "Mute" };
-                    if ui
-                        .small_button(
-                            RichText::new(label).color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
-                        )
-                        .on_hover_text(if timed_out {
-                            "End this member's timeout early"
-                        } else {
-                            "Time this member out"
-                        })
-                        .clicked()
+                glass::mini(ui, |ui| {
+                    // Everyone else can be messaged directly (ticket #47).
+                    if Some(member.user_id) != me
+                        && ui
+                            .add(IconButton::new(icon::MAIL, "Message"))
+                            .on_hover_text(format!("Message @{}", member.username))
+                            .clicked()
                     {
-                        action = Some((member.user_id, timed_out));
+                        dm_target = Some(member.user_id);
                     }
-                }
+                    // Moderators get one affordance per member they may act on:
+                    // start a timeout, or end the running one early.
+                    if can_timeout {
+                        let label = if timed_out { "End" } else { "Mute" };
+                        if ui
+                            .add(Button::text(label).destructive())
+                            .on_hover_text(if timed_out {
+                                "End this member's timeout early"
+                            } else {
+                                "Time this member out"
+                            })
+                            .clicked()
+                        {
+                            action = Some((member.user_id, timed_out));
+                        }
+                    }
+                });
             });
             ui.add_space(6.0);
         }
@@ -4604,82 +4620,72 @@ impl App {
 
     fn ui_messages(&mut self, ui: &mut Ui) {
         // Header
-        ui.add_space(6.0);
         let mut open_follows = false;
-        let header_colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-        egui::Frame::new()
-            .fill(header_colors.surface)
-            .inner_margin(egui::Margin::symmetric(16, 8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    // Cloned so the channel-settings button can call `&mut self`
-                    // methods while the header is being drawn.
-                    if let Some(channel) = self.current_channel.clone() {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} {}",
-                                channel_marker(channel.kind),
-                                channel.name
-                            ))
-                            .heading()
-                            .size(18.0),
-                        );
-                        ui.add_space(8.0);
-                        if ui
-                            .add(IconButton::new(icon::SHARE, "Create an invite"))
-                            .clicked()
-                        {
-                            if let Some(server) = &self.current_server {
-                                self.net.send(Command::CreateInvite {
-                                    server_id: server.id,
-                                });
-                            }
+        glass::panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                // As high as the buttons, so the name is level with them.
+                ui.set_min_height(34.0);
+                ui.add_space(8.0);
+                // Cloned so the channel-settings button can call `&mut self`
+                // methods while the header is being drawn.
+                if let Some(channel) = self.current_channel.clone() {
+                    ui.label(glass::name(
+                        format!("{} {}", channel_marker(channel.kind), channel.name),
+                        18.0,
+                    ));
+                    ui.add_space(8.0);
+                    if ui
+                        .add(IconButton::new(icon::SHARE, "Create an invite"))
+                        .clicked()
+                    {
+                        if let Some(server) = &self.current_server {
+                            self.net.send(Command::CreateInvite {
+                                server_id: server.id,
+                            });
                         }
-                        // Channel settings: per-channel role overrides (ticket #43).
-                        // Only shown to users who may manage roles.
-                        if self.can_manage_roles()
-                            && ui
-                                .add(IconButton::new(icon::SETTINGS, "Channel settings"))
-                                .clicked()
-                        {
-                            self.open_channel_overrides(channel.id);
-                        }
-                        // Threads started from this channel's messages (ticket #20).
-                        // Voice channels have no message timeline to thread from.
-                        let is_voice = channel.kind == ChannelKind::Voice;
-                        if !is_voice
-                            && ui
-                                .add(Button::tonal(if self.show_threads {
-                                    "Hide threads"
-                                } else {
-                                    "Threads"
-                                }))
-                                .on_hover_text("Threads started from a message")
-                                .clicked()
-                        {
-                            self.show_threads = !self.show_threads;
-                            if self.show_threads {
-                                self.load_threads();
-                            }
-                        }
-                        // An announcement channel can be followed into other servers'
-                        // channels.
-                        if channel.kind == ChannelKind::Announcement
-                            && ui
-                                .add(Button::tonal("Follow"))
-                                .on_hover_text(
-                                    "Copy new announcements into a channel of your server",
-                                )
-                                .clicked()
-                        {
-                            open_follows = true;
-                        }
-                    } else {
-                        ui.label(RichText::new("Carbonis").heading().size(18.0));
                     }
-                });
+                    // Channel settings: per-channel role overrides (ticket #43).
+                    // Only shown to users who may manage roles.
+                    if self.can_manage_roles()
+                        && ui
+                            .add(IconButton::new(icon::SETTINGS, "Channel settings"))
+                            .clicked()
+                    {
+                        self.open_channel_overrides(channel.id);
+                    }
+                    // Threads started from this channel's messages (ticket #20).
+                    // Voice channels have no message timeline to thread from.
+                    let is_voice = channel.kind == ChannelKind::Voice;
+                    if !is_voice
+                        && ui
+                            .add(Button::tonal(if self.show_threads {
+                                "Hide threads"
+                            } else {
+                                "Threads"
+                            }))
+                            .on_hover_text("Threads started from a message")
+                            .clicked()
+                    {
+                        self.show_threads = !self.show_threads;
+                        if self.show_threads {
+                            self.load_threads();
+                        }
+                    }
+                    // An announcement channel can be followed into other servers'
+                    // channels.
+                    if channel.kind == ChannelKind::Announcement
+                        && ui
+                            .add(Button::tonal("Follow"))
+                            .on_hover_text("Copy new announcements into a channel of your server")
+                            .clicked()
+                    {
+                        open_follows = true;
+                    }
+                } else {
+                    ui.label(RichText::new("Carbonis").heading().size(18.0));
+                }
             });
+        });
         if open_follows {
             self.open_follows();
         }
@@ -4762,73 +4768,58 @@ impl App {
         // anything already typed is kept.
         let timed_out_until = self.my_timeout_until();
         self.sync_slash_commands();
-        let panel_height = (if replying { 120.0 } else { 92.0 })
-            + if has_pending { 48.0 } else { 0.0 }
-            + if timed_out_until.is_some() { 28.0 } else { 0.0 };
+        let panel_height = glass::COMPOSER_HEIGHT
+            + if replying { 30.0 } else { 0.0 }
+            + if has_pending { 40.0 } else { 0.0 }
+            + if timed_out_until.is_some() { 22.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
             .exact_size(panel_height)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-                ui.add_space(6.0);
-                if let Some(until) = timed_out_until {
-                    ui.label(
-                        RichText::new(format!(
-                            "You are timed out until {}",
-                            format_local_time(until)
-                        ))
-                        .small()
-                        .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
-                    );
-                }
-                if let Some(reply) = self.replying_to.clone() {
-                    let who = reply
-                        .author_name
-                        .as_deref()
-                        .map(|name| format!("@{name}"))
-                        .unwrap_or_else(|| "the original message".to_string());
-                    ui.horizontal(|ui| {
+                glass::panel(ui, |ui| {
+                    ui.add_space(6.0);
+                    if let Some(until) = timed_out_until {
                         ui.label(
-                            RichText::new(format!("Replying to {who}"))
-                                .small()
-                                .color(BRAND),
+                            RichText::new(format!(
+                                "You are timed out until {}",
+                                format_local_time(until)
+                            ))
+                            .small()
+                            .color(GLASS_COLORS.error),
                         );
-                        if ui.small_button("Cancel").clicked() {
-                            self.replying_to = None;
-                        }
-                    });
-                }
-                // Files uploaded but not yet sent, shown as chips with a remove
-                // button; images get a small thumbnail.
-                if has_pending {
-                    let pending = self.pending_attachments.clone();
-                    ui.horizontal(|ui| {
-                        for attachment in &pending {
-                            self.ui_pending_attachment(ui, attachment);
-                        }
-                    });
-                }
-                // The composer is one rounded box: attach button, the field
-                // filling the middle, and the Send button at the right edge.
-                egui::Frame::new()
-                    .fill(colors.control)
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
+                    }
+                    if let Some(reply) = self.replying_to.clone() {
+                        let who = reply
+                            .author_name
+                            .as_deref()
+                            .map(|name| format!("@{name}"))
+                            .unwrap_or_else(|| "the original message".to_string());
                         ui.horizontal(|ui| {
-                            // The attach button opens the native file picker.
-                            if ui
-                                .add(IconButton::new(icon::UPLOAD, "Attach a file"))
-                                .on_hover_text("Attach a file")
-                                .clicked()
-                            {
-                                self.attach_files();
+                            ui.label(
+                                RichText::new(format!("Replying to {who}"))
+                                    .small()
+                                    .color(BRAND),
+                            );
+                            if glass::mini(ui, |ui| ui.add(Button::text("Cancel"))).clicked() {
+                                self.replying_to = None;
                             }
-                            // The field takes the width that is left after the Send
-                            // button, which keeps its width at the right edge.
-                            let send_width = 72.0;
-                            let field_width =
-                                (ui.available_width() - send_width - ui.spacing().item_spacing.x)
-                                    .max(80.0);
+                        });
+                    }
+                    // Files uploaded but not yet sent, shown as chips with a remove
+                    // button; images get a small thumbnail.
+                    if has_pending {
+                        let pending = self.pending_attachments.clone();
+                        ui.horizontal(|ui| {
+                            for attachment in &pending {
+                                self.ui_pending_attachment(ui, attachment);
+                            }
+                        });
+                    }
+                    // The composer is one rounded box: the field, and below it
+                    // the attach button and the Send button.
+                    glass::composer(ui, |ui| {
+                        ui.vertical(|ui| {
                             let field = TextField::new(&mut self.input, "").hint(format!(
                                 "Message #{}",
                                 self.current_channel
@@ -4836,15 +4827,18 @@ impl App {
                                     .map(|c| c.name.as_str())
                                     .unwrap_or("")
                             ));
-                            let response = ui
-                                .scope(|ui| {
-                                    ui.set_width(field_width);
-                                    ui.add(field)
-                                })
-                                .inner;
-                            let send_clicked = ui
-                                .add(Button::filled("Send").min_width(send_width))
-                                .clicked();
+                            let response = ui.add(field);
+                            let attach_width = 32.0 + ui.spacing().item_spacing.x;
+                            let send_clicked = glass::toolbar(ui, attach_width, |ui| {
+                                // The attach button opens the native file picker.
+                                if ui
+                                    .add(IconButton::new(icon::UPLOAD, "Attach a file"))
+                                    .on_hover_text("Attach a file")
+                                    .clicked()
+                                {
+                                    self.attach_files();
+                                }
+                            });
                             if std::mem::take(&mut self.refocus_input) {
                                 response.request_focus();
                                 let end = egui::text::CCursor::new(self.input.chars().count());
@@ -4868,43 +4862,46 @@ impl App {
                             self.ui_slash_popup(ui.ctx(), response.rect);
                         });
                     });
+                })
             });
 
         // Message list fills the space above the input bar.
-        scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
-            if self.has_more {
-                if ui.add(Button::text("Load older messages")).clicked() {
-                    if let (Some(server), Some(channel), Some(first)) = (
-                        &self.current_server,
-                        &self.current_channel,
-                        self.messages.first(),
-                    ) {
-                        let _ = server;
-                        let _ = channel;
-                        self.net.send(Command::LoadOlder {
-                            server_id: server.id,
-                            channel_id: channel.id,
-                            before: first.id,
-                        });
+        glass::panel(ui, |ui| {
+            scroll_area(ui.ctx()).stick_to_bottom(true).show(ui, |ui| {
+                if self.has_more {
+                    if ui.add(Button::text("Load older messages")).clicked() {
+                        if let (Some(server), Some(channel), Some(first)) = (
+                            &self.current_server,
+                            &self.current_channel,
+                            self.messages.first(),
+                        ) {
+                            let _ = server;
+                            let _ = channel;
+                            self.net.send(Command::LoadOlder {
+                                server_id: server.id,
+                                channel_id: channel.id,
+                                before: first.id,
+                            });
+                        }
                     }
+                    ui.add_space(6.0);
                 }
-                ui.add_space(6.0);
-            }
-            let messages = self.messages.clone();
-            let me = self.user.as_ref().map(|u| u.id);
-            for message in &messages {
-                self.ui_message(ui, message, me, false);
-            }
-            // A search jump: scroll to the target message once it is rendered,
-            // then stop so the user can scroll away freely.
-            if self.scroll_pending {
-                if let Some(target) = self.scroll_to_message {
-                    if let Some(rect) = self.message_rects.get(&target).copied() {
-                        ui.scroll_to_rect(rect, Some(Align::Center));
+                let messages = self.messages.clone();
+                let me = self.user.as_ref().map(|u| u.id);
+                for message in &messages {
+                    self.ui_message(ui, message, me, false);
+                }
+                // A search jump: scroll to the target message once it is rendered,
+                // then stop so the user can scroll away freely.
+                if self.scroll_pending {
+                    if let Some(target) = self.scroll_to_message {
+                        if let Some(rect) = self.message_rects.get(&target).copied() {
+                            ui.scroll_to_rect(rect, Some(Align::Center));
+                        }
                     }
+                    self.scroll_pending = false;
                 }
-                self.scroll_pending = false;
-            }
+            })
         });
     }
 
@@ -4942,25 +4939,27 @@ impl App {
         // The composer is pinned to the bottom of the message area, like the
         // channel view's.
         egui::Panel::bottom("dm_input")
-            .exact_size(64.0)
+            .exact_size(glass::COMPOSER_HEIGHT)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    // The Send button is added first so it keeps its width;
-                    // the field fills the rest.
-                    let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
-                    let field =
-                        TextField::new(&mut self.dm_input, "").hint(format!("Message @{title}"));
-                    let response = ui.add(field);
-                    // A single-line field gives up focus on Enter, so that is
-                    // the frame to look for; take the focus back afterwards.
-                    let entered = response.lost_focus() && ctx_input_enter(ui);
-                    if entered {
-                        response.request_focus();
-                    }
-                    if entered || send_clicked {
-                        self.send_dm_message();
-                    }
+                glass::composer(ui, |ui| {
+                    ui.vertical(|ui| {
+                        let field = TextField::new(&mut self.dm_input, "")
+                            .hint(format!("Message @{title}"));
+                        let response = ui.add(field);
+                        let send_clicked = glass::toolbar(ui, 0.0, |_| {});
+                        // A single-line field gives up focus on Enter, so that is
+                        // the frame to look for; take the focus back afterwards.
+                        let entered = response.lost_focus() && ctx_input_enter(ui);
+                        if entered {
+                            response.request_focus();
+                        }
+                        if entered || send_clicked {
+                            self.send_dm_message();
+                        }
+                    })
                 });
             });
 
@@ -4976,12 +4975,13 @@ impl App {
             let messages = self.dm_messages.clone();
             for message in &messages {
                 ui.horizontal_top(|ui| {
-                    avatar_circle(
+                    let own = self.user.as_ref().map(|u| u.id) == Some(message.sender_id);
+                    glass::avatar(
                         ui,
                         &message.sender_name,
+                        &initials(&message.sender_name),
                         24.0,
-                        colors_surface(ui),
-                        Color32::WHITE,
+                        own,
                     );
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
@@ -5053,7 +5053,7 @@ impl App {
                         .small()
                         .weak(),
                 );
-                if ui.small_button("Download").clicked() {
+                if glass::mini(ui, |ui| ui.add(Button::tonal("Download"))).clicked() {
                     self.download_attachment(attachment);
                 }
             });
@@ -5380,23 +5380,23 @@ impl App {
         // extent is known.
         let hover_slot = ui.painter().add(egui::Shape::Noop);
         let response = ui.horizontal_top(|ui| {
-            avatar_circle(
+            glass::avatar(
                 ui,
                 &message.author_name,
-                40.0,
-                if message.author_id == me.unwrap_or_default() {
-                    BRAND
-                } else {
-                    colors.surface
-                },
-                if message.author_id == me.unwrap_or_default() {
-                    BRAND_ON
-                } else {
-                    colors.on_surface
-                },
+                &initials(&message.author_name),
+                42.0,
+                Some(message.author_id) == me,
             );
             ui.add_space(6.0);
+            // The text leaves room for the buttons after it, so they line up
+            // at the right edge and long messages wrap before them.
+            let buttons = if in_thread { 124.0 } else { 184.0 };
+            // In a narrow window they go below the text instead.
+            let narrow = ui.available_width() - buttons < 200.0;
+            let text_width = ui.available_width() - if narrow { 12.0 } else { buttons };
             ui.vertical(|ui| {
+                ui.set_width(text_width);
+                ui.spacing_mut().item_spacing.y = 3.0;
                 // The message this one replies to, quoted. Clicking the quote
                 // scrolls to the parent; when the parent is gone the reply
                 // still shows and says so.
@@ -5420,7 +5420,7 @@ impl App {
                     }
                 }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&message.author_name).strong());
+                    ui.label(glass::name(&message.author_name, 15.0));
                     if message.via_webhook {
                         // Mark messages posted through an incoming webhook so
                         // members can tell them apart from member messages.
@@ -5458,72 +5458,63 @@ impl App {
                 // Emoji reactions: each shows its emoji and count; the viewer's
                 // own are highlighted. Clicking one toggles the reaction.
                 let server_id = self.current_server.as_ref().map(|s| s.id);
-                if !message.reactions.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        for reaction in &message.reactions {
-                            let mine = me
-                                .map(|id| reaction.user_ids.contains(&id))
-                                .unwrap_or(false);
-                            let label = format!("{} {}", reaction.emoji, reaction.count);
-                            let btn =
-                                ui.add(
-                                    egui::Button::new(RichText::new(label).size(13.0))
-                                        .fill(if mine { BRAND } else { colors.surface }),
-                                );
-                            if btn.clicked() {
-                                if let Some(server_id) = server_id {
-                                    self.net.send(Command::ToggleReaction {
-                                        server_id,
-                                        channel_id: message.channel_id,
-                                        message_id: message.id,
-                                        emoji: reaction.emoji.clone(),
-                                        add: !mine,
-                                    });
+                glass::emoji(ui, |ui| {
+                    if !message.reactions.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            for reaction in &message.reactions {
+                                let mine = me
+                                    .map(|id| reaction.user_ids.contains(&id))
+                                    .unwrap_or(false);
+                                let label = format!("{} {}", reaction.emoji, reaction.count);
+                                // The chip of a reaction of mine is filled.
+                                let btn = ui.add(if mine {
+                                    Button::filled(label)
+                                } else {
+                                    Button::tonal(label)
+                                });
+                                if btn.clicked() {
+                                    if let Some(server_id) = server_id {
+                                        self.net.send(Command::ToggleReaction {
+                                            server_id,
+                                            channel_id: message.channel_id,
+                                            message_id: message.id,
+                                            emoji: reaction.emoji.clone(),
+                                            add: !mine,
+                                        });
+                                    }
                                 }
                             }
-                        }
-                    });
-                }
-                // The emoji picker for this message, when open.
-                if self.emoji_picker_for == Some(message.id) {
-                    ui.horizontal_wrapped(|ui| {
-                        for &e in EMOJI_PICKER {
-                            if ui.button(e).clicked() {
-                                if let Some(server_id) = server_id {
-                                    self.net.send(Command::ToggleReaction {
-                                        server_id,
-                                        channel_id: message.channel_id,
-                                        message_id: message.id,
-                                        emoji: e.to_string(),
-                                        add: true,
-                                    });
+                        });
+                    }
+                    // The emoji picker for this message, when open.
+                    if self.emoji_picker_for == Some(message.id) {
+                        ui.horizontal_wrapped(|ui| {
+                            for &e in EMOJI_PICKER {
+                                if ui.add(Button::text(e)).clicked() {
+                                    if let Some(server_id) = server_id {
+                                        self.net.send(Command::ToggleReaction {
+                                            server_id,
+                                            channel_id: message.channel_id,
+                                            message_id: message.id,
+                                            emoji: e.to_string(),
+                                            add: true,
+                                        });
+                                    }
+                                    self.emoji_picker_for = None;
                                 }
+                            }
+                            if ui.add(Button::text("\u{2715}")).clicked() {
                                 self.emoji_picker_for = None;
                             }
-                        }
-                        if ui.button("\u{2715}").clicked() {
-                            self.emoji_picker_for = None;
-                        }
-                    });
+                        });
+                    }
+                });
+                if narrow {
+                    ui.horizontal(|ui| self.ui_message_actions(ui, message, in_thread));
                 }
             });
-            // Reaction affordance: open the emoji picker for this message.
-            if ui.add(egui::Button::new("\u{1f600} +").small()).clicked() {
-                self.emoji_picker_for = Some(message.id);
-            }
-            // Reply affordance: starts composing a reply to this message.
-            if ui.add(egui::Button::new("Reply").small()).clicked() {
-                self.replying_to = Some(ReplyReference {
-                    id: message.id,
-                    author_name: Some(message.author_name.clone()),
-                    excerpt: Some(quote_excerpt(&message.content)),
-                });
-            }
-            // Thread affordance: starts a thread from this message (ticket
-            // #20). Only channel messages can be threaded from, so the button
-            // is hidden inside a thread view.
-            if !in_thread && ui.add(egui::Button::new("Thread").small()).clicked() {
-                self.new_thread = Some((message.id, String::new()));
+            if !narrow {
+                self.ui_message_actions(ui, message, in_thread);
             }
         });
         // A message under the pointer is tinted, so the row it belongs to is
@@ -5550,6 +5541,30 @@ impl App {
                 .rect_filled(response.response.rect, 6.0, HIGHLIGHT);
         }
         ui.add_space(8.0);
+    }
+
+    /// The buttons of a message: react, reply and start a thread.
+    fn ui_message_actions(&mut self, ui: &mut Ui, message: &Message, in_thread: bool) {
+        // Reaction affordance: open the emoji picker for this message.
+        if glass::emoji(ui, |ui| ui.add(Button::text("\u{1f600} +"))).clicked() {
+            self.emoji_picker_for = Some(message.id);
+        }
+        glass::mini(ui, |ui| {
+            // Reply affordance: starts composing a reply to this message.
+            if ui.add(Button::text("Reply")).clicked() {
+                self.replying_to = Some(ReplyReference {
+                    id: message.id,
+                    author_name: Some(message.author_name.clone()),
+                    excerpt: Some(quote_excerpt(&message.content)),
+                });
+            }
+            // Thread affordance: starts a thread from this message (ticket
+            // #20). Only channel messages can be threaded from, so the button
+            // is hidden inside a thread view.
+            if !in_thread && ui.add(Button::text("Thread")).clicked() {
+                self.new_thread = Some((message.id, String::new()));
+            }
+        });
     }
 
     /// The channel's thread list (ticket #20): every thread started from a
@@ -5621,22 +5636,26 @@ impl App {
 
         // The composer is pinned to the bottom, like the channel view.
         egui::Panel::bottom("thread_input")
-            .exact_size(64.0)
+            .exact_size(glass::COMPOSER_HEIGHT)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let send_clicked = ui.add(Button::filled("Send").min_width(72.0)).clicked();
-                    let response = ui.add(
-                        TextField::new(&mut self.thread_input, "")
-                            .hint(format!("Message thread “{}”", thread.title)),
-                    );
-                    let entered = response.lost_focus() && ctx_input_enter(ui);
-                    if entered {
-                        response.request_focus();
-                    }
-                    if entered || send_clicked {
-                        self.send_thread_message();
-                    }
+                glass::composer(ui, |ui| {
+                    ui.vertical(|ui| {
+                        let response = ui.add(
+                            TextField::new(&mut self.thread_input, "")
+                                .hint(format!("Message thread “{}”", thread.title)),
+                        );
+                        let send_clicked = glass::toolbar(ui, 0.0, |_| {});
+                        let entered = response.lost_focus() && ctx_input_enter(ui);
+                        if entered {
+                            response.request_focus();
+                        }
+                        if entered || send_clicked {
+                            self.send_thread_message();
+                        }
+                    })
                 });
             });
 
@@ -7958,10 +7977,6 @@ impl App {
 // small drawing helpers
 // ---------------------------------------------------------------------------
 
-fn colors_surface(ui: &Ui) -> Color32 {
-    carbonis_ui::current_theme(ui.ctx()).tokens().colors.surface
-}
-
 /// Whether a role carries management or moderation permissions, and so may
 /// not be granted by onboarding. Mirrors the server's `is_privileged` so the
 /// question dialog only offers roles the server would accept.
@@ -7978,114 +7993,62 @@ fn role_is_privileged(permissions: Permissions) -> bool {
     (permissions.bits() & PRIVILEGED) != 0
 }
 
-/// A rounded-square server button with the server's initials. Returns true when clicked.
+/// A round server button with the server's initials. Returns true when clicked.
 fn server_circle(ui: &mut Ui, server: &Server, selected: bool) -> bool {
-    let size = 40.0;
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
-    let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+    let label = initials(&server.name);
+    let response = glass::rail(ui, |ui| {
+        ui.add(if selected {
+            Button::filled(label).min_width(46.0)
+        } else {
+            Button::tonal(label).min_width(46.0)
+        })
+    });
+    glass::shine(ui, response.rect, 23.0);
 
     // Selected indicator bar on the left.
     if selected {
         ui.painter().rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(rect.left() - 12.0, rect.center().y - 10.0),
-                Vec2::new(4.0, 20.0),
+            egui::Rect::from_center_size(
+                egui::pos2(response.rect.left() - 5.0, response.rect.center().y),
+                Vec2::new(4.0, 24.0),
             ),
             2.0,
-            BRAND,
+            Color32::WHITE,
         );
     }
-
-    let fill = if selected { BRAND } else { colors.control };
-    let text_color = if selected {
-        BRAND_ON
-    } else {
-        colors.on_surface
-    };
-    ui.painter().rect_filled(rect, 14.0, fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        initials(&server.name),
-        FontId::new(14.0, egui::FontFamily::Proportional),
-        text_color,
-    );
     response.on_hover_text(&server.name).clicked()
 }
 
-/// A round avatar with initials.
-fn avatar_circle(ui: &mut Ui, name: &str, size: f32, fill: Color32, text: Color32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    ui.painter().circle_filled(rect.center(), size / 2.0, fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        initials(name),
-        FontId::new(size * 0.4, egui::FontFamily::Proportional),
-        text,
+/// The heading of a group in the channel sidebar. Added first in a horizontal
+/// layout, so it is level with the button after it.
+fn sidebar_header(ui: &mut Ui, text: &str) {
+    ui.set_min_height(32.0);
+    ui.label(
+        RichText::new(text)
+            .small()
+            .strong()
+            .color(GLASS_COLORS.on_surface_muted),
     );
+}
+
+/// A clickable row across the sidebar. Returns true when clicked.
+fn sidebar_row(ui: &mut Ui, title: String, selected: bool) -> bool {
+    glass::row(ui, selected, |ui| {
+        ListSection::new().show(ui, |ui| ui.add(ListRow::new(title)).clicked())
+    })
 }
 
 /// A clickable direct-message row across the sidebar (ticket #48). Returns
 /// true when clicked.
 fn dm_row(ui: &mut Ui, title: &str, selected: bool) -> bool {
-    let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-    let fill = if selected {
-        colors.control
-    } else if response.hovered() {
-        colors.surface
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 4.0, fill);
-    }
-    let text_color = if selected {
-        colors.on_surface
-    } else {
-        colors.on_surface_muted
-    };
-    ui.painter().text(
-        egui::pos2(rect.left() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::new(15.0, egui::FontFamily::Proportional),
-        text_color,
-    );
-    response.clicked()
+    sidebar_row(ui, title.to_string(), selected)
 }
 
 /// A clickable channel row. Returns true when clicked.
 fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
-    let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-    let fill = if selected {
-        colors.control
-    } else if response.hovered() {
-        colors.surface
-    } else {
-        Color32::TRANSPARENT
-    };
-    if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, 4.0, fill);
-    }
-    let text_color = if selected {
-        colors.on_surface
-    } else {
-        colors.on_surface_muted
-    };
-    ui.painter().text(
-        egui::pos2(rect.left() + 10.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        // The marker tells the kinds apart at a glance.
-        format!("{} {}", channel_marker(channel.kind), channel.name),
-        FontId::new(15.0, egui::FontFamily::Proportional),
-        text_color,
-    );
-    response.clicked()
+    // The marker tells the kinds apart at a glance.
+    let title = format!("{}  {}", channel_marker(channel.kind), channel.name);
+    sidebar_row(ui, title, selected)
 }
 
 /// The sign shown before a channel's name, telling the kinds apart.
