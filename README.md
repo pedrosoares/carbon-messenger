@@ -210,8 +210,11 @@ changes and no client rebuilds are needed to switch:
   connection, with its own Cloudflare session. Members who may not connect or
   speak are refused by the same checks as on LiveKit; a camera needs the Video
   permission and a screen or game stream needs the Stream permission, checked
-  on the server for every publish. Game audio is not captured on any backend
-  yet, so streams carry video only. Switching back to LiveKit is
+  on the server for every publish. A screen share or game stream carries the
+  computer's audio output as a second track (captured from the system audio
+  monitor of PulseAudio or PipeWire; without one the stream is video only). On
+  Cloudflare that audio is its own connection, published as `screen_share_audio`
+  or `game_stream_audio`. Switching back to LiveKit is
   `CARBONIS_VOICE_BACKEND=livekit` (or unset) and a restart.
 
   | Variable | Meaning |

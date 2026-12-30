@@ -2663,7 +2663,7 @@ impl App {
                         RichText::new(format!("Streaming {} at {} fps", info.title, info.fps))
                             .small(),
                     );
-                    ui.label(RichText::new(stream::GAME_AUDIO_UNAVAILABLE).small().weak());
+                    ui.label(RichText::new(stream::SHARE_AUDIO_NOTE).small().weak());
                     if ui.small_button("Stop streaming").clicked() {
                         self.voice.stop_stream();
                     }
@@ -7255,7 +7255,7 @@ impl App {
                     });
                     dialog.fps = fps;
                     ui.add_space(4.0);
-                    ui.label(RichText::new(stream::GAME_AUDIO_UNAVAILABLE).small().weak());
+                    ui.label(RichText::new(stream::SHARE_AUDIO_NOTE).small().weak());
                 });
             if chosen.is_some() {
                 match dialog

@@ -544,16 +544,31 @@ pub async fn publishers(
     let cf = cloudflare(&state)?;
     voice_access(&state, user.id, server_id, channel_id).await?;
     require_joined(cf, channel_id, user.id)?;
-    let list = cf
-        .publishers(channel_id, user.id)
-        .into_iter()
-        .map(|t| CloudflarePublisher {
+    let mut list = Vec::new();
+    for t in cf.publishers(channel_id, user.id) {
+        // A track whose publisher lost the permission for its source (Video
+        // or Stream revoked mid-call) is dropped from the registry and closed
+        // on Cloudflare, so no viewer keeps attaching it (ticket #30).
+        let still_allowed = match voice_access(&state, t.user_id, server_id, channel_id).await {
+            Ok(access) => may_publish(&access, &t.track_name).unwrap_or(false),
+            Err(AppError::Forbidden | AppError::Denied(_)) => false,
+            Err(e) => return Err(e),
+        };
+        if !still_allowed {
+            if let Some(revoked) = cf.unpublish(channel_id, t.user_id, &t.track_name) {
+                if let Err(e) = cf.api.close_track(&revoked.session_id, &revoked.mid).await {
+                    tracing::warn!(error = %e, "closing the revoked Cloudflare track failed");
+                }
+            }
+            continue;
+        }
+        list.push(CloudflarePublisher {
             user_id: t.user_id,
             display_name: t.display_name,
             session_id: t.session_id,
             track_name: t.track_name,
-        })
-        .collect();
+        });
+    }
     Ok(Json(list))
 }
 

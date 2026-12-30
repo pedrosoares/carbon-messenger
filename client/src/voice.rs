@@ -605,13 +605,29 @@ impl Drop for Session {
 struct Share {
     /// `None` on the Cloudflare backend, which unpublishes by source name.
     sid: Option<TrackSid>,
+    /// The audio of the share (ticket #30); `None` when no system audio
+    /// monitor is available, so the share is video only.
+    audio: Option<OutgoingAudio>,
     _capture: ScreenCapture,
 }
 
-/// A screen share this user publishes: its track, and the capture that feeds it.
+/// The audio of a screen share or game stream this user publishes (ticket #30).
+struct OutgoingAudio {
+    /// `None` on the Cloudflare backend, which unpublishes by source name.
+    sid: Option<TrackSid>,
+    /// The cpal monitor capture feeding the audio track; dropping it stops
+    /// the audio.
+    _capture: Capture,
+}
+
+/// A game stream this user sends (ticket #29): its video track, the capture
+/// that feeds it, and its audio.
 struct OutgoingStream {
     /// `None` on the Cloudflare backend, which unpublishes by source name.
     sid: Option<TrackSid>,
+    /// The game's audio (ticket #30); `None` when no system audio monitor is
+    /// available, so the stream is video only.
+    audio: Option<OutgoingAudio>,
     /// Stops the window capture when the stream ends.
     _capture: CaptureHandle,
 }
@@ -1257,31 +1273,116 @@ async fn start_share(sess: &mut Session, target: CaptureTarget) -> Result<(), St
             return Err("screen sharing is not available on this voice backend".into());
         }
     };
+    let local = sess.room.as_ref().map(|room| room.local_participant());
+    let audio = publish_system_audio(
+        sess.cloudflare.as_mut(),
+        local.as_ref(),
+        cloudflare_source::SCREEN_SHARE_AUDIO,
+    )
+    .await;
     sess.share = Some(Share {
         sid,
+        audio,
         _capture: capture,
     });
     Ok(())
+}
+
+/// Captures the system audio and publishes it beside a screen share or game
+/// stream (ticket #30): a second track on LiveKit, or on Cloudflare its own
+/// connection under the `cloudflare_name` source. When there is no system
+/// audio monitor, or publishing it fails, the share goes out as video only.
+async fn publish_system_audio(
+    cloudflare: Option<&mut CloudflareCall>,
+    local: Option<&LocalParticipant>,
+    cloudflare_name: &str,
+) -> Option<OutgoingAudio> {
+    let (source, capture) = match start_system_audio_capture() {
+        Ok(started) => started,
+        Err(err) => {
+            tracing::warn!(%err, "sharing without audio");
+            return None;
+        }
+    };
+    if let Some(call) = cloudflare {
+        return match call.publish_audio(cloudflare_name, source).await {
+            Ok(()) => Some(OutgoingAudio {
+                sid: None,
+                _capture: capture,
+            }),
+            Err(err) => {
+                tracing::warn!(%err, "could not publish the share audio");
+                None
+            }
+        };
+    }
+    let local = local?;
+    let track = LocalAudioTrack::create_audio_track("share_audio", RtcAudioSource::Native(source));
+    let options = TrackPublishOptions {
+        source: TrackSource::ScreenshareAudio,
+        ..Default::default()
+    };
+    match local.publish_track(LocalTrack::Audio(track), options).await {
+        Ok(publication) => Some(OutgoingAudio {
+            sid: Some(publication.sid()),
+            _capture: capture,
+        }),
+        Err(err) => {
+            tracing::warn!(%err, "could not publish the share audio");
+            None
+        }
+    }
 }
 
 /// Stops the local user's screen share and unpublishes its track, so the
 /// viewers see it end.
 async fn stop_share(sess: &mut Session) {
     if let Some(share) = sess.share.take() {
-        match (
-            sess.cloudflare.as_mut(),
-            sess.room.as_ref(),
+        unpublish_video_and_audio(
+            sess,
+            cloudflare_source::SCREEN_SHARE,
             share.sid.as_ref(),
-        ) {
-            (Some(call), _, _) => {
-                let _ = call.unpublish(cloudflare_source::SCREEN_SHARE).await;
-            }
-            (None, Some(room), Some(sid)) => {
-                let _ = room.local_participant().unpublish_track(sid).await;
-            }
-            _ => {}
-        }
+            share.audio,
+        )
+        .await;
     }
+}
+
+/// Unpublishes a screen share or game stream's video and, when it has one,
+/// its audio (ticket #30). Cloudflare unpublishes by source name, LiveKit by
+/// track sid.
+async fn unpublish_video_and_audio(
+    sess: &mut Session,
+    cloudflare_name: &str,
+    video_sid: Option<&TrackSid>,
+    audio: Option<OutgoingAudio>,
+) {
+    let audio_name = if cloudflare_name == cloudflare_source::SCREEN_SHARE {
+        cloudflare_source::SCREEN_SHARE_AUDIO
+    } else {
+        cloudflare_source::GAME_STREAM_AUDIO
+    };
+    let audio_sid = audio.as_ref().and_then(|a| a.sid.clone());
+    match (sess.cloudflare.as_mut(), sess.room.as_ref()) {
+        (Some(call), _) => {
+            let _ = call.unpublish(cloudflare_name).await;
+            if audio.is_some() {
+                let _ = call.unpublish(audio_name).await;
+            }
+        }
+        (None, Some(room)) => {
+            let local = room.local_participant();
+            if let Some(sid) = video_sid {
+                let _ = local.unpublish_track(sid).await;
+            }
+            if let Some(sid) = audio_sid.as_ref() {
+                let _ = local.unpublish_track(sid).await;
+            }
+        }
+        _ => {}
+    }
+    // Dropping `audio` here stops its capture.
+    drop(audio);
 }
 
 /// Brings the viewers in line with the room: a decoding task for every
@@ -1461,49 +1562,10 @@ fn start_capture(
     noise_suppression: bool,
     ns_flag: Arc<AtomicBool>,
 ) -> Result<(LocalAudioTrack, Capture), String> {
-    let host = cpal::default_host();
-    let device = host
+    let device = cpal::default_host()
         .default_input_device()
         .ok_or_else(|| "no microphone input device".to_string())?;
-
-    let (tx, rx) = mpsc::channel::<Vec<i16>>(CAP_QUEUE);
-
-    // Prefer 48 kHz mono, the rate the WebRTC audio processing module is built
-    // around; fall back to whatever the device offers. The callback reads the
-    // actual format and channel count from each buffer, so it serves both.
-    let preferred = cpal::StreamConfig {
-        channels: 1,
-        sample_rate: 48_000,
-        buffer_size: cpal::BufferSize::Default,
-    };
-    let (stream, sample_rate) = match device.build_input_stream_raw(
-        preferred,
-        cpal::SampleFormat::I16,
-        capture_callback(tx.clone(), 1),
-        |e| tracing::warn!(%e, "microphone capture stream error"),
-        None,
-    ) {
-        Ok(stream) => (stream, 48_000),
-        Err(_) => {
-            let config = device
-                .default_input_config()
-                .map_err(|e| format!("input config: {e}"))?;
-            let channels = config.channels();
-            let stream = device
-                .build_input_stream_raw(
-                    config.config(),
-                    config.sample_format(),
-                    capture_callback(tx, channels),
-                    |e| tracing::warn!(%e, "microphone capture stream error"),
-                    None,
-                )
-                .map_err(|e| format!("input stream: {e}"))?;
-            (stream, config.sample_rate())
-        }
-    };
-    stream
-        .play()
-        .map_err(|e| format!("microphone stream: {e}"))?;
+    let (stream, sample_rate, rx) = open_input_stream(&device)?;
 
     // The native source is always mono: the callback downmixes, and the audio
     // processing module works on mono. queue_size_ms = 0 selects the fast
@@ -1523,6 +1585,100 @@ fn start_capture(
 
     Ok((
         mic,
+        Capture {
+            _stream: Box::new(stream),
+            _task: task,
+        },
+    ))
+}
+
+/// Starts a cpal input stream on `device` that queues mono i16 buffers, and
+/// returns it with its sample rate and the queue's receiving end. Prefers
+/// 48 kHz mono, the rate the WebRTC audio processing module is built around;
+/// otherwise takes the device's own format. The callback reads the actual
+/// format and channel count from each buffer, so it serves both.
+fn open_input_stream(
+    device: &cpal::Device,
+) -> Result<(cpal::Stream, u32, mpsc::Receiver<Vec<i16>>), String> {
+    let (tx, rx) = mpsc::channel::<Vec<i16>>(CAP_QUEUE);
+    let preferred = cpal::StreamConfig {
+        channels: 1,
+        sample_rate: 48_000,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let (stream, sample_rate) = match device.build_input_stream_raw(
+        preferred,
+        cpal::SampleFormat::I16,
+        capture_callback(tx.clone(), 1),
+        |e| tracing::warn!(%e, "audio capture stream error"),
+        None,
+    ) {
+        Ok(stream) => (stream, 48_000),
+        Err(_) => {
+            let config = device
+                .default_input_config()
+                .map_err(|e| format!("input config: {e}"))?;
+            let channels = config.channels();
+            let stream = device
+                .build_input_stream_raw(
+                    config.config(),
+                    config.sample_format(),
+                    capture_callback(tx, channels),
+                    |e| tracing::warn!(%e, "audio capture stream error"),
+                    None,
+                )
+                .map_err(|e| format!("input stream: {e}"))?;
+            (stream, config.sample_rate())
+        }
+    };
+    stream.play().map_err(|e| format!("audio stream: {e}"))?;
+    Ok((stream, sample_rate, rx))
+}
+
+/// Finds the system's audio output monitor: the input device that records
+/// what the speakers play (PulseAudio and PipeWire expose one per output).
+fn system_audio_device() -> Result<cpal::Device, String> {
+    let devices = cpal::default_host()
+        .input_devices()
+        .map_err(|e| format!("audio inputs: {e}"))?;
+    for device in devices {
+        let is_monitor = device
+            .description()
+            .is_ok_and(|d| d.name().to_lowercase().contains("monitor"));
+        if is_monitor {
+            return Ok(device);
+        }
+    }
+    Err("no system audio monitor found (PulseAudio or PipeWire is needed)".into())
+}
+
+/// Captures the system's audio output for a screen share or game stream
+/// (ticket #30) and returns the source to publish it from, with the
+/// [`Capture`] that keeps it running. Errors when there is no monitor, in
+/// which case the share goes out as video only.
+fn start_system_audio_capture() -> Result<(NativeAudioSource, Capture), String> {
+    let device = system_audio_device()?;
+    let (stream, sample_rate, rx) = open_input_stream(&device)?;
+    // Shared audio is not processed: no noise suppression, echo cancellation
+    // or gain control.
+    let source = NativeAudioSource::new(
+        AudioSourceOptions {
+            echo_cancellation: false,
+            noise_suppression: false,
+            auto_gain_control: false,
+        },
+        sample_rate,
+        1,
+        0,
+    );
+    let task = spawn_capture_task(
+        rx,
+        source.clone(),
+        Arc::new(AtomicBool::new(false)),
+        sample_rate,
+    );
+    Ok((
+        source,
         Capture {
             _stream: Box::new(stream),
             _task: task,
@@ -2177,8 +2333,8 @@ async fn start_stream(
     }
 }
 
-/// Captures the window and publishes it as a screen share. The stream carries
-/// video only: game audio is not captured (see [`stream::GAME_AUDIO_UNAVAILABLE`]).
+/// Captures the window and publishes it as a screen share, with the system
+/// audio as a second track (ticket #30).
 async fn share_window(
     local: LocalParticipant,
     window_id: u32,
@@ -2200,14 +2356,17 @@ async fn share_window(
         .publish_track(LocalTrack::Video(track), options)
         .await
         .map_err(|e| format!("could not share the stream: {e}"))?;
+    let audio =
+        publish_system_audio(None, Some(&local), cloudflare_source::GAME_STREAM_AUDIO).await;
     Ok(OutgoingStream {
         sid: Some(publication.sid()),
+        audio,
         _capture: capture,
     })
 }
 
 /// Captures the window and publishes it on the Cloudflare call as a game
-/// stream (ticket #30). Like the LiveKit stream, it carries video only.
+/// stream (ticket #30), with the system audio on its own connection.
 async fn share_window_cloudflare(
     call: &mut CloudflareCall,
     window_id: u32,
@@ -2217,28 +2376,25 @@ async fn share_window_cloudflare(
     call.publish_video(cloudflare_source::GAME_STREAM, source)
         .await
         .map_err(|e| format!("could not share the stream: {e}"))?;
+    let audio =
+        publish_system_audio(Some(&mut *call), None, cloudflare_source::GAME_STREAM_AUDIO).await;
     Ok(OutgoingStream {
         sid: None,
+        audio,
         _capture: capture,
     })
 }
 
-/// Stops the local screen share, if one is running.
+/// Stops the local game stream, if one is running.
 async fn stop_stream(sess: &mut Session, state: &Arc<Mutex<VoiceState>>) {
     if let Some(outgoing) = sess.stream.take() {
-        match (
-            sess.cloudflare.as_mut(),
-            sess.room.as_ref(),
+        unpublish_video_and_audio(
+            sess,
+            cloudflare_source::GAME_STREAM,
             outgoing.sid.as_ref(),
-        ) {
-            (Some(call), _, _) => {
-                let _ = call.unpublish(cloudflare_source::GAME_STREAM).await;
-            }
-            (None, Some(room), Some(sid)) => {
-                let _ = room.local_participant().unpublish_track(sid).await;
-            }
-            _ => {}
-        }
+            outgoing.audio,
+        )
+        .await;
     }
     state.lock().unwrap().streaming = None;
 }

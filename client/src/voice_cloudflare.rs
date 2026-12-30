@@ -26,6 +26,7 @@ use carbonis_protocol::{
     CloudflareSubscribeRequest, IceServer,
 };
 use livekit::rtc_engine::lk_runtime::LkRuntime;
+use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::media_stream_track::MediaStreamTrack;
 use livekit::webrtc::peer_connection::{IceGatheringState, OfferOptions, PeerConnection};
 use livekit::webrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
@@ -292,6 +293,20 @@ impl CloudflareCall {
         frames: NativeVideoSource,
     ) -> Result<(), String> {
         let track = self.runtime.pc_factory().create_video_track(source, frames);
+        self.publish(source, MediaStreamTrack::from(track)).await
+    }
+
+    /// Publish captured audio under `source` (a `cloudflare_source` name, such
+    /// as the audio of a screen share) on its own connection (ticket #30).
+    pub async fn publish_audio(
+        &mut self,
+        source: &str,
+        samples: NativeAudioSource,
+    ) -> Result<(), String> {
+        let track = self
+            .runtime
+            .pc_factory()
+            .create_audio_track(source, samples);
         self.publish(source, MediaStreamTrack::from(track)).await
     }
 
