@@ -8,7 +8,7 @@ use carbonis_protocol::{
     invite_code_from_input, Activity, Attachment, AuditLogEntry, Channel, ChannelFollow,
     ChannelKind, ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
     CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, ForumPost,
-    Invite, InvokeCommandRequest, Member, Message, ModerationAction, OnboardingAnswer,
+    ForumTag, Invite, InvokeCommandRequest, Member, Message, ModerationAction, OnboardingAnswer,
     OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, PostSort, ReplyReference,
     Role, RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
     ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
@@ -409,6 +409,10 @@ pub struct App {
     /// Decoded image previews, keyed by attachment id, so an image attachment
     /// can be shown inline without re-downloading on every frame.
     attachment_images: std::collections::HashMap<Uuid, egui::ColorImage>,
+    /// Attachments whose preview has been requested, so each is fetched once.
+    attachment_requested: std::collections::HashSet<Uuid>,
+    /// Uploaded textures for the decoded previews, created once per image.
+    attachment_textures: std::collections::HashMap<Uuid, egui::TextureHandle>,
 
     // message search (ticket #6)
     /// The text in the search box.
@@ -438,6 +442,13 @@ pub struct App {
     open_post: Option<ForumPost>,
     /// The "New post" form, when open: (title, text).
     post_draft: Option<(String, String)>,
+    /// The tags of the current forum channel, by name (ticket #60).
+    forum_tags: Vec<ForumTag>,
+    /// The tags picked for the post being drafted (ticket #60).
+    post_draft_tags: Vec<Uuid>,
+    /// The forum tag manager dialog, and its "new tag" name (ticket #60).
+    show_tag_manager: bool,
+    new_tag_name: String,
     /// A post is being sent.
     posting: bool,
     /// A search jump into a forum: the post to open once the list arrives.
@@ -685,6 +696,8 @@ impl App {
             dm_input: String::new(),
             pending_attachments: Vec::new(),
             attachment_images: std::collections::HashMap::new(),
+            attachment_requested: std::collections::HashSet::new(),
+            attachment_textures: std::collections::HashMap::new(),
             search_query: String::new(),
             search_results: Vec::new(),
             search_ran: false,
@@ -696,6 +709,10 @@ impl App {
             post_sort: PostSort::default(),
             open_post: None,
             post_draft: None,
+            forum_tags: Vec::new(),
+            post_draft_tags: Vec::new(),
+            show_tag_manager: false,
+            new_tag_name: String::new(),
             posting: false,
             pending_post_message: None,
             post_replies: Vec::new(),
@@ -938,6 +955,29 @@ impl App {
                 self.posting = false;
                 self.toasts.add(Toast::new(msg));
             }
+            Event::Tags { channel_id, tags } => {
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    self.forum_tags = tags;
+                }
+            }
+            Event::TagCreated(tag) => {
+                if self.current_channel.as_ref().map(|c| c.id) == Some(tag.channel_id) {
+                    self.new_tag_name.clear();
+                    self.forum_tags.push(tag);
+                    self.forum_tags.sort_by(|a, b| a.name.cmp(&b.name));
+                }
+            }
+            // A deleted tag leaves the tag list, the draft and every post that
+            // carried it (ticket #60).
+            Event::TagDeleted { channel_id, tag_id } => {
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    self.forum_tags.retain(|t| t.id != tag_id);
+                    self.post_draft_tags.retain(|id| *id != tag_id);
+                    for post in self.posts.iter_mut().chain(self.open_post.iter_mut()) {
+                        post.tags.retain(|t| t.id != tag_id);
+                    }
+                }
+            }
             // The replies of the post being read, oldest first (ticket #58).
             Event::PostReplies { post_id, messages } => {
                 if self.open_post.as_ref().map(|p| p.id) == Some(post_id) {
@@ -1020,8 +1060,7 @@ impl App {
                 }
                 self.pending_attachments.push(attachment.clone());
                 if self.is_image(&attachment) {
-                    self.net
-                        .send(Command::FetchAttachmentImage { id: attachment.id });
+                    self.request_preview(attachment.id);
                 }
             }
             // An attachment's image was decoded: cache it for the preview.
@@ -1036,6 +1075,11 @@ impl App {
                     &rgba,
                 );
                 self.attachment_images.insert(id, image);
+            }
+            // A preview download failed: forget the request so that the next
+            // message list load can try it again.
+            Event::AttachmentImageFailed(id) => {
+                self.attachment_requested.remove(&id);
             }
             // An attachment was saved to disk: confirm it.
             Event::AttachmentDownloaded(filename) => {
@@ -1062,6 +1106,8 @@ impl App {
                 } else {
                     self.append_messages(messages);
                 }
+                // Older pages bring images too: fetch their previews.
+                self.request_missing_previews();
             }
             Event::SearchResults(results) => {
                 self.search_results = results;
@@ -1128,6 +1174,7 @@ impl App {
                 self.message_rects.clear();
                 self.scroll_to_message = Some(target);
                 self.scroll_pending = true;
+                self.request_missing_previews();
             }
             Event::Live(event) => self.handle_live(event),
             Event::Commands { channel_id, result } => {
@@ -1961,6 +2008,10 @@ impl App {
                     channel_id: channel.id,
                     sort: self.post_sort,
                 });
+                self.net.send(Command::LoadTags {
+                    server_id: server.id,
+                    channel_id: channel.id,
+                });
             }
         }
     }
@@ -1970,6 +2021,10 @@ impl App {
         self.posts.clear();
         self.open_post = None;
         self.post_draft = None;
+        self.post_draft_tags.clear();
+        self.forum_tags.clear();
+        self.show_tag_manager = false;
+        self.new_tag_name.clear();
         self.posting = false;
         self.pending_post_message = None;
         self.post_replies.clear();
@@ -2080,19 +2135,45 @@ impl App {
         attachment.content_type.starts_with("image/")
     }
 
-    /// Ask the background task to download and decode any image attachment
-    /// that is not yet cached, so the message list can show a preview.
+    /// Ask the background task to download and decode an image attachment's
+    /// preview, once. Later calls for the same attachment send nothing, so
+    /// previews are never re-downloaded when messages are appended or reloaded.
+    fn request_preview(&mut self, id: Uuid) {
+        if self.attachment_requested.insert(id) {
+            self.net.send(Command::FetchAttachmentImage { id });
+        }
+    }
+
+    /// Request the previews of every image attachment in the message list that
+    /// has not been requested yet (history, older pages, live messages).
     fn request_missing_previews(&mut self) {
         let missing: Vec<Uuid> = self
             .messages
             .iter()
             .flat_map(|m| m.attachments.iter())
-            .filter(|a| self.is_image(a) && !self.attachment_images.contains_key(&a.id))
+            .filter(|a| self.is_image(a))
             .map(|a| a.id)
             .collect();
         for id in missing {
-            self.net.send(Command::FetchAttachmentImage { id });
+            self.request_preview(id);
         }
+    }
+
+    /// The uploaded texture for a decoded attachment preview. The texture is
+    /// created the first time it is needed and reused every frame after that.
+    /// `None` until the image has been decoded.
+    fn attachment_texture(&mut self, ctx: &egui::Context, id: Uuid) -> Option<egui::TextureHandle> {
+        if let Some(texture) = self.attachment_textures.get(&id) {
+            return Some(texture.clone());
+        }
+        let image = self.attachment_images.get(&id)?;
+        let texture = ctx.load_texture(
+            format!("attachment-{id}"),
+            image.clone(),
+            egui::TextureOptions::LINEAR,
+        );
+        self.attachment_textures.insert(id, texture.clone());
+        Some(texture)
     }
 
     fn select_channel(&mut self, channel: Channel) {
@@ -2215,13 +2296,29 @@ impl App {
         }
     }
 
+    /// Tell a timed-out member why they cannot be heard in voice (ticket #51).
+    /// The server refuses their join and silences them; this is the reason.
+    fn ui_voice_timeout_notice(&self, ui: &mut Ui) {
+        if self.my_timeout_until().is_some() {
+            ui.label(
+                RichText::new(
+                    "You are timed out in this server, so others cannot hear you in voice.",
+                )
+                .small()
+                .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+            );
+        }
+    }
+
     /// The panel shown under the voice channel list while connected: who is
     /// in the channel, who is speaking, and the mute/deafen/disconnect
     /// controls.
     fn ui_voice_panel(&mut self, ui: &mut Ui) {
         let state = self.voice.state();
         let Some(channel_id) = state.channel_id else {
-            // Not connected: surface the last join error, if any.
+            // Not connected: say why a join is refused, then surface the last
+            // join error, if any.
+            self.ui_voice_timeout_notice(ui);
             if let Some(err) = state.error {
                 ui.add_space(6.0);
                 ui.label(
@@ -2257,6 +2354,7 @@ impl App {
             };
             ui.label(RichText::new(status).small().weak());
         });
+        self.ui_voice_timeout_notice(ui);
 
         // Participants: the local user first, then everyone else. Speaking
         // participants are highlighted in the brand colour.
@@ -4550,13 +4648,8 @@ impl App {
         ui.horizontal(|ui| {
             // Image thumbnail, if we have one decoded.
             if self.is_image(attachment) {
-                if let Some(image) = self.attachment_images.get(&attachment.id) {
-                    let texture = ui.ctx().load_texture_cached(
-                        format!("attachment-{}", attachment.id),
-                        egui::Id::unique(attachment.id),
-                        image.clone(),
-                        egui::TextureOptions::LINEAR,
-                    );
+                let ctx = ui.ctx().clone();
+                if let Some(texture) = self.attachment_texture(&ctx, attachment.id) {
                     ui.add(egui::Image::from_texture(&texture).max_size(egui::vec2(32.0, 32.0)));
                 }
             }
@@ -4581,13 +4674,8 @@ impl App {
             ui.add_space(4.0);
             // Image preview, when it is an image and we have it decoded.
             if self.is_image(attachment) {
-                if let Some(image) = self.attachment_images.get(&attachment.id) {
-                    let texture = ui.ctx().load_texture_cached(
-                        format!("attachment-{}", attachment.id),
-                        egui::Id::unique(attachment.id),
-                        image.clone(),
-                        egui::TextureOptions::LINEAR,
-                    );
+                let ctx = ui.ctx().clone();
+                if let Some(texture) = self.attachment_texture(&ctx, attachment.id) {
                     ui.add(egui::Image::from_texture(&texture).max_size(egui::vec2(240.0, 180.0)));
                 }
             }
@@ -4623,11 +4711,70 @@ impl App {
         });
     }
 
+    /// The forum tag manager (ticket #60): add a channel's tags and delete
+    /// them. Only offered to holders of Manage Channels; the server enforces it.
+    fn ui_tag_manager(&mut self, ui: &mut Ui, channel_id: Uuid) {
+        if !self.show_tag_manager {
+            return;
+        }
+        let Some(server_id) = self.current_server.as_ref().map(|s| s.id) else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut delete = None;
+        let chosen = Dialog::new(&mut open, "Forum tags")
+            .message(
+                "Members pick these tags when they create a post. \
+                 Deleting a tag removes it from every post.",
+            )
+            .action("Done", ())
+            .show_with(ui, |ui| {
+                if self.forum_tags.is_empty() {
+                    ui.label(RichText::new("No tags yet.").weak());
+                }
+                for tag in &self.forum_tags {
+                    ui.horizontal(|ui| {
+                        ui.label(&tag.name);
+                        if ui.add(Button::text("Delete")).clicked() {
+                            delete = Some(tag.id);
+                        }
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(TextField::new(&mut self.new_tag_name, "New tag").hint("bug"));
+                    if ui.add(Button::filled("Add")).clicked() {
+                        create = true;
+                    }
+                });
+            });
+        self.show_tag_manager = open && chosen.is_none();
+        if create {
+            let name = self.new_tag_name.trim().to_string();
+            if !name.is_empty() {
+                self.net.send(Command::CreateTag {
+                    server_id,
+                    channel_id,
+                    name,
+                });
+            }
+        }
+        if let Some(tag_id) = delete {
+            self.net.send(Command::DeleteTag {
+                server_id,
+                channel_id,
+                tag_id,
+            });
+        }
+    }
+
     /// A forum channel: the post list with its "New post" form, or one post.
     fn ui_forum(&mut self, ui: &mut Ui) {
         let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
             return;
         };
+        self.ui_tag_manager(ui, channel_id);
 
         if let Some(post) = self.open_post.clone() {
             let post_id = post.id;
@@ -4693,6 +4840,7 @@ impl App {
                     self.post_reply_draft.clear();
                 }
                 ui.label(RichText::new(&post.title).heading());
+                tag_chips(ui, &post.tags);
                 ui.label(RichText::new(post_byline(&post)).small().weak());
                 ui.add_space(8.0);
                 ui.label(&post.content);
@@ -4723,6 +4871,30 @@ impl App {
             ui.add_space(4.0);
             ui.add(TextField::new(content, "Text").multiline(4));
             ui.add_space(4.0);
+            // The tags to put on the post: a checkbox per tag the channel offers
+            // (ticket #60). A tag deleted meanwhile is dropped from the picks.
+            if !self.forum_tags.is_empty() {
+                ui.label(RichText::new("Tags").small().weak());
+                ui.horizontal_wrapped(|ui| {
+                    for tag in &self.forum_tags {
+                        let mut picked = self.post_draft_tags.contains(&tag.id);
+                        if ui.add(Checkbox::new(&mut picked, &tag.name)).clicked() {
+                            if picked {
+                                self.post_draft_tags.push(tag.id);
+                            } else {
+                                self.post_draft_tags.retain(|id| *id != tag.id);
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            let tag_ids: Vec<Uuid> = self
+                .post_draft_tags
+                .iter()
+                .copied()
+                .filter(|id| self.forum_tags.iter().any(|t| t.id == *id))
+                .collect();
             let ready = !self.posting && !title.trim().is_empty() && !content.trim().is_empty();
             let (mut publish, mut cancel) = (false, false);
             ui.horizontal(|ui| {
@@ -4736,6 +4908,7 @@ impl App {
                         channel_id,
                         title: title.clone(),
                         content: content.clone(),
+                        tag_ids,
                     });
                     self.posting = true;
                 }
@@ -4746,6 +4919,13 @@ impl App {
             ui.separator();
         } else if ui.add(Button::filled("New post")).clicked() {
             self.post_draft = Some(Default::default());
+            self.post_draft_tags.clear();
+        }
+        // Only holders of Manage Channels (or the owner) see the tag manager.
+        if self.my_permissions().implies(Permissions::MANAGE_CHANNELS)
+            && ui.add(Button::text("Manage tags")).clicked()
+        {
+            self.show_tag_manager = true;
         }
         ui.add_space(6.0);
 
@@ -4781,6 +4961,7 @@ impl App {
                                 .selectable(false)
                                 .truncate(),
                         );
+                        tag_chips(ui, &post.tags);
                         ui.add(
                             egui::Label::new(RichText::new(post_byline(post)).small().weak())
                                 .selectable(false),
@@ -7535,6 +7716,20 @@ fn sort_posts(posts: &mut [ForumPost], sort: PostSort) {
             posts.sort_by_key(|p| std::cmp::Reverse((p.created_at, p.message_id)));
         }
     }
+}
+
+/// The tags of a forum post, as small chips (ticket #60).
+fn tag_chips(ui: &mut Ui, tags: &[ForumTag]) {
+    if tags.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        for tag in tags {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new(&tag.name).small());
+            });
+        }
+    });
 }
 
 /// Who wrote a forum post, and when.

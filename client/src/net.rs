@@ -9,15 +9,16 @@ use carbonis_protocol::{
     invite_code_from_input, Activity, Attachment, AuditLogResponse, AuthResponse, Channel,
     ChannelFollow, ChannelKind, ChannelOverride, ClientEvent, CompleteOnboardingRequest,
     Conversation, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
-    CreateEventRequest, CreateForumPostRequest, CreateOnboardingQuestionRequest, CreateRoleRequest,
-    CreateServerRequest, CreateThreadRequest, ErrorBody, FollowChannelRequest, ForumPost,
-    ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse,
-    ModerationRequest, OnboardingStatus, Permissions, RegisterRequest, Role, RunningActivity,
-    ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
-    SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, SlashCommand,
-    StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse, WelcomeScreen,
+    CreateEventRequest, CreateForumPostRequest, CreateForumTagRequest,
+    CreateOnboardingQuestionRequest, CreateRoleRequest, CreateServerRequest, CreateThreadRequest,
+    ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, ForumTag, ForumTagsResponse,
+    Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse, ModerationRequest,
+    OnboardingStatus, Permissions, RegisterRequest, Role, RunningActivity, ScheduledEvent,
+    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetChannelOverridesRequest,
+    SetInterestRequest, SetMemberRolesRequest, SlashCommand, StageSpeakerRequest,
+    StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse, TimeoutMemberRequest,
+    UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, VoiceTokenResponse, WelcomeScreen,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
@@ -150,6 +151,25 @@ pub enum Command {
         channel_id: Uuid,
         title: String,
         content: String,
+        /// The channel's tags picked for the post (ticket #60).
+        tag_ids: Vec<Uuid>,
+    },
+    /// The tags a forum channel offers (ticket #60).
+    LoadTags {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Add a tag to a forum channel. Needs Manage Channels (ticket #60).
+    CreateTag {
+        server_id: Uuid,
+        channel_id: Uuid,
+        name: String,
+    },
+    /// Delete a forum tag; it leaves every post (ticket #60).
+    DeleteTag {
+        server_id: Uuid,
+        channel_id: Uuid,
+        tag_id: Uuid,
     },
     /// The replies of one forum post, oldest first (ticket #58).
     LoadPostReplies {
@@ -481,6 +501,18 @@ pub enum Event {
     },
     /// The caller's new post was refused; the draft is kept.
     PostFailed(String),
+    /// The tags of a forum channel, by name (ticket #60).
+    Tags {
+        channel_id: Uuid,
+        tags: Vec<ForumTag>,
+    },
+    /// A tag was added to a forum channel (ticket #60).
+    TagCreated(ForumTag),
+    /// A tag was deleted from a forum channel and from its posts (ticket #60).
+    TagDeleted {
+        channel_id: Uuid,
+        tag_id: Uuid,
+    },
     /// The threads of a channel, newest activity first (ticket #20).
     Threads {
         channel_id: Uuid,
@@ -565,6 +597,8 @@ pub enum Event {
         width: u32,
         height: u32,
     },
+    /// An attachment's preview download failed, so it can be requested again.
+    AttachmentImageFailed(Uuid),
     /// An attachment was downloaded and saved to disk (ticket #21).
     AttachmentDownloaded(String),
     /// The Activities registered on the server (ticket #17).
@@ -1004,13 +1038,20 @@ async fn handle_command(
             let Some(token) = state.token.clone() else {
                 return;
             };
-            if let Some((rgba, width, height)) = fetch_attachment_image(state, id, &token).await {
-                send(Event::AttachmentImage {
+            match fetch_attachment_image(state, id, &token).await {
+                Ok(Some((rgba, width, height))) => send(Event::AttachmentImage {
                     id,
                     rgba,
                     width,
                     height,
-                });
+                }),
+                // Not an image we can show: the file keeps only its download chip.
+                Ok(None) => {}
+                // The download failed: let a later message list load retry it.
+                Err(e) => {
+                    tracing::debug!("attachment preview {id} failed: {e}");
+                    send(Event::AttachmentImageFailed(id));
+                }
             }
         }
         Command::DownloadAttachment { id, filename, path } => {
@@ -1045,16 +1086,70 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::LoadTags {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags");
+            match get_json::<ForumTagsResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::Tags {
+                    channel_id,
+                    tags: page.tags,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateTag {
+            server_id,
+            channel_id,
+            name,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = CreateForumTagRequest { name };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags");
+            match post_json::<_, ForumTag>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
+            {
+                Ok(tag) => send(Event::TagCreated(tag)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::DeleteTag {
+            server_id,
+            channel_id,
+            tag_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags/{tag_id}");
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(()) => send(Event::TagDeleted { channel_id, tag_id }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
         Command::CreatePost {
             server_id,
             channel_id,
             title,
             content,
+            tag_ids,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = CreateForumPostRequest { title, content };
+            let body = CreateForumPostRequest {
+                title,
+                content,
+                tag_ids,
+            };
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
             match post_json::<_, ForumPost>(
                 &state.http,
@@ -1103,6 +1198,7 @@ async fn handle_command(
             let body = CreateForumPostRequest {
                 title: String::new(),
                 content,
+                tag_ids: Vec::new(),
             };
             let path =
                 format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
@@ -2704,7 +2800,6 @@ fn guess_content_type(path: &std::path::Path) -> &'static str {
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
         Some("txt") => "text/plain",
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
@@ -2752,26 +2847,41 @@ async fn upload_attachment_file(
 }
 
 /// Download an attachment's bytes and decode them to RGBA for an inline image
-/// preview. Returns `None` if the download fails or the bytes are not a
-/// decodable image.
+/// preview. `Err` means the download failed (worth retrying later); `Ok(None)`
+/// means the bytes are not an image we can decode (never worth retrying).
 async fn fetch_attachment_image(
     state: &State,
     id: Uuid,
     token: &str,
-) -> Option<(Vec<u8>, u32, u32)> {
+) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
     let url = format!(
         "{}/api/attachments/{id}",
         state.base_url.trim_end_matches('/')
     );
-    let resp = state.http.get(&url).bearer_auth(token).send().await.ok()?;
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(net_err)?;
     if !resp.status().is_success() {
-        return None;
+        return Err(api_error(resp).await);
     }
-    let bytes = resp.bytes().await.ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let rgba = img.to_rgba8();
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    // Decoding is CPU-bound, so keep it off the async worker threads.
+    let decoded = tokio::task::spawn_blocking(move || {
+        image::load_from_memory(&bytes)
+            .ok()
+            .map(|img| img.to_rgba8())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(rgba) = decoded else {
+        return Ok(None);
+    };
     let (width, height) = rgba.dimensions();
-    Some((rgba.into_raw(), width, height))
+    Ok(Some((rgba.into_raw(), width, height)))
 }
 
 /// Download an attachment's bytes and write them to `path`. Returns the server
