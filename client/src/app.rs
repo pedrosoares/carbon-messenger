@@ -39,6 +39,10 @@ const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x00, 0xC9, 0xA
 /// The timeout the dialog offers first: ten minutes.
 const DEFAULT_TIMEOUT_SECS: i64 = 10 * 60;
 
+/// The longest timeout the dialog accepts, in minutes: 28 days, the server's
+/// `MAX_TIMEOUT_SECS`.
+const MAX_TIMEOUT_MINUTES: i64 = 28 * 24 * 60;
+
 /// The durations the timeout dialog offers, as (label, seconds).
 const TIMEOUT_PRESETS: &[(&str, i64)] = &[
     ("10 minutes", 10 * 60),
@@ -537,6 +541,8 @@ pub struct App {
     timeout_target: Option<Uuid>,
     /// The duration picked in the timeout dialog, in seconds.
     timeout_duration_secs: i64,
+    /// The text typed in the dialog's Minutes field, kept as typed.
+    timeout_minutes_text: String,
     /// The member whose timeout is about to be ended early.
     end_timeout_target: Option<Uuid>,
     /// The reason typed in either timeout dialog, for the audit log.
@@ -716,6 +722,7 @@ impl App {
             confirm_delete_role: None,
             timeout_target: None,
             timeout_duration_secs: DEFAULT_TIMEOUT_SECS,
+            timeout_minutes_text: (DEFAULT_TIMEOUT_SECS / 60).to_string(),
             end_timeout_target: None,
             moderation_reason: String::new(),
             audit_entries: Vec::new(),
@@ -3964,6 +3971,7 @@ impl App {
             } else {
                 self.timeout_target = Some(user_id);
                 self.timeout_duration_secs = DEFAULT_TIMEOUT_SECS;
+                self.timeout_minutes_text = (DEFAULT_TIMEOUT_SECS / 60).to_string();
             }
         }
         // Open a direct message with the chosen member (ticket #47).
@@ -6340,45 +6348,53 @@ impl App {
                             };
                             if ui.add(button).clicked() {
                                 self.timeout_duration_secs = *secs;
+                                self.timeout_minutes_text = (secs / 60).to_string();
                             }
                         }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label("Minutes:");
-                        let mut minutes = self.timeout_duration_secs.div_euclid(60).to_string();
-                        let field = TextField::new(&mut minutes, "").hint("10");
-                        if ui.add(field).changed() {
-                            self.timeout_duration_secs = minutes
-                                .trim()
-                                .parse::<i64>()
-                                .map(|m| m.saturating_mul(60))
-                                .unwrap_or(DEFAULT_TIMEOUT_SECS);
-                        }
+                        ui.add(TextField::new(&mut self.timeout_minutes_text, "").hint("10"));
                     });
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format_duration(self.timeout_duration_secs))
-                            .small()
-                            .weak(),
-                    );
+                    match parse_timeout_minutes(&self.timeout_minutes_text) {
+                        Ok(minutes) => {
+                            self.timeout_duration_secs = minutes * 60;
+                            ui.label(
+                                RichText::new(format_duration(self.timeout_duration_secs))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        Err(message) => {
+                            ui.label(
+                                RichText::new(message)
+                                    .small()
+                                    .color(ui.visuals().error_fg_color),
+                            );
+                        }
+                    }
                     ui.add_space(8.0);
                     reason_field(ui, &mut self.moderation_reason);
                 });
             // Only close on an answer: `chosen` is `None` on every frame the
-            // dialog is simply still open.
+            // dialog is simply still open. An invalid length sends nothing and
+            // keeps the dialog open, showing the allowed range.
             if chosen.is_some() {
-                if let (Some(server), Some(target)) =
-                    (self.current_server.as_ref(), self.timeout_target)
-                {
-                    self.net.send(Command::TimeoutMember {
-                        server_id: server.id,
-                        user_id: target,
-                        duration_secs: self.timeout_duration_secs,
-                        reason: typed_reason(&self.moderation_reason),
-                    });
+                if let Ok(minutes) = parse_timeout_minutes(&self.timeout_minutes_text) {
+                    if let (Some(server), Some(target)) =
+                        (self.current_server.as_ref(), self.timeout_target)
+                    {
+                        self.net.send(Command::TimeoutMember {
+                            server_id: server.id,
+                            user_id: target,
+                            duration_secs: minutes * 60,
+                            reason: typed_reason(&self.moderation_reason),
+                        });
+                    }
+                    self.timeout_target = None;
                 }
-                self.timeout_target = None;
             } else if !open {
                 self.timeout_target = None;
             }
@@ -7396,6 +7412,17 @@ fn typed_reason(reason: &str) -> Option<String> {
     Some(reason.trim().to_string()).filter(|r| !r.is_empty())
 }
 
+/// The whole minutes the timeout dialog's Minutes field holds, from 1 to
+/// [`MAX_TIMEOUT_MINUTES`]. The error names the allowed range.
+fn parse_timeout_minutes(text: &str) -> Result<i64, String> {
+    match text.trim().parse::<i64>() {
+        Ok(minutes) if (1..=MAX_TIMEOUT_MINUTES).contains(&minutes) => Ok(minutes),
+        _ => Err(format!(
+            "Enter whole minutes from 1 to {MAX_TIMEOUT_MINUTES} (28 days)."
+        )),
+    }
+}
+
 /// Format a duration in seconds the way the timeout dialog shows it.
 fn format_duration(secs: i64) -> String {
     let secs = secs.max(0);
@@ -7558,5 +7585,30 @@ mod tests {
         assert!(same_local_day(now, now));
         // More than 24 hours ahead is always a different local day.
         assert!(!same_local_day(now, now + 25 * 3_600 * 1_000));
+    }
+
+    #[test]
+    fn timeout_minutes_accept_whole_minutes_in_range() {
+        assert_eq!(parse_timeout_minutes("45"), Ok(45));
+        assert_eq!(parse_timeout_minutes(" 1 "), Ok(1));
+        assert_eq!(parse_timeout_minutes("40320"), Ok(40_320));
+    }
+
+    #[test]
+    fn timeout_minutes_refuse_empty_zero_non_numeric_and_too_long() {
+        for text in [
+            "",
+            "   ",
+            "0",
+            "-5",
+            "40321",
+            "1.5",
+            "ten",
+            "99999999999999999999",
+        ] {
+            assert!(parse_timeout_minutes(text).is_err(), "accepted {text:?}");
+        }
+        let message = parse_timeout_minutes("0").unwrap_err();
+        assert!(message.contains("1 to 40320"), "{message}");
     }
 }
