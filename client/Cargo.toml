@@ -49,6 +49,9 @@ tao = { version = "0.34", features = ["x11"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+# Game streaming (ticket #29): the X11 window list and window capture, in pure
+# Rust. X11 windows include XWayland windows on a Wayland desktop.
+x11rb = "0.13"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

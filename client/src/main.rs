@@ -8,6 +8,7 @@ mod config;
 mod net;
 mod ptt;
 mod slash;
+mod stream;
 mod voice;
 
 fn main() -> eframe::Result {

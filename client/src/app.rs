@@ -27,6 +27,7 @@ use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
 use crate::slash;
+use crate::stream;
 use crate::voice::{PttControl, VoiceManager, VoiceStatus, VOLUME_MAX, VOLUME_MIN};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
@@ -242,6 +243,18 @@ impl EventEditor {
             place: String::new(),
         }
     }
+}
+
+/// The "Stream a game" dialog (ticket #29): the window to share and the frame
+/// rate, with the windows the streamer can pick from.
+struct StreamDialog {
+    /// The picked window's id.
+    window: Option<u32>,
+    /// The frame rate: one of [`stream::FRAME_RATES`].
+    fps: u32,
+    windows: Vec<stream::WindowInfo>,
+    /// Why the windows could not be listed, shown in the dialog.
+    list_error: Option<String>,
 }
 
 /// The announcement channel whose follows are being managed, with the target
@@ -584,6 +597,10 @@ pub struct App {
     ptt_error: Option<String>,
     /// The voice settings dialog is open.
     voice_settings_open: bool,
+    /// The "Stream a game" dialog, while it is open (ticket #29).
+    stream_dialog: Option<StreamDialog>,
+    /// The picture of the stream being watched, with the frame number it shows.
+    watch_texture: Option<(u64, egui::TextureHandle)>,
     /// The dialog is waiting for the next key press to bind.
     ptt_capturing: bool,
 }
@@ -756,6 +773,8 @@ impl App {
             ptt_hotkeys,
             ptt_error,
             voice_settings_open: false,
+            stream_dialog: None,
+            watch_texture: None,
             ptt_capturing: false,
         }
     }
@@ -1005,6 +1024,7 @@ impl App {
                 url,
                 token,
                 can_publish,
+                can_stream,
             } => {
                 // The server checked join permission before issuing the token;
                 // connect to the media server with it. A listen-only token
@@ -1021,6 +1041,7 @@ impl App {
                     channel_id,
                     self.session.noise_suppression,
                     can_publish,
+                    can_stream,
                 );
             }
             // The live state of a stage channel changed (ticket #11). Update
@@ -2233,6 +2254,48 @@ impl App {
         }
     }
 
+    /// Opens the "Stream a game" dialog with the windows that can be picked
+    /// (ticket #29).
+    fn open_stream_dialog(&mut self) {
+        let (windows, list_error) = match stream::list_windows() {
+            Ok(windows) => (windows, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
+        self.stream_dialog = Some(StreamDialog {
+            window: None,
+            fps: stream::FRAME_RATES[1],
+            windows,
+            list_error,
+        });
+    }
+
+    /// The picture of the stream being watched (ticket #29). The texture is
+    /// only re-uploaded when a new frame has arrived.
+    fn ui_watched_stream(&mut self, ui: &mut Ui) {
+        let Some((seq, image)) = self.voice.watched_frame() else {
+            ui.label(RichText::new("Waiting for the stream…").small().weak());
+            return;
+        };
+        let up_to_date = self.watch_texture.as_ref().is_some_and(|(s, _)| *s == seq);
+        if !up_to_date {
+            let image = (*image).clone();
+            let handle = match self.watch_texture.take() {
+                Some((_, mut handle)) => {
+                    handle.set(image, egui::TextureOptions::LINEAR);
+                    handle
+                }
+                None => {
+                    ui.ctx()
+                        .load_texture("watched-stream", image, egui::TextureOptions::LINEAR)
+                }
+            };
+            self.watch_texture = Some((seq, handle));
+        }
+        if let Some((_, handle)) = &self.watch_texture {
+            ui.add(egui::Image::new(handle).max_width(ui.available_width()));
+        }
+    }
+
     /// Tell a timed-out member why they cannot be heard in voice (ticket #51).
     /// The server refuses their join and silences them; this is the reason.
     fn ui_voice_timeout_notice(&self, ui: &mut Ui) {
@@ -2310,6 +2373,9 @@ impl App {
                 if p.muted {
                     ui.label(RichText::new("(muted)").small().weak());
                 }
+                if p.streaming {
+                    ui.label(RichText::new("(streaming)").small().weak());
+                }
             });
             // Per-user receive volume: how loudly *this* listener hears that
             // participant. Only for other people; your own voice is not
@@ -2325,6 +2391,24 @@ impl App {
                     self.voice.set_volume(p.identity.clone(), volume);
                 }
             }
+            // Viewers pick whose stream to watch; one at a time (ticket #29).
+            if p.streaming && !p.is_self {
+                let watching_this = state.watching.as_deref() == Some(p.identity.as_str());
+                if watching_this {
+                    if ui.small_button("Stop watching").clicked() {
+                        self.voice.stop_watching();
+                    }
+                } else if ui.small_button("Watch stream").clicked() {
+                    self.voice.watch(p.identity.clone());
+                }
+            }
+        }
+
+        // The stream being watched, shown under the participants (ticket #29).
+        if state.watching.is_some() {
+            self.ui_watched_stream(ui);
+        } else {
+            self.watch_texture = None;
         }
 
         // The controls wrap so they never overflow the narrow sidebar: Mute
@@ -2355,6 +2439,36 @@ impl App {
         });
         if ui.small_button("Disconnect").clicked() {
             self.voice.leave();
+        }
+
+        // Game streaming (ticket #29): share a running game's window into the
+        // call. Only members the server let stream see the control.
+        if state.can_stream {
+            ui.add_space(4.0);
+            match &state.streaming {
+                Some(info) => {
+                    ui.label(
+                        RichText::new(format!("Streaming {} at {} fps", info.title, info.fps))
+                            .small(),
+                    );
+                    ui.label(RichText::new(stream::GAME_AUDIO_UNAVAILABLE).small().weak());
+                    if ui.small_button("Stop streaming").clicked() {
+                        self.voice.stop_stream();
+                    }
+                }
+                None => {
+                    if ui.small_button("Stream a game").clicked() {
+                        self.open_stream_dialog();
+                    }
+                }
+            }
+        }
+        if let Some(err) = &state.stream_error {
+            ui.label(
+                RichText::new(err)
+                    .small()
+                    .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+            );
         }
 
         // Push-to-talk hint (ticket #26): tell the user the key is live while
@@ -6774,6 +6888,69 @@ impl App {
         } else if !channel {
             // Closed without creating: the next dialog starts on text again.
             self.create_channel_kind = ChannelKind::Text;
+        }
+
+        // Stream a game (ticket #29): the window to share and the frame rate.
+        // Game audio is not captured yet, and the dialog says so.
+        if let Some(mut dialog) = self.stream_dialog.take() {
+            let mut open = true;
+            let chosen = Dialog::new(&mut open, "Stream a game")
+                .action("Start streaming", ())
+                .cancel("Cancel")
+                .show_with(ui, |ui| {
+                    if let Some(err) = &dialog.list_error {
+                        ui.label(
+                            RichText::new(err)
+                                .small()
+                                .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+                        );
+                    } else if dialog.windows.is_empty() {
+                        ui.label(
+                            RichText::new("No windows are open that can be streamed.")
+                                .small()
+                                .weak(),
+                        );
+                    }
+                    let mut window = dialog.window;
+                    let mut select = Select::new(&mut window, "Window");
+                    for w in &dialog.windows {
+                        select = select.option(Some(w.id), w.title.clone());
+                    }
+                    ui.horizontal(|ui| {
+                        ui.set_width(280.0);
+                        ui.add(select);
+                    });
+                    dialog.window = window;
+                    ui.add_space(4.0);
+                    let mut fps = dialog.fps;
+                    let mut select = Select::new(&mut fps, "Frame rate");
+                    for rate in stream::FRAME_RATES {
+                        select = select.option(rate, format!("{rate} fps"));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.set_width(280.0);
+                        ui.add(select);
+                    });
+                    dialog.fps = fps;
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(stream::GAME_AUDIO_UNAVAILABLE).small().weak());
+                });
+            if chosen.is_some() {
+                match dialog
+                    .window
+                    .and_then(|id| dialog.windows.iter().find(|w| w.id == id))
+                {
+                    Some(w) => {
+                        self.voice.start_stream(w.id, w.title.clone(), dialog.fps);
+                    }
+                    None => {
+                        self.toasts.add(Toast::new("Pick a window to stream."));
+                        self.stream_dialog = Some(dialog);
+                    }
+                }
+            } else if open {
+                self.stream_dialog = Some(dialog);
+            }
         }
 
         // Start a thread from a message (ticket #20): the title of the new
