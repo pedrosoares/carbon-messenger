@@ -2414,14 +2414,25 @@ impl App {
         // The controls wrap so they never overflow the narrow sidebar: Mute
         // and Deafen share a row when they fit, Disconnect gets its own row.
         ui.add_space(4.0);
+        // A listen-only member (no Speak, or a stage audience member) has no
+        // microphone to mute, so Mute is not offered (ticket #54).
+        if state.listen_only {
+            ui.label(
+                RichText::new("Listen only: you can hear others but not speak.")
+                    .small()
+                    .weak(),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
-            let mute_label = if state.muted { "Unmute" } else { "Mute" };
-            if ui
-                .small_button(mute_label)
-                .on_hover_text("Stop others hearing you")
-                .clicked()
-            {
-                self.voice.set_muted(!state.muted);
+            if !state.listen_only {
+                let mute_label = if state.muted { "Unmute" } else { "Mute" };
+                if ui
+                    .small_button(mute_label)
+                    .on_hover_text("Stop others hearing you")
+                    .clicked()
+                {
+                    self.voice.set_muted(!state.muted);
+                }
             }
             let deafen_label = if state.deafened { "Undeafen" } else { "Deafen" };
             if ui

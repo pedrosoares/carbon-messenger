@@ -90,6 +90,10 @@ pub struct VoiceState {
     pub channel_id: Option<uuid::Uuid>,
     pub muted: bool,
     pub deafened: bool,
+    /// True when the token does not allow publishing (no Speak, or a stage
+    /// audience member): the user hears the channel but cannot talk, so the
+    /// panel offers no Mute control (ticket #54).
+    pub listen_only: bool,
     /// Whether microphone noise suppression is currently applied.
     pub noise_suppression: bool,
     /// Everyone in the channel, the local user first.
@@ -132,6 +136,7 @@ impl VoiceState {
     fn fail_join(&mut self, err: String) {
         self.status = VoiceStatus::Disconnected;
         self.channel_id = None;
+        self.listen_only = false;
         self.participants.clear();
         self.error = Some(format!("Could not connect: {err}"));
         self.clear_streams();
@@ -511,6 +516,7 @@ async fn do_join<C, Fut>(
                 s.finish_join(channel_id, muted, deafened);
                 s.noise_suppression = noise_suppression;
                 s.can_stream = can_stream;
+                s.listen_only = !can_publish;
             }
             ctx.request_repaint();
             // Re-apply the user's flags to the fresh room.
@@ -669,6 +675,7 @@ async fn run(
                                 let mut s = state.lock().unwrap();
                                 s.status = VoiceStatus::Disconnected;
                                 s.channel_id = None;
+                                s.listen_only = false;
                                 s.participants.clear();
                                 s.clear_streams();
                             }
@@ -698,6 +705,7 @@ async fn run(
                                 let mut s = state.lock().unwrap();
                                 s.status = VoiceStatus::Disconnected;
                                 s.channel_id = None;
+                                s.listen_only = false;
                                 s.participants.clear();
                                 s.clear_streams();
                             }
@@ -1822,6 +1830,20 @@ mod tests {
         assert_eq!(s.channel_id, None);
         assert!(s.participants.is_empty());
         assert!(s.error.as_deref().unwrap().contains("media server refused"));
+    }
+
+    /// A failed join leaves no listen-only state behind (ticket #54).
+    #[test]
+    fn listen_only_flag_is_cleared_when_the_join_fails() {
+        let mut state = VoiceState {
+            status: VoiceStatus::Connected,
+            channel_id: Some(uuid::Uuid::new_v4()),
+            listen_only: true,
+            ..Default::default()
+        };
+        state.fail_join("no route".into());
+        assert!(!state.listen_only);
+        assert_eq!(state.status, VoiceStatus::Disconnected);
     }
 
     /// A successful rejoin shows the new channel and keeps the mute and
