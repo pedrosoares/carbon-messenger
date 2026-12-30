@@ -4206,11 +4206,16 @@ impl App {
                 }
                 ui.separator();
 
-                // Channels header with a create button
+                // Channels header with a create button (shown only to members
+                // with Create Channel; the server refuses the request otherwise).
+                let can_create_channel = self.my_permissions().implies(Permissions::CREATE_CHANNEL);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("TEXT CHANNELS").small().weak());
-                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
-                    if add.clicked() {
+                    if can_create_channel
+                        && ui
+                            .add(IconButton::new(icon::ADD, "Create channel"))
+                            .clicked()
+                    {
                         self.show_create_channel = true;
                     }
                 });
@@ -4236,8 +4241,11 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("VOICE CHANNELS").small().weak());
-                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
-                    if add.clicked() {
+                    if can_create_channel
+                        && ui
+                            .add(IconButton::new(icon::ADD, "Create channel"))
+                            .clicked()
+                    {
                         self.show_create_channel = true;
                     }
                 });
@@ -4267,8 +4275,11 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("STAGE CHANNELS").small().weak());
-                    let add = ui.add(IconButton::new(icon::ADD, "Create channel"));
-                    if add.clicked() {
+                    if can_create_channel
+                        && ui
+                            .add(IconButton::new(icon::ADD, "Create channel"))
+                            .clicked()
+                    {
                         self.show_create_channel = true;
                     }
                 });
@@ -7151,20 +7162,16 @@ impl App {
                         .hint("game-strategy"),
                 );
                 ui.add_space(4.0);
-                // The kind picker is a carbonis_ui::Select: the raw
-                // egui::ComboBox popup renders behind the Dialog, so its
-                // options cannot be clicked (the #63 fix pattern).
+                // The kind picker is inline radio buttons inside the dialog
+                // body. A popup (ComboBox or Select) opens on a layer behind
+                // the Dialog, so its options cannot be clicked (#63).
                 let mut kind = self.create_channel_kind;
-                let mut select = Select::new(&mut kind, "Channel kind");
-                select = select.option(ChannelKind::Text, "Text channel");
-                select = select.option(ChannelKind::Voice, "Voice channel");
-                select = select.option(ChannelKind::Announcement, "Announcement channel");
-                select = select.option(ChannelKind::Forum, "Forum channel");
-                select = select.option(ChannelKind::Stage, "Stage channel");
-                ui.horizontal(|ui| {
-                    ui.set_width(280.0);
-                    ui.add(select);
-                });
+                ui.label(RichText::new("Channel kind").small().weak());
+                ui.radio_value(&mut kind, ChannelKind::Text, "Text channel");
+                ui.radio_value(&mut kind, ChannelKind::Voice, "Voice channel");
+                ui.radio_value(&mut kind, ChannelKind::Announcement, "Announcement channel");
+                ui.radio_value(&mut kind, ChannelKind::Forum, "Forum channel");
+                ui.radio_value(&mut kind, ChannelKind::Stage, "Stage channel");
                 self.create_channel_kind = kind;
                 if kind == ChannelKind::Forum {
                     ui.label(
