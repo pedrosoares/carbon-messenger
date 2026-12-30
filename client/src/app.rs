@@ -438,6 +438,8 @@ pub struct App {
     posts: Vec<ForumPost>,
     /// How the post list is ordered: Latest activity by default (ticket #59).
     post_sort: PostSort,
+    /// Show only the posts carrying this tag; `None` shows all posts (ticket #61).
+    post_tag_filter: Option<Uuid>,
     /// The post being read; `None` shows the list.
     open_post: Option<ForumPost>,
     /// The "New post" form, when open: (title, text).
@@ -707,6 +709,7 @@ impl App {
             scroll_pending: false,
             posts: Vec::new(),
             post_sort: PostSort::default(),
+            post_tag_filter: None,
             open_post: None,
             post_draft: None,
             forum_tags: Vec::new(),
@@ -973,6 +976,9 @@ impl App {
                 if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
                     self.forum_tags.retain(|t| t.id != tag_id);
                     self.post_draft_tags.retain(|id| *id != tag_id);
+                    if self.post_tag_filter == Some(tag_id) {
+                        self.post_tag_filter = None;
+                    }
                     for post in self.posts.iter_mut().chain(self.open_post.iter_mut()) {
                         post.tags.retain(|t| t.id != tag_id);
                     }
@@ -2019,6 +2025,7 @@ impl App {
     /// Drop everything belonging to the forum channel that was open.
     fn clear_forum(&mut self) {
         self.posts.clear();
+        self.post_tag_filter = None;
         self.open_post = None;
         self.post_draft = None;
         self.post_draft_tags.clear();
@@ -4943,8 +4950,31 @@ impl App {
             self.post_sort = sort;
             sort_posts(&mut self.posts, sort);
         }
+        // The tag filter (ticket #61) narrows the list shown; it keeps the order
+        // the sort picked, and "All tags" clears it.
+        if !self.forum_tags.is_empty() {
+            ui.add_space(4.0);
+            let mut tag_filter = self.post_tag_filter;
+            let mut filter = Select::new(&mut tag_filter, "Filter by tag").hint("All tags");
+            filter = filter.option(None, "All tags".to_string());
+            for tag in &self.forum_tags {
+                filter = filter.option(Some(tag.id), tag.name.clone());
+            }
+            ui.horizontal(|ui| {
+                ui.set_width(280.0);
+                ui.add(filter);
+            });
+            self.post_tag_filter = tag_filter;
+        }
         ui.add_space(6.0);
 
+        let filter = self.post_tag_filter;
+        let shown: Vec<ForumPost> = self
+            .posts
+            .iter()
+            .filter(|p| filter.is_none_or(|id| p.tags.iter().any(|t| t.id == id)))
+            .cloned()
+            .collect();
         let mut open = None;
         scroll_area(ui.ctx())
             .id_salt(channel_id)
@@ -4952,8 +4982,10 @@ impl App {
             .show(ui, |ui| {
                 if self.posts.is_empty() {
                     ui.label(RichText::new("No posts yet.").weak());
+                } else if shown.is_empty() {
+                    ui.label(RichText::new("No posts with this tag.").weak());
                 }
-                for post in &self.posts {
+                for post in &shown {
                     let row = egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(
