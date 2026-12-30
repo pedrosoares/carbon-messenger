@@ -1096,10 +1096,10 @@ pub struct VoiceTokenResponse {
     /// not publish the camera when this is false: the media server would
     /// reject the publish.
     pub can_publish_video: bool,
-    /// Whether the token allows streaming a screen or game (video and its
-    /// audio). The server sets this from the member's Stream permission and,
-    /// in a stage channel, from whether they are a speaker. The client must
-    /// not publish a stream when this is false.
+    /// Whether the token allows sharing a screen, window or game. The server
+    /// sets this from the member's Stream permission and, in a stage channel,
+    /// from whether they are a speaker (tickets #28, #29). Missing in
+    /// responses from older servers, which means no share.
     #[serde(default)]
     pub can_stream: bool,
 }

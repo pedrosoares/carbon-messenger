@@ -568,6 +568,7 @@ pub enum Event {
         can_publish: bool,
         /// Whether the token allows publishing webcam video (ticket #9).
         can_publish_video: bool,
+        /// Whether the user may share a screen here (ticket #28).
         can_stream: bool,
     },
     /// The live state of a stage channel (ticket #11): speakers, raised
