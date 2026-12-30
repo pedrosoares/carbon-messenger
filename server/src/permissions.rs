@@ -78,6 +78,10 @@ pub enum Action {
     /// Manage a stage channel: invite speakers, move them back to the
     /// audience, and start or end the stage with a topic (ticket #11).
     ManageStage,
+    /// Share a screen or game into a voice channel (streaming).
+    Stream,
+    /// Add and delete a forum channel's tags (ticket #60).
+    ManageChannels,
 }
 
 impl Action {
@@ -101,6 +105,8 @@ impl Action {
             Action::Speak => Permissions::SPEAK,
             Action::Video => Permissions::VIDEO,
             Action::ManageStage => Permissions::MANAGE_STAGE,
+            Action::Stream => Permissions::STREAM,
+            Action::ManageChannels => Permissions::MANAGE_CHANNELS,
         }
     }
 }
@@ -188,6 +194,24 @@ pub async fn role_context(
         permissions,
         highest_position,
     }))
+}
+
+/// True when `permissions` carries a management or moderation bit.
+///
+/// Onboarding may only grant roles without such permissions, so answering
+/// questions can never hand out power over the server (ticket #32).
+pub fn is_privileged(permissions: Permissions) -> bool {
+    const PRIVILEGED: u64 = Permissions::ADMINISTRATOR.0
+        | Permissions::MANAGE_SERVER.0
+        | Permissions::MANAGE_ROLES.0
+        | Permissions::KICK_MEMBERS.0
+        | Permissions::BAN_MEMBERS.0
+        | Permissions::TIMEOUT_MEMBERS.0
+        | Permissions::MANAGE_EVENTS.0
+        | Permissions::MANAGE_WEBHOOKS.0
+        | Permissions::MANAGE_AUTOMOD.0
+        | Permissions::MANAGE_CHANNELS.0;
+    (permissions.0 & PRIVILEGED) != 0
 }
 
 /// Check whether `user_id` may perform `action` on the given server (and

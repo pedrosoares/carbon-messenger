@@ -86,6 +86,53 @@ pub struct ForumPost {
     /// The id of that message, which is what a search hit points at.
     pub message_id: i64,
     pub created_at: i64,
+    /// The time of the newest reply, or the post's creation time when it has
+    /// none (ticket #59). The "Latest activity" order uses it.
+    pub last_activity_at: i64,
+    /// The forum tags picked for this post (ticket #60), by name order.
+    #[serde(default)]
+    pub tags: Vec<ForumTag>,
+}
+
+/// A tag a forum channel's managers define, which members put on posts
+/// (ticket #60). Useful for bug reports and feedback.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumTag {
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub name: String,
+}
+
+/// Adding a tag to a forum channel. Needs Manage Channels.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateForumTagRequest {
+    /// 1-30 characters, unique within the channel.
+    pub name: String,
+}
+
+/// The tags of a forum channel, by name.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForumTagsResponse {
+    pub tags: Vec<ForumTag>,
+}
+
+/// How a forum channel's post list is ordered (ticket #59).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostSort {
+    /// By the time of the newest reply, or the post's creation time when it
+    /// has none. Replies move a post to the top.
+    #[default]
+    LatestActivity,
+    /// By creation time. Replies do not move a post.
+    Newest,
+}
+
+/// The query of the post list: how to order it.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct ListPostsQuery {
+    #[serde(default)]
+    pub sort: PostSort,
 }
 
 /// Creating a forum post.
@@ -95,12 +142,16 @@ pub struct CreateForumPostRequest {
     pub title: String,
     /// 1-2000 characters.
     pub content: String,
+    /// The channel's tags to put on the post (ticket #60). Only used when a
+    /// post is created; replies leave it empty.
+    #[serde(default)]
+    pub tag_ids: Vec<Uuid>,
 }
 
 /// The posts of a forum channel.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ForumPostsResponse {
-    /// Newest first.
+    /// In the order asked for by `ListPostsQuery::sort`.
     pub posts: Vec<ForumPost>,
 }
 
@@ -278,7 +329,7 @@ impl Permissions {
     pub const PRIORITY_SPEAKER: Self = Self(1u64 << 12);
     /// Turn on the camera (video; enforced by a later ticket).
     pub const VIDEO: Self = Self(1u64 << 13);
-    /// Share a screen or game (streaming; enforced by a later ticket).
+    /// Share a screen or game into a voice channel (streaming, ticket #29).
     pub const STREAM: Self = Self(1u64 << 14);
     /// Create, edit and cancel the server's scheduled events.
     pub const MANAGE_EVENTS: Self = Self(1u64 << 15);
@@ -294,6 +345,9 @@ impl Permissions {
     /// Manage a stage channel: invite speakers, move them back to the
     /// audience, and start or end the stage with a topic (ticket #11).
     pub const MANAGE_STAGE: Self = Self(1u64 << 20);
+    /// Manage a forum channel's tags: add and delete them (ticket #60). Not
+    /// part of [`Permissions::DEFAULT`]; the server owner always holds it.
+    pub const MANAGE_CHANNELS: Self = Self(1u64 << 21);
     /// Holds every permission, present and future.
     pub const ADMINISTRATOR: Self = Self(1u64 << 63);
 
@@ -371,6 +425,7 @@ pub const PERMISSION_BITS: &[(Permissions, &str)] = &[
     (Permissions::MANAGE_AUTOMOD, "Manage AutoMod"),
     (Permissions::VIEW_AUDIT_LOG, "View Audit Log"),
     (Permissions::MANAGE_STAGE, "Manage Stage"),
+    (Permissions::MANAGE_CHANNELS, "Manage Channels"),
     (Permissions::ADMINISTRATOR, "Administrator"),
 ];
 
@@ -520,6 +575,16 @@ pub enum SearchPlace {
         server_name: String,
         channel_id: Uuid,
         channel_name: String,
+    },
+    /// A post in a forum channel (ticket #62), found by its title, its text
+    /// or one of its replies. Clicking opens the post.
+    Post {
+        server_id: Uuid,
+        server_name: String,
+        channel_id: Uuid,
+        channel_name: String,
+        post_id: Uuid,
+        post_title: String,
     },
     /// A message in a DM/group conversation.
     Dm {
@@ -1031,6 +1096,12 @@ pub struct VoiceTokenResponse {
     /// not publish the camera when this is false: the media server would
     /// reject the publish.
     pub can_publish_video: bool,
+    /// Whether the token allows streaming a screen or game (video and its
+    /// audio). The server sets this from the member's Stream permission and,
+    /// in a stage channel, from whether they are a speaker. The client must
+    /// not publish a stream when this is false.
+    #[serde(default)]
+    pub can_stream: bool,
 }
 
 /// The body for creating an incoming webhook.
@@ -1066,6 +1137,61 @@ pub struct Webhook {
     pub revoked: bool,
     /// The secret token, present only on create.
     pub token: Option<String>,
+}
+
+/// One answer option of an onboarding question. Picking it grants `role_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingOption {
+    pub id: Uuid,
+    pub label: String,
+    /// The role the option grants. Always a role without management or
+    /// moderation permissions.
+    pub role_id: Uuid,
+}
+
+/// An onboarding question the server owner set up. A new member answers every
+/// question on joining and receives the roles of the chosen options.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingQuestion {
+    pub id: Uuid,
+    pub server_id: Uuid,
+    pub prompt: String,
+    pub options: Vec<OnboardingOption>,
+}
+
+/// The onboarding of a server as the calling member sees it: the questions
+/// and whether the member has already been through them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OnboardingStatus {
+    pub completed: bool,
+    pub questions: Vec<OnboardingQuestion>,
+}
+
+/// One option of a new onboarding question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateOnboardingOptionRequest {
+    pub label: String,
+    pub role_id: Uuid,
+}
+
+/// The body for creating an onboarding question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateOnboardingQuestionRequest {
+    pub prompt: String,
+    pub options: Vec<CreateOnboardingOptionRequest>,
+}
+
+/// One answer: the option the member picked for a question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OnboardingAnswer {
+    pub question_id: Uuid,
+    pub option_id: Uuid,
+}
+
+/// The body for completing the onboarding: one answer per question.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompleteOnboardingRequest {
+    pub answers: Vec<OnboardingAnswer>,
 }
 
 /// The body posted to a webhook address.
@@ -1188,6 +1314,15 @@ pub enum ServerEvent {
         server_id: Uuid,
         post: ForumPost,
     },
+    /// A reply was posted inside a forum post (ticket #58). Sent only to
+    /// members who may view the channel, so the reply appears live for
+    /// everyone reading that post and in no other channel.
+    PostReplyCreated {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
+        message: Message,
+    },
     ServerCreated {
         server: Server,
     },
@@ -1296,6 +1431,44 @@ pub enum ServerEvent {
     EventStarting {
         server_id: Uuid,
         event: ScheduledEvent,
+    },
+    /// An Activity was started in a channel, or its participant list changed.
+    /// Sent to every participant of the Activity so the list stays in sync.
+    ActivityStarted {
+        server_id: Uuid,
+        channel_id: Uuid,
+        activity: Activity,
+        participants: Vec<ActivityParticipant>,
+    },
+    /// A member joined an Activity that was already running.
+    ActivityJoined {
+        server_id: Uuid,
+        channel_id: Uuid,
+        activity_id: Uuid,
+        participant: ActivityParticipant,
+        participants: Vec<ActivityParticipant>,
+    },
+    /// A member left an Activity.
+    ActivityLeft {
+        server_id: Uuid,
+        channel_id: Uuid,
+        activity_id: Uuid,
+        user_id: Uuid,
+    },
+    /// A message relayed between the participants of one Activity. The
+    /// payload is opaque to the server: it is whatever the Activity's web app
+    /// sends, forwarded to the other participants unchanged.
+    ActivityMessage {
+        server_id: Uuid,
+        channel_id: Uuid,
+        activity_id: Uuid,
+        from: ActivityParticipant,
+        payload: serde_json::Value,
+    },
+    /// The server's onboarding questions changed. Sent to every member of
+    /// the server so clients refresh their onboarding screen.
+    OnboardingUpdated {
+        server_id: Uuid,
     },
     /// The stage state of a stage channel changed: who is on stage, who has
     /// their hand raised, and the current topic. Sent to every member who can
@@ -1408,4 +1581,80 @@ pub fn invite_code_from_input(input: &str) -> &str {
         Some(rest) => rest.trim_end_matches('/'),
         None => input,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Activities (ticket #17): embedded games and apps inside a channel
+// ---------------------------------------------------------------------------
+
+/// A web app (a game or a tool) that members can run together inside a
+/// channel.
+///
+/// An Activity is registered by a developer application and identified by a
+/// URL. It runs in a sandboxed webview with a small message bridge: the web
+/// app is told the current user's display name and the participant list, and
+/// messages it sends are relayed to the other participants. It is never given
+/// the user's session token, file access, or access to other channels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    pub id: Uuid,
+    pub name: String,
+    /// The web app's URL, loaded in the sandboxed webview.
+    pub url: String,
+    pub description: String,
+    pub created_by: Uuid,
+    pub created_by_name: String,
+    /// Unix milliseconds.
+    pub created_at: i64,
+}
+
+/// A member taking part in an Activity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityParticipant {
+    pub user_id: Uuid,
+    pub username: String,
+}
+
+/// Registering a new Activity (a web app) so members can run it in a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateActivityRequest {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Starting or joining an Activity in a channel.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JoinActivityRequest {
+    pub activity_id: Uuid,
+}
+
+/// An Activity that is currently running in a channel, with the members taking
+/// part in it. Returned by the channel's running-activities endpoint.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunningActivity {
+    pub activity: Activity,
+    pub participants: Vec<ActivityParticipant>,
+}
+
+/// A message sent from a client to the server over the WebSocket.
+///
+/// The socket is otherwise push-only; these frames drive the Activity relay.
+/// Every frame is authenticated by the socket's token and authorized against
+/// the channel before anything is forwarded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientEvent {
+    /// Take part in an Activity running in a channel. The first member to
+    /// send this starts the Activity; later members join it.
+    ActivityJoin { channel_id: Uuid, activity_id: Uuid },
+    /// Stop taking part in an Activity.
+    ActivityLeave { channel_id: Uuid, activity_id: Uuid },
+    /// Send an opaque payload to the other participants of an Activity.
+    ActivityMessage {
+        channel_id: Uuid,
+        activity_id: Uuid,
+        payload: serde_json::Value,
+    },
 }

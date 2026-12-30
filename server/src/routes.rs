@@ -101,6 +101,18 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/events/{event_id}/interest",
             put(set_event_interest),
         )
+        .route(
+            "/api/servers/{id}/onboarding",
+            get(crate::onboarding::get_onboarding).post(crate::onboarding::create_question),
+        )
+        .route(
+            "/api/servers/{id}/onboarding/{question_id}",
+            delete(crate::onboarding::delete_question),
+        )
+        .route(
+            "/api/servers/{id}/onboarding/complete",
+            post(crate::onboarding::complete_onboarding),
+        )
         .route("/api/servers/{id}/roles", get(list_roles).post(create_role))
         .route(
             "/api/servers/{id}/channels/{channel_id}/overrides",
@@ -147,6 +159,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::forum::router(state.clone()))
         .merge(crate::threads::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
+        .merge(crate::activities::router(state.clone()))
         .merge(crate::commands::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))
@@ -611,6 +624,9 @@ async fn server_detail(
 
     // Hide the channels the member is denied View Channel on (ticket #44).
     // The owner sees every channel; `visible_channels` returns them all.
+    // Per-role overrides can hide a channel (or reveal one) on top of the
+    // server-wide permissions, so a channel unlocked by a role granted
+    // through onboarding appears right away (ticket #32).
     let ctx = permissions::role_context(&state, user.id, server_id).await?;
     let channels = match ctx {
         Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,
@@ -758,6 +774,14 @@ async fn voice_token(
         && permissions::check(&state, user.id, Action::Video, server_id, Some(channel_id))
             .await
             .is_ok();
+    // Streaming (ticket #29): the Stream permission decides, checked on this
+    // channel. In a stage channel only a speaker may stream, the same rule
+    // that decides who publishes audio there.
+    let can_stream =
+        permissions::check(&state, user.id, Action::Stream, server_id, Some(channel_id))
+            .await
+            .is_ok()
+            && (kind != "stage" || can_publish);
 
     let token = state.voice.access_token(&ParticipantGrant {
         identity: user.id.to_string(),
@@ -765,12 +789,14 @@ async fn voice_token(
         room: channel_id.to_string(),
         can_publish,
         can_publish_video,
+        can_stream,
     });
     Ok(Json(VoiceTokenResponse {
         url: state.voice.url().to_string(),
         token,
         can_publish,
         can_publish_video,
+        can_stream,
     }))
 }
 
@@ -1071,8 +1097,10 @@ pub(crate) async fn send_message(
     // (ticket #31). Enforced here so a direct API call cannot bypass it.
     crate::verification::check_can_post(&state, server_id, user.id).await?;
 
+    // A message is text, files, or both: the text may be empty when files are
+    // attached, but a message with neither is refused.
     let content = body.content.trim();
-    if content.is_empty() || content.len() > MAX_MESSAGE_LEN {
+    if content.len() > MAX_MESSAGE_LEN || (content.is_empty() && body.attachment_ids.is_empty()) {
         return Err(AppError::BadRequest(format!(
             "message must be 1-{} characters",
             MAX_MESSAGE_LEN
@@ -1116,6 +1144,7 @@ pub(crate) async fn send_message(
     // any attachment id is invalid (missing, from another channel, already
     // attached, or uploaded by someone else) the whole send is rolled back, so
     // a rejected send never leaves a message in history or half-linked files.
+    // The transaction is dropped without commit on error, which rolls back.
     let mut tx = state.db.begin().await?;
     let result = sqlx::query(
         "INSERT INTO messages (channel_id, author_id, content, reply_to, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -1923,6 +1952,9 @@ async fn timeout_member(
     .await?;
     tx.commit().await?;
 
+    // A member already in a voice channel stops being heard at once (ticket #51).
+    crate::voice::silence_timed_out_member(&state, server_id, target_id).await;
+
     // Tell everyone the member is muted until `expires_at`.
     let member_ids = permissions::member_ids(&state, server_id).await;
     state
@@ -2297,7 +2329,8 @@ async fn join_by_invite(
     }
 
     // The joiner only gets the channels they are allowed to see (ticket
-    // #44); the owner sees every channel.
+    // #44); the owner sees every channel. A channel locked to a role they do
+    // not hold yet stays hidden until onboarding grants it (ticket #32).
     let ctx = permissions::role_context(&state, user.id, server_id).await?;
     let channels = match ctx {
         Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,

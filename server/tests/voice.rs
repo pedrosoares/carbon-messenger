@@ -235,6 +235,62 @@ async fn voice_channel_creation_and_token_issued() {
 }
 
 // ---------------------------------------------------------------------------
+// streaming (ticket #29): only members with the Stream permission get a
+// screen-share grant; everyone else gets a token that cannot publish one
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stream_grant_follows_stream_permission() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+
+    let srv = create_server(&server, &alice.token, "Games").await;
+    let voice = create_channel(&server, &alice.token, srv.id, "Lounge", ChannelKind::Voice).await;
+    let invite = create_invite(&server, &alice.token, srv.id).await;
+    join(&server, &bob.token, &invite.code).await;
+    let path = voice_token_path(srv.id, voice.id);
+
+    // The owner holds every permission, so may stream.
+    let resp = reqwest::Client::new()
+        .post(server.url(&path))
+        .bearer_auth(alice.token.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: VoiceTokenResponse = resp.json().await.unwrap();
+    assert!(body.can_stream);
+    let sources = jwt_claims(&body.token)["video"]["canPublishSources"].clone();
+    assert!(sources
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "screen_share"));
+
+    // A default member lacks Stream: refused the screen-share grant, while
+    // still getting the ordinary speaker token.
+    let resp = reqwest::Client::new()
+        .post(server.url(&path))
+        .bearer_auth(bob.token.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: VoiceTokenResponse = resp.json().await.unwrap();
+    assert!(!body.can_stream);
+    let claims = jwt_claims(&body.token);
+    let sources = claims["video"]["canPublishSources"].as_array().unwrap();
+    assert!(sources
+        .iter()
+        .all(|s| s != "screen_share" && s != "screen_share_audio"));
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
 // NFR-2: non-members and unauthenticated callers are refused a token
 // ---------------------------------------------------------------------------
 
@@ -421,7 +477,7 @@ async fn voice_token_video_permission_controls_camera_source() {
     let claims = jwt_claims(&body.token);
     assert_eq!(
         claims["video"]["canPublishSources"],
-        serde_json::json!([2, 1])
+        serde_json::json!(["microphone", "camera"])
     );
 
     // The owner strips Video from @everyone. Bob keeps Speak, so he can still
@@ -459,7 +515,10 @@ async fn voice_token_video_permission_controls_camera_source() {
     assert!(body.can_publish);
     assert!(!body.can_publish_video);
     let claims = jwt_claims(&body.token);
-    assert_eq!(claims["video"]["canPublishSources"], serde_json::json!([2]));
+    assert_eq!(
+        claims["video"]["canPublishSources"],
+        serde_json::json!(["microphone"])
+    );
 
     server.stop().await;
 }

@@ -543,7 +543,7 @@ async fn upgrade_from_0024_applies_stage_migration() {
         .await
         .unwrap();
     for m in migrator.iter() {
-        if m.version > 24 {
+        if m.version > 20250101000024 {
             continue;
         }
         sqlx::raw_sql(&m.sql).execute(&pool).await.unwrap();
@@ -573,11 +573,12 @@ async fn upgrade_from_0024_applies_stage_migration() {
     assert_eq!(count.0, 3);
 
     // 0025 is recorded, and the pre-existing tables are still there.
-    let v: (i64,) = sqlx::query_as("SELECT version FROM _sqlx_migrations WHERE version = 25")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(v.0, 25);
+    let v: (i64,) =
+        sqlx::query_as("SELECT version FROM _sqlx_migrations WHERE version = 20250101000025")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(v.0, 20250101000025);
     let channels: (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='channels'")
             .fetch_one(&pool)

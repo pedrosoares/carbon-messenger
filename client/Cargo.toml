@@ -11,7 +11,7 @@ carbonis-protocol = { workspace = true }
 carbonis-ui = { path = "/home/pedrosoares/Development/carbonis/rust_ui_crate/crates/carbonis-ui" }
 eframe = "0.38"
 egui = "0.38"
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
@@ -27,11 +27,35 @@ livekit = "0.15"
 # Media Foundation on Windows) so the voice panel can publish video. The
 # `decoding` feature adds MJPEG decoding, which many webcams use natively.
 nokhwa = { version = "0.10", default-features = false, features = ["input-native", "decoding"] }
+# Client-side microphone noise suppression (ticket #25): the WebRTC audio
+# processing module, already built as a transitive dependency of livekit.
+webrtc-sys = "0.4.2"
 # File attachments (ticket #21): a native file picker for the attach button and
 # an image decoder so image attachments can be previewed inline.
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Manual receive-audio mixing so each remote participant can have their own
+# volume (livekit 0.15 has no per-track receive volume). cpal plays the mixed
+# output; the platform ADM playout is disabled while mixing is active.
+cpal = "0.18.2"
 global-hotkey = "0.11.0"
+# Activities (ticket #17): a sandboxed webview for embedded games and apps.
+# On Linux this is WebKitGTK, on Windows WebView2. A native webview renders
+# into its own OS surface, so it cannot be drawn inside egui's single window
+# (especially not on Wayland, where foreign surfaces cannot be reparented);
+# the Activity therefore runs in a companion window on its own thread.
+#
+# On Linux `wry` embeds the webview into an X11 window (via XWayland on
+# Wayland desktops), which needs the `x11` feature and the GTK main loop
+# pumped alongside the window event loop. `gtk` is only used for that.
+wry = { version = "0.53", default-features = false, features = ["os-webview", "x11"] }
+tao = { version = "0.34", features = ["x11"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+# Game streaming (ticket #29): the X11 window list and window capture, in pure
+# Rust. X11 windows include XWayland windows on a Wayland desktop.
+x11rb = "0.13"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

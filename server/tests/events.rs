@@ -288,6 +288,92 @@ async fn event_lifecycle_create_edit_cancel() {
 }
 
 // ---------------------------------------------------------------------------
+// emptying the place field clears it (ticket #46)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn editing_with_an_empty_place_clears_it() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+
+    let alice = register(&server, "alice@example.com", "password123").await;
+    let srv = create_server(&server, &alice.token, "Events").await;
+
+    // A second member joins so we can check the change reaches everyone.
+    let invite = create_invite(&server, &alice.token, srv.id).await;
+    let bob = register(&server, "bob@example.com", "password123").await;
+    join_with_invite(&server, &bob.token, &invite.code).await;
+
+    // Create an event with a free-text place.
+    let created: ScheduledEvent = create_event(
+        &server,
+        &alice.token,
+        srv.id,
+        CreateEventRequest {
+            name: "Movie night".into(),
+            description: String::new(),
+            starts_at: future_ms(),
+            channel_id: None,
+            place: Some("The lobby".into()),
+        },
+    )
+    .await
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(created.place.as_deref(), Some("The lobby"));
+
+    // Editing only the name keeps the existing place.
+    let edited: ScheduledEvent = reqwest::Client::new()
+        .patch(server.url(&format!("/api/servers/{}/events/{}", srv.id, created.id)))
+        .bearer_auth(&alice.token)
+        .json(&UpdateEventRequest {
+            name: Some("Game night".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edited.name, "Game night");
+    assert_eq!(
+        edited.place.as_deref(),
+        Some("The lobby"),
+        "an absent place keeps the current one"
+    );
+
+    // Sending an empty place (what the client sends when the field is
+    // emptied) clears it for everyone.
+    let cleared: ScheduledEvent = reqwest::Client::new()
+        .patch(server.url(&format!("/api/servers/{}/events/{}", srv.id, created.id)))
+        .bearer_auth(&alice.token)
+        .json(&UpdateEventRequest {
+            place: Some(String::new()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared.place, None, "an empty place clears it");
+    assert_eq!(cleared.name, "Game night", "other fields kept");
+
+    let alice_events = list_events(&server, &alice.token, srv.id).await;
+    assert_eq!(alice_events[0].place, None);
+    let bob_events = list_events(&server, &bob.token, srv.id).await;
+    assert_eq!(
+        bob_events[0].place, None,
+        "the place is gone for all members"
+    );
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
 // only permitted members can create events
 // ---------------------------------------------------------------------------
 

@@ -6,19 +6,21 @@
 //! [`Event`]s; the background task owns the HTTP client and the socket.
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, AuditLogResponse, AuthResponse, Channel, ChannelFollow,
-    ChannelKind, ChannelOverride, Conversation, ConversationMessage, ConversationMessagesResponse,
-    CreateChannelRequest, CreateEventRequest, CreateForumPostRequest, CreateRoleRequest,
-    CreateServerRequest, CreateThreadRequest, ErrorBody, FollowChannelRequest, ForumPost,
-    ForumPostsResponse, Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse,
-    ModerationRequest, Permissions, RegisterRequest, Role, ScheduledEvent, SearchHit,
-    SendMessageRequest, Server, ServerDetail, ServerEvent, SetChannelOverridesRequest,
+    invite_code_from_input, Activity, Attachment, AuditLogResponse, AuthResponse, Channel,
+    ChannelFollow, ChannelKind, ChannelOverride, ClientEvent, CompleteOnboardingRequest,
+    Conversation, ConversationMessage, ConversationMessagesResponse, CreateChannelRequest,
+    CreateEventRequest, CreateForumPostRequest, CreateForumTagRequest,
+    CreateOnboardingQuestionRequest, CreateRoleRequest, CreateServerRequest, CreateThreadRequest,
+    ErrorBody, FollowChannelRequest, ForumPost, ForumPostsResponse, ForumTag, ForumTagsResponse,
+    Invite, InvokeCommandRequest, LoginRequest, Message, MessagesResponse, ModerationRequest,
+    OnboardingStatus, Permissions, RegisterRequest, Role, RunningActivity, ScheduledEvent,
+    SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent, SetChannelOverridesRequest,
     SetInterestRequest, SetMemberRolesRequest, SlashCommand, StageSpeakerRequest,
     StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse, TimeoutMemberRequest,
     UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest, UpdateWelcomeRequest, User,
     VerificationLevel, VoiceTokenResponse, WelcomeScreen,
 };
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite;
 use uuid::Uuid;
@@ -138,15 +140,49 @@ pub enum Command {
     LoadServerChannels {
         server_id: Uuid,
     },
-    /// The posts of a forum channel, newest first.
+    /// The posts of a forum channel, in the given order (ticket #59).
     LoadPosts {
         server_id: Uuid,
         channel_id: Uuid,
+        sort: carbonis_protocol::PostSort,
     },
     CreatePost {
         server_id: Uuid,
         channel_id: Uuid,
         title: String,
+        content: String,
+        /// The channel's tags picked for the post (ticket #60).
+        tag_ids: Vec<Uuid>,
+    },
+    /// The tags a forum channel offers (ticket #60).
+    LoadTags {
+        server_id: Uuid,
+        channel_id: Uuid,
+    },
+    /// Add a tag to a forum channel. Needs Manage Channels (ticket #60).
+    CreateTag {
+        server_id: Uuid,
+        channel_id: Uuid,
+        name: String,
+    },
+    /// Delete a forum tag; it leaves every post (ticket #60).
+    DeleteTag {
+        server_id: Uuid,
+        channel_id: Uuid,
+        tag_id: Uuid,
+    },
+    /// The replies of one forum post, oldest first (ticket #58).
+    LoadPostReplies {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
+    },
+    /// Post a reply inside a forum post (ticket #58). The reply arrives live
+    /// through the socket, so a successful send needs no event.
+    SendPostReply {
+        server_id: Uuid,
+        channel_id: Uuid,
+        post_id: Uuid,
         content: String,
     },
     /// The threads of a channel, newest activity first (ticket #20).
@@ -291,6 +327,31 @@ pub enum Command {
         event_id: Uuid,
         interested: bool,
     },
+
+    // ------------------------------------------------------------------
+    // member onboarding
+    // ------------------------------------------------------------------
+    /// The onboarding of a server as the caller sees it: the questions and
+    /// whether the caller has completed them.
+    LoadOnboarding {
+        server_id: Uuid,
+    },
+    /// Create an onboarding question (needs MANAGE_ROLES).
+    CreateOnboardingQuestion {
+        server_id: Uuid,
+        request: CreateOnboardingQuestionRequest,
+    },
+    /// Delete an onboarding question (needs MANAGE_ROLES).
+    DeleteOnboardingQuestion {
+        server_id: Uuid,
+        question_id: Uuid,
+    },
+    /// Answer the onboarding questions and receive the chosen roles.
+    CompleteOnboarding {
+        server_id: Uuid,
+        request: CompleteOnboardingRequest,
+    },
+
     /// Full-text search over the messages the caller may see (ticket #6).
     SearchMessages {
         query: String,
@@ -342,6 +403,9 @@ pub enum Command {
     StartDm {
         user_id: Uuid,
     },
+    /// Load the caller's direct-message conversations for the sidebar list
+    /// (ticket #48).
+    LoadConversations,
     /// Load the message history of a conversation, newest page first.
     OpenConversation {
         conversation_id: Uuid,
@@ -350,6 +414,33 @@ pub enum Command {
     SendDmMessage {
         conversation_id: Uuid,
         content: String,
+    },
+    /// The Activities registered on the server, so the UI can offer them in a
+    /// channel (ticket #17).
+    ListActivities,
+    /// The Activities currently running in a channel, with their
+    /// participants (ticket #17).
+    ListChannelActivities {
+        channel_id: Uuid,
+    },
+    /// Start or join an Activity in a channel. The server checks that the
+    /// caller may view the channel before adding them as a participant
+    /// (NFR-2).
+    JoinActivity {
+        channel_id: Uuid,
+        activity_id: Uuid,
+    },
+    /// Leave an Activity running in a channel.
+    LeaveActivity {
+        channel_id: Uuid,
+        activity_id: Uuid,
+    },
+    /// Send a message to the other participants of an Activity. The server
+    /// relays it over the WebSocket to the Activity's participants.
+    SendActivityMessage {
+        channel_id: Uuid,
+        activity_id: Uuid,
+        payload: serde_json::Value,
     },
 }
 
@@ -403,8 +494,25 @@ pub enum Event {
     },
     /// The caller's new post was stored.
     PostCreated(ForumPost),
+    /// The replies of one forum post, oldest first (ticket #58).
+    PostReplies {
+        post_id: Uuid,
+        messages: Vec<Message>,
+    },
     /// The caller's new post was refused; the draft is kept.
     PostFailed(String),
+    /// The tags of a forum channel, by name (ticket #60).
+    Tags {
+        channel_id: Uuid,
+        tags: Vec<ForumTag>,
+    },
+    /// A tag was added to a forum channel (ticket #60).
+    TagCreated(ForumTag),
+    /// A tag was deleted from a forum channel and from its posts (ticket #60).
+    TagDeleted {
+        channel_id: Uuid,
+        tag_id: Uuid,
+    },
     /// The threads of a channel, newest activity first (ticket #20).
     Threads {
         channel_id: Uuid,
@@ -428,6 +536,11 @@ pub enum Event {
     },
     /// The server's upcoming events, soonest first.
     Events(Vec<ScheduledEvent>),
+    /// The server's onboarding questions and whether the caller completed them.
+    Onboarding {
+        server_id: Uuid,
+        status: OnboardingStatus,
+    },
     /// Message search results, newest first (ticket #6).
     SearchResults(Vec<SearchHit>),
     /// A window of messages centred on a target, for jumping to a search
@@ -455,6 +568,7 @@ pub enum Event {
         can_publish: bool,
         /// Whether the token allows publishing webcam video (ticket #9).
         can_publish_video: bool,
+        can_stream: bool,
     },
     /// The live state of a stage channel (ticket #11): speakers, raised
     /// hands and topic. Sent after loading and after every change.
@@ -462,6 +576,8 @@ pub enum Event {
     /// The direct-message conversation with another member was started (or
     /// reused); the UI should open it (ticket #47).
     DmOpened(Conversation),
+    /// The caller's conversations, for the direct-messages list (ticket #48).
+    Conversations(Vec<Conversation>),
     /// A page of a conversation's messages, oldest first. `prepend` means
     /// older history (pagination); otherwise it is the latest page or a
     /// catch-up after a reconnect (ticket #47).
@@ -483,8 +599,18 @@ pub enum Event {
         width: u32,
         height: u32,
     },
+    /// An attachment's preview download failed, so it can be requested again.
+    AttachmentImageFailed(Uuid),
     /// An attachment was downloaded and saved to disk (ticket #21).
     AttachmentDownloaded(String),
+    /// The Activities registered on the server (ticket #17).
+    Activities(Vec<Activity>),
+    /// The Activities currently running in a channel, with their
+    /// participants (ticket #17).
+    RunningActivities {
+        channel_id: Uuid,
+        activities: Vec<RunningActivity>,
+    },
     Error(String),
     LoggedOut,
 }
@@ -579,7 +705,10 @@ async fn background(
 
     // Events coming from the WebSocket reader task.
     let (ws_evt_tx, mut ws_evt_rx) = mpsc::unbounded_channel::<WsEvent>();
-    tokio::spawn(ws_reader(ws_control_rx, ws_evt_tx));
+    // Frames the UI sends over the WebSocket (Activity join/leave/message).
+    // The reader task forwards them to the server (ticket #17).
+    let (frame_tx, frame_rx) = mpsc::unbounded_channel::<ClientEvent>();
+    tokio::spawn(ws_reader(ws_control_rx, ws_evt_tx, frame_rx));
 
     let send = |evt: Event| {
         ctx.request_repaint();
@@ -590,7 +719,7 @@ async fn background(
         tokio::select! {
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
-                handle_command(&mut state, cmd, &evt_tx, &ws_control_tx, &ctx).await;
+                handle_command(&mut state, cmd, &evt_tx, &ws_control_tx, &frame_tx, &ctx).await;
             }
             ws = ws_evt_rx.recv() => {
                 let Some(ws) = ws else { break };
@@ -655,6 +784,7 @@ async fn handle_command(
     cmd: Command,
     evt_tx: &mpsc::UnboundedSender<Event>,
     ws_control_tx: &watch::Sender<Option<(String, String)>>,
+    frame_tx: &mpsc::UnboundedSender<ClientEvent>,
     ctx: &egui::Context,
 ) {
     let send = |evt: Event| {
@@ -910,13 +1040,20 @@ async fn handle_command(
             let Some(token) = state.token.clone() else {
                 return;
             };
-            if let Some((rgba, width, height)) = fetch_attachment_image(state, id, &token).await {
-                send(Event::AttachmentImage {
+            match fetch_attachment_image(state, id, &token).await {
+                Ok(Some((rgba, width, height))) => send(Event::AttachmentImage {
                     id,
                     rgba,
                     width,
                     height,
-                });
+                }),
+                // Not an image we can show: the file keeps only its download chip.
+                Ok(None) => {}
+                // The download failed: let a later message list load retry it.
+                Err(e) => {
+                    tracing::debug!("attachment preview {id} failed: {e}");
+                    send(Event::AttachmentImageFailed(id));
+                }
             }
         }
         Command::DownloadAttachment { id, filename, path } => {
@@ -931,11 +1068,16 @@ async fn handle_command(
         Command::LoadPosts {
             server_id,
             channel_id,
+            sort,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
+            let sort = match sort {
+                carbonis_protocol::PostSort::LatestActivity => "latest_activity",
+                carbonis_protocol::PostSort::Newest => "newest",
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts?sort={sort}");
             match get_json::<ForumPostsResponse>(&state.http, &state.base_url, &path, Some(&token))
                 .await
             {
@@ -946,16 +1088,70 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::LoadTags {
+            server_id,
+            channel_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags");
+            match get_json::<ForumTagsResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::Tags {
+                    channel_id,
+                    tags: page.tags,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateTag {
+            server_id,
+            channel_id,
+            name,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = CreateForumTagRequest { name };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags");
+            match post_json::<_, ForumTag>(&state.http, &state.base_url, &path, &body, Some(&token))
+                .await
+            {
+                Ok(tag) => send(Event::TagCreated(tag)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::DeleteTag {
+            server_id,
+            channel_id,
+            tag_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/channels/{channel_id}/tags/{tag_id}");
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(()) => send(Event::TagDeleted { channel_id, tag_id }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
         Command::CreatePost {
             server_id,
             channel_id,
             title,
             content,
+            tag_ids,
         } => {
             let Some(token) = state.token.clone() else {
                 return;
             };
-            let body = CreateForumPostRequest { title, content };
+            let body = CreateForumPostRequest {
+                title,
+                content,
+                tag_ids,
+            };
             let path = format!("/api/servers/{server_id}/channels/{channel_id}/posts");
             match post_json::<_, ForumPost>(
                 &state.http,
@@ -968,6 +1164,59 @@ async fn handle_command(
             {
                 Ok(post) => send(Event::PostCreated(post)),
                 Err(e) => send(Event::PostFailed(e)),
+            }
+        }
+        Command::LoadPostReplies {
+            server_id,
+            channel_id,
+            post_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path =
+                format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
+            match get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(page) => send(Event::PostReplies {
+                    post_id,
+                    messages: page.messages,
+                }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::SendPostReply {
+            server_id,
+            channel_id,
+            post_id,
+            content,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // The title is only meaningful for a new post; a reply carries
+            // just its text.
+            let body = CreateForumPostRequest {
+                title: String::new(),
+                content,
+                tag_ids: Vec::new(),
+            };
+            let path =
+                format!("/api/servers/{server_id}/channels/{channel_id}/posts/{post_id}/messages");
+            match post_json::<_, serde::de::IgnoredAny>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &body,
+                Some(&token),
+            )
+            .await
+            {
+                // The reply itself arrives over the WebSocket, so a successful
+                // send needs no event.
+                Ok(_) => {}
+                Err(e) => send(Event::Error(e)),
             }
         }
         Command::LoadThreads {
@@ -1749,6 +1998,118 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        // -------------------------------------------------------------------
+        // member onboarding
+        // -------------------------------------------------------------------
+        Command::LoadOnboarding { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/onboarding");
+            match get_json::<OnboardingStatus>(&state.http, &state.base_url, &path, Some(&token))
+                .await
+            {
+                Ok(status) => send(Event::Onboarding { server_id, status }),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CreateOnboardingQuestion { server_id, request } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/onboarding");
+            match post_json::<_, serde_json::Value>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // The WebSocket tells everyone, including us; reload so the
+                    // question list is authoritative.
+                    if let Ok(status) = get_json::<OnboardingStatus>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Onboarding { server_id, status });
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::DeleteOnboardingQuestion {
+            server_id,
+            question_id,
+        } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/onboarding/{question_id}");
+            match delete_json(&state.http, &state.base_url, &path, Some(&token)).await {
+                Ok(()) => {
+                    let path = format!("/api/servers/{server_id}/onboarding");
+                    if let Ok(status) = get_json::<OnboardingStatus>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Onboarding { server_id, status });
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::CompleteOnboarding { server_id, request } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let path = format!("/api/servers/{server_id}/onboarding/complete");
+            match post_json::<_, serde_json::Value>(
+                &state.http,
+                &state.base_url,
+                &path,
+                &request,
+                Some(&token),
+            )
+            .await
+            {
+                Ok(_) => {
+                    // The new roles reach everyone over the WebSocket; reload
+                    // the onboarding status and the server detail so the
+                    // channels the roles unlock appear right away.
+                    let path = format!("/api/servers/{server_id}/onboarding");
+                    if let Ok(status) = get_json::<OnboardingStatus>(
+                        &state.http,
+                        &state.base_url,
+                        &path,
+                        Some(&token),
+                    )
+                    .await
+                    {
+                        send(Event::Onboarding { server_id, status });
+                    }
+                    let path = format!("/api/servers/{server_id}");
+                    if let Ok(detail) =
+                        get_json::<ServerDetail>(&state.http, &state.base_url, &path, Some(&token))
+                            .await
+                    {
+                        send(Event::ServerDetailRefreshed(detail));
+                    }
+                }
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+
         Command::SearchMessages { query } => {
             let Some(token) = state.token.clone() else {
                 return;
@@ -1820,6 +2181,7 @@ async fn handle_command(
                     token: resp.token,
                     can_publish: resp.can_publish,
                     can_publish_video: resp.can_publish_video,
+                    can_stream: resp.can_stream,
                 }),
                 Err(e) => send(Event::Error(e)),
             }
@@ -1930,6 +2292,22 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::LoadConversations => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match get_json::<Vec<Conversation>>(
+                &state.http,
+                &state.base_url,
+                "/api/conversations",
+                Some(&token),
+            )
+            .await
+            {
+                Ok(list) => send(Event::Conversations(list)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
         Command::OpenConversation { conversation_id } => {
             let Some(token) = state.token.clone() else {
                 return;
@@ -1985,6 +2363,90 @@ async fn handle_command(
                 Err(e) => send(Event::Error(e)),
             }
         }
+        Command::ListActivities => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match get_json::<Vec<Activity>>(
+                &state.http,
+                &state.base_url,
+                "/api/activities",
+                Some(&token),
+            )
+            .await
+            {
+                Ok(activities) => send(Event::Activities(activities)),
+                Err(e) => send(Event::Error(e)),
+            }
+        }
+        Command::ListChannelActivities { channel_id } => {
+            refresh_running_activities(state, channel_id, evt_tx, ctx).await;
+        }
+        Command::JoinActivity {
+            channel_id,
+            activity_id,
+        } => {
+            // Ask the server to add us as a participant. The server checks
+            // that we may view the channel before doing so (NFR-2) and
+            // broadcasts the new participant list to everyone in the
+            // Activity.
+            let _ = frame_tx.send(ClientEvent::ActivityJoin {
+                channel_id,
+                activity_id,
+            });
+            // Refresh the channel's running-activities list so the UI shows
+            // the Activity we just joined.
+            refresh_running_activities(state, channel_id, evt_tx, ctx).await;
+        }
+        Command::LeaveActivity {
+            channel_id,
+            activity_id,
+        } => {
+            let _ = frame_tx.send(ClientEvent::ActivityLeave {
+                channel_id,
+                activity_id,
+            });
+            refresh_running_activities(state, channel_id, evt_tx, ctx).await;
+        }
+        Command::SendActivityMessage {
+            channel_id,
+            activity_id,
+            payload,
+        } => {
+            // Relay an opaque payload to the other participants of the
+            // Activity. The server forwards it unchanged.
+            let _ = frame_tx.send(ClientEvent::ActivityMessage {
+                channel_id,
+                activity_id,
+                payload,
+            });
+        }
+    }
+}
+
+/// Fetch the Activities running in `channel_id` and push them to the UI. Used
+/// after joining or leaving so the channel's activity list stays current.
+async fn refresh_running_activities(
+    state: &State,
+    channel_id: Uuid,
+    evt_tx: &mpsc::UnboundedSender<Event>,
+    ctx: &egui::Context,
+) {
+    let Some(token) = state.token.clone() else {
+        return;
+    };
+    let Some(server_id) = state.current_server else {
+        return;
+    };
+    let path = format!("/api/servers/{server_id}/channels/{channel_id}/activities");
+    if let Ok(activities) =
+        get_json::<Vec<RunningActivity>>(&state.http, &state.base_url, &path, Some(&token)).await
+    {
+        ctx.request_repaint();
+        let _ = evt_tx.send(Event::RunningActivities {
+            channel_id,
+            activities,
+        });
     }
 }
 
@@ -2093,6 +2555,7 @@ enum WsOutcome {
 async fn ws_reader(
     mut control: watch::Receiver<Option<(String, String)>>,
     evt_tx: mpsc::UnboundedSender<WsEvent>,
+    mut frame_rx: mpsc::UnboundedReceiver<ClientEvent>,
 ) {
     let mut backoff = std::time::Duration::from_millis(500);
     loop {
@@ -2107,7 +2570,7 @@ async fn ws_reader(
             }
         };
 
-        let result = stream_ws(&base_url, &token, &evt_tx).await;
+        let result = stream_ws(&base_url, &token, &evt_tx, &mut frame_rx).await;
         match result {
             WsOutcome::Clean => {
                 backoff = std::time::Duration::from_millis(500);
@@ -2130,6 +2593,7 @@ async fn stream_ws(
     base_url: &str,
     token: &str,
     evt_tx: &mpsc::UnboundedSender<WsEvent>,
+    frame_rx: &mut mpsc::UnboundedReceiver<ClientEvent>,
 ) -> WsOutcome {
     let ws_url = match rewrite_scheme(base_url) {
         Some(base) => format!("{}/api/ws?token={}", base.trim_end_matches('/'), token),
@@ -2146,20 +2610,40 @@ async fn stream_ws(
         return WsOutcome::Failed;
     }
 
-    let (_sink, mut stream) = ws_stream.split();
+    let (mut sink, mut stream) = ws_stream.split();
     // Signal that we are connected; the background task will catch up.
     let _ = evt_tx.send(WsEvent::Ready);
 
-    while let Some(msg) = stream.next().await {
-        match msg {
-            Ok(tungstenite::Message::Text(text)) => {
-                if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
-                    let _ = evt_tx.send(WsEvent::Event(Box::new(event)));
+    loop {
+        tokio::select! {
+            // Frames the UI wants to send (Activity join/leave/message). The
+            // socket is otherwise push-only; these drive the Activity relay
+            // (ticket #17).
+            frame = frame_rx.recv() => {
+                if let Some(event) = frame {
+                    let json = match serde_json::to_string(&event) {
+                        Ok(json) => json,
+                        Err(_) => continue,
+                    };
+                    if sink.send(tungstenite::Message::Text(json.into())).await.is_err() {
+                        return WsOutcome::Failed;
+                    }
+                }
+                // If the background task is gone, the channel closes and
+                // `frame` is `None`; there is nothing more to send.
+            }
+            msg = stream.next() => {
+                match msg {
+                    Some(Ok(tungstenite::Message::Text(text))) => {
+                        if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
+                            let _ = evt_tx.send(WsEvent::Event(Box::new(event)));
+                        }
+                    }
+                    Some(Ok(tungstenite::Message::Close(_))) => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => return WsOutcome::Failed,
                 }
             }
-            Ok(tungstenite::Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(_) => return WsOutcome::Failed,
         }
     }
     WsOutcome::Clean
@@ -2319,7 +2803,6 @@ fn guess_content_type(path: &std::path::Path) -> &'static str {
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
-        Some("bmp") => "image/bmp",
         Some("txt") => "text/plain",
         Some("pdf") => "application/pdf",
         Some("json") => "application/json",
@@ -2367,26 +2850,41 @@ async fn upload_attachment_file(
 }
 
 /// Download an attachment's bytes and decode them to RGBA for an inline image
-/// preview. Returns `None` if the download fails or the bytes are not a
-/// decodable image.
+/// preview. `Err` means the download failed (worth retrying later); `Ok(None)`
+/// means the bytes are not an image we can decode (never worth retrying).
 async fn fetch_attachment_image(
     state: &State,
     id: Uuid,
     token: &str,
-) -> Option<(Vec<u8>, u32, u32)> {
+) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
     let url = format!(
         "{}/api/attachments/{id}",
         state.base_url.trim_end_matches('/')
     );
-    let resp = state.http.get(&url).bearer_auth(token).send().await.ok()?;
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(net_err)?;
     if !resp.status().is_success() {
-        return None;
+        return Err(api_error(resp).await);
     }
-    let bytes = resp.bytes().await.ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let rgba = img.to_rgba8();
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    // Decoding is CPU-bound, so keep it off the async worker threads.
+    let decoded = tokio::task::spawn_blocking(move || {
+        image::load_from_memory(&bytes)
+            .ok()
+            .map(|img| img.to_rgba8())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(rgba) = decoded else {
+        return Ok(None);
+    };
     let (width, height) = rgba.dimensions();
-    Some((rgba.into_raw(), width, height))
+    Ok(Some((rgba.into_raw(), width, height)))
 }
 
 /// Download an attachment's bytes and write them to `path`. Returns the server

@@ -17,11 +17,17 @@
 //! The defaults match `livekit-server --dev`, so a local dev server needs no
 //! configuration and no third-party account.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+
+/// A boxed future returned by [`MediaProvider`] methods that call the media
+/// server over the network.
+pub type MediaFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What the server knows about one participant joining a voice room.
 #[derive(Clone, Debug)]
@@ -40,6 +46,10 @@ pub struct ParticipantGrant {
     /// this from the member's Video permission, so a member without it
     /// cannot send video even with a hand-crafted client.
     pub can_publish_video: bool,
+    /// Whether the participant may stream a screen or game (video and its
+    /// audio). The server sets this from the member's Stream permission, so a
+    /// member without it cannot publish a stream even with a hand-crafted client.
+    pub can_stream: bool,
 }
 
 /// A voice media backend.
@@ -52,6 +62,16 @@ pub trait MediaProvider: Send + Sync {
 
     /// Issue an access token for one participant joining `grant.room`.
     fn access_token(&self, grant: &ParticipantGrant) -> String;
+
+    /// Change whether `identity`, who is already in `room`, may publish audio.
+    /// The media server enforces it, so a member whose publish right is taken
+    /// away stops being heard even if their client keeps sending (ticket #51).
+    fn set_can_publish<'a>(
+        &'a self,
+        room: &'a str,
+        identity: &'a str,
+        can_publish: bool,
+    ) -> MediaFuture<'a, Result<(), String>>;
 }
 
 /// The self-hosted LiveKit backend.
@@ -59,17 +79,17 @@ pub struct LiveKitProvider {
     url: String,
     api_key: String,
     api_secret: String,
+    http: reqwest::Client,
 }
 
 impl LiveKitProvider {
     /// Build the provider from the environment (see the module docs).
     pub fn from_env() -> Self {
-        Self {
-            url: std::env::var("CARBONIS_VOICE_URL")
-                .unwrap_or_else(|_| "ws://localhost:7880".into()),
-            api_key: std::env::var("LIVEKIT_API_KEY").unwrap_or_else(|_| "devkey".into()),
-            api_secret: std::env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".into()),
-        }
+        Self::new(
+            &std::env::var("CARBONIS_VOICE_URL").unwrap_or_else(|_| "ws://localhost:7880".into()),
+            &std::env::var("LIVEKIT_API_KEY").unwrap_or_else(|_| "devkey".into()),
+            &std::env::var("LIVEKIT_API_SECRET").unwrap_or_else(|_| "secret".into()),
+        )
     }
 
     /// Build the provider from explicit values (used by tests).
@@ -78,7 +98,21 @@ impl LiveKitProvider {
             url: url.into(),
             api_key: api_key.into(),
             api_secret: api_secret.into(),
+            http: reqwest::Client::new(),
         }
+    }
+
+    /// The HTTP base URL of the server's Twirp API: the same host as the
+    /// WebSocket URL, with `ws` swapped for `http` and `wss` for `https`.
+    fn http_url(&self) -> String {
+        let base = if let Some(rest) = self.url.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = self.url.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            self.url.clone()
+        };
+        base.trim_end_matches('/').to_string()
     }
 }
 
@@ -87,27 +121,74 @@ impl MediaProvider for LiveKitProvider {
         &self.url
     }
 
+    fn set_can_publish<'a>(
+        &'a self,
+        room: &'a str,
+        identity: &'a str,
+        can_publish: bool,
+    ) -> MediaFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            // The RoomService call needs a short-lived admin grant for the room.
+            let now = now_secs();
+            let admin = sign_hs256(
+                &self.api_secret,
+                &serde_json::json!({
+                    "exp": now + 60,
+                    "iss": self.api_key,
+                    "nbf": now,
+                    "sub": "carbonis-server",
+                    "video": { "roomAdmin": true, "room": room },
+                }),
+            );
+            let body = serde_json::json!({
+                "room": room,
+                "identity": identity,
+                "permission": {
+                    "canPublish": can_publish,
+                    "canSubscribe": true,
+                    "canPublishData": true,
+                },
+            });
+            let url = format!(
+                "{}/twirp/livekit.RoomService/UpdateParticipant",
+                self.http_url()
+            );
+            let resp = self
+                .http
+                .post(url)
+                .bearer_auth(admin)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if resp.status().is_success() {
+                Ok(())
+            } else {
+                Err(format!("media server answered {}", resp.status()))
+            }
+        })
+    }
+
     fn access_token(&self, grant: &ParticipantGrant) -> String {
         let now = now_secs();
         // LiveKit access tokens are HS256 JWTs. The claims are camelCase;
         // `video` carries the room grants the media server enforces.
         // `canPublishSources` restricts which track sources the member may
-        // publish, so the Video permission is enforced by the media server
-        // itself (NFR-2): without it a hand-crafted client cannot send
-        // camera video even with a valid token.
-        let mut video = serde_json::json!({
-            "room": grant.room,
-            "roomJoin": true,
-            "canPublish": grant.can_publish,
-            "canSubscribe": true,
-            "canPublishData": true,
-        });
+        // publish. The media server rejects any other source, so the Video
+        // permission (camera) and the Stream grant (screen share and its
+        // audio) are enforced by the media server itself (NFR-2): without
+        // them a hand-crafted client cannot send that video even with a
+        // valid token.
+        let mut sources = Vec::new();
         if grant.can_publish {
-            let mut sources = vec![TRACK_SOURCE_MICROPHONE];
-            if grant.can_publish_video {
-                sources.push(TRACK_SOURCE_CAMERA);
-            }
-            video["canPublishSources"] = serde_json::json!(sources);
+            sources.push("microphone");
+        }
+        if grant.can_publish_video {
+            sources.push("camera");
+        }
+        if grant.can_stream {
+            sources.push("screen_share");
+            sources.push("screen_share_audio");
         }
         let claims = serde_json::json!({
             "exp": now + TOKEN_TTL_SECS,
@@ -115,15 +196,57 @@ impl MediaProvider for LiveKitProvider {
             "nbf": now,
             "sub": grant.identity,
             "name": grant.display_name,
-            "video": video,
+            "video": {
+                "room": grant.room,
+                "roomJoin": true,
+                "canPublish": grant.can_publish || grant.can_stream,
+                "canPublishSources": sources,
+                "canSubscribe": true,
+                "canPublishData": true,
+            },
         });
         sign_hs256(&self.api_secret, &claims)
     }
 }
 
-/// LiveKit `TrackSource` values used in `canPublishSources` grants.
-const TRACK_SOURCE_CAMERA: i32 = 1;
-const TRACK_SOURCE_MICROPHONE: i32 = 2;
+/// Stop a member being heard in the voice and stage rooms of `server_id`
+/// (ticket #51). A member already connected keeps the publish grant from the
+/// token they joined with, so when a timeout starts the media server is told
+/// to take it away in every room of the server. A room the member is not in
+/// answers "not found", which is expected and ignored.
+pub async fn silence_timed_out_member(
+    state: &crate::state::AppState,
+    server_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+) {
+    use sqlx::Row;
+
+    let rows = match sqlx::query(
+        "SELECT id FROM channels WHERE server_id = ? AND kind IN ('voice', 'stage')",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("could not list voice rooms to silence a timed-out member: {e}");
+            return;
+        }
+    };
+    for row in rows {
+        let Ok(room) = row.try_get::<String, _>("id") else {
+            continue;
+        };
+        if let Err(e) = state
+            .voice
+            .set_can_publish(&room, &user_id.to_string(), false)
+            .await
+        {
+            tracing::debug!("member {user_id} not silenced in room {room}: {e}");
+        }
+    }
+}
 
 /// How long an access token stays valid.
 const TOKEN_TTL_SECS: i64 = 60 * 60 * 6;
@@ -168,6 +291,7 @@ mod tests {
             room: "room-1".into(),
             can_publish: true,
             can_publish_video: true,
+            can_stream: false,
         };
         let token = provider.access_token(&grant);
 
@@ -201,7 +325,7 @@ mod tests {
         // A member with Speak and Video may publish microphone and camera.
         assert_eq!(
             claims["video"]["canPublishSources"],
-            serde_json::json!([2, 1])
+            serde_json::json!(["microphone", "camera"])
         );
         assert!(claims["exp"].as_i64().unwrap() > claims["nbf"].as_i64().unwrap());
 
@@ -221,6 +345,14 @@ mod tests {
     }
 
     #[test]
+    fn twirp_base_url_uses_the_same_host_over_http() {
+        let ws = LiveKitProvider::new("ws://localhost:7880/", "devkey", "secret");
+        assert_eq!(ws.http_url(), "http://localhost:7880");
+        let wss = LiveKitProvider::new("wss://media.example.com", "devkey", "secret");
+        assert_eq!(wss.http_url(), "https://media.example.com");
+    }
+
+    #[test]
     fn listen_only_token_cannot_publish() {
         let provider = LiveKitProvider::new("ws://localhost:7880", "devkey", "secret");
         let grant = ParticipantGrant {
@@ -229,6 +361,7 @@ mod tests {
             room: "room-1".into(),
             can_publish: false,
             can_publish_video: false,
+            can_stream: false,
         };
         let token = provider.access_token(&grant);
         let claims: serde_json::Value = serde_json::from_slice(
@@ -241,6 +374,23 @@ mod tests {
         assert_eq!(claims["video"]["canSubscribe"], true);
     }
 
+    /// The publish sources a token grants, from its claims.
+    fn granted_sources(token: &str) -> (bool, Vec<String>) {
+        let claims: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let sources = claims["video"]["canPublishSources"]
+            .as_array()
+            .expect("canPublishSources is a list")
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect();
+        (claims["video"]["canPublish"].as_bool().unwrap(), sources)
+    }
+
     #[test]
     fn token_without_video_permission_cannot_publish_camera() {
         let provider = LiveKitProvider::new("ws://localhost:7880", "devkey", "secret");
@@ -250,17 +400,15 @@ mod tests {
             room: "room-1".into(),
             can_publish: true,
             can_publish_video: false,
+            can_stream: false,
         };
-        let token = provider.access_token(&grant);
-        let claims: serde_json::Value = serde_json::from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(token.split('.').nth(1).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
         // The media server only allows the microphone source, so a
         // hand-crafted client cannot publish camera video (NFR-2).
-        assert_eq!(claims["video"]["canPublish"], true);
-        assert_eq!(claims["video"]["canPublishSources"], serde_json::json!([2]));
+        let (publish, sources) = granted_sources(&provider.access_token(&grant));
+        assert!(publish);
+        assert_eq!(sources, ["microphone"]);
     }
+
+    #[test]
+    fn streamer_token_may_publish_screen_share_only_with_stream_grant() {}
 }

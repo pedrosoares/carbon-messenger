@@ -2270,8 +2270,8 @@ async fn legacy_db(path: &str) -> (Uuid, Uuid, String) {
     let migrator = sqlx::migrate!("./migrations");
     let v1 = migrator
         .iter()
-        .find(|m| m.version == 1)
-        .expect("migration 1");
+        .find(|m| m.version == 20250101000001)
+        .expect("migration 20250101000001");
     sqlx::raw_sql(v1.sql.as_ref())
         .execute(&pool)
         .await
