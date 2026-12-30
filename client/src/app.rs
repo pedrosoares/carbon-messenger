@@ -9,9 +9,9 @@ use carbonis_protocol::{
     ChannelKind, ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
     CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, ForumPost,
     Invite, InvokeCommandRequest, Member, Message, ModerationAction, OnboardingAnswer,
-    OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, ReplyReference, Role,
-    RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail, ServerEvent,
-    SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, PostSort, ReplyReference,
+    Role, RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
+    ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
     VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
     INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
@@ -417,8 +417,10 @@ pub struct App {
     scroll_pending: bool,
 
     // forum channels
-    /// The current forum channel's posts, newest first.
+    /// The current forum channel's posts, in the order `post_sort` picks.
     posts: Vec<ForumPost>,
+    /// How the post list is ordered: Latest activity by default (ticket #59).
+    post_sort: PostSort,
     /// The post being read; `None` shows the list.
     open_post: Option<ForumPost>,
     /// The "New post" form, when open: (title, text).
@@ -674,6 +676,7 @@ impl App {
             scroll_to_message: None,
             scroll_pending: false,
             posts: Vec::new(),
+            post_sort: PostSort::default(),
             open_post: None,
             post_draft: None,
             posting: false,
@@ -897,6 +900,7 @@ impl App {
                     return; // stale
                 }
                 self.posts = posts;
+                sort_posts(&mut self.posts, self.post_sort);
                 if let Some(target) = self.pending_post_message.take() {
                     if let Some(post) = self.posts.iter().find(|p| p.message_id == target).cloned()
                     {
@@ -1191,6 +1195,13 @@ impl App {
                 post_id,
                 message,
             } => {
+                // The list moves the post with its newest reply (ticket #59),
+                // for every member viewing the channel, not only the reader.
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                {
+                    self.bump_post_activity(post_id, message.created_at);
+                }
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
                     && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
                     && self.open_post.as_ref().map(|p| p.id) == Some(post_id)
@@ -1902,13 +1913,21 @@ impl App {
         }
     }
 
-    /// Put a post in the list, keeping it newest first and without duplicates.
+    /// Put a post in the list in the chosen order, without duplicates.
     fn add_post(&mut self, post: ForumPost) {
         if !self.posts.iter().any(|p| p.id == post.id) {
-            let at = self
-                .posts
-                .partition_point(|p| p.message_id > post.message_id);
-            self.posts.insert(at, post);
+            self.posts.push(post);
+            sort_posts(&mut self.posts, self.post_sort);
+        }
+    }
+
+    /// A reply moved a post's latest activity forward. Re-order the list so
+    /// "Latest activity" brings the post to the top; "Newest" ignores it
+    /// because the order does not look at activity (ticket #59).
+    fn bump_post_activity(&mut self, post_id: Uuid, at: i64) {
+        if let Some(post) = self.posts.iter_mut().find(|p| p.id == post_id) {
+            post.last_activity_at = post.last_activity_at.max(at);
+            sort_posts(&mut self.posts, self.post_sort);
         }
     }
 
@@ -1919,6 +1938,7 @@ impl App {
                 self.net.send(Command::LoadPosts {
                     server_id: server.id,
                     channel_id: channel.id,
+                    sort: self.post_sort,
                 });
             }
         }
@@ -4615,6 +4635,22 @@ impl App {
         }
         ui.add_space(6.0);
 
+        // The order is applied here, on the posts already loaded, so changing
+        // it needs no reload (ticket #59).
+        let mut sort = self.post_sort;
+        let mut select = Select::new(&mut sort, "Sort posts");
+        select = select.option(PostSort::LatestActivity, "Latest activity");
+        select = select.option(PostSort::Newest, "Newest");
+        ui.horizontal(|ui| {
+            ui.set_width(280.0);
+            ui.add(select);
+        });
+        if sort != self.post_sort {
+            self.post_sort = sort;
+            sort_posts(&mut self.posts, sort);
+        }
+        ui.add_space(6.0);
+
         let mut open = None;
         scroll_area(ui.ctx())
             .id_salt(channel_id)
@@ -7307,6 +7343,20 @@ fn event_start_notice(servers: &[Server], server_id: Uuid, event_name: &str) -> 
     match servers.iter().find(|s| s.id == server_id) {
         Some(server) => format!("“{event_name}” is starting now in {}", server.name),
         None => format!("“{event_name}” is starting now"),
+    }
+}
+
+/// Order forum posts for the list (ticket #59). Latest activity puts the post
+/// with the newest reply, or the newest post, first. Newest orders by
+/// creation time alone.
+fn sort_posts(posts: &mut [ForumPost], sort: PostSort) {
+    match sort {
+        PostSort::LatestActivity => {
+            posts.sort_by_key(|p| std::cmp::Reverse((p.last_activity_at, p.message_id)));
+        }
+        PostSort::Newest => {
+            posts.sort_by_key(|p| std::cmp::Reverse((p.created_at, p.message_id)));
+        }
     }
 }
 
