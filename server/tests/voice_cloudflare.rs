@@ -201,6 +201,7 @@ async fn start(db_path: &str, api_url: &str, app_secret: &str) -> TestServer {
     let state = AppState {
         db,
         hub: Arc::new(Hub::default()),
+        activities: Arc::default(),
         voice: Arc::new(LiveKitProvider::new(
             "ws://localhost:7880",
             "devkey",

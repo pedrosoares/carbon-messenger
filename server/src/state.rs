@@ -108,6 +108,9 @@ pub async fn open_db(path: &str) -> Result<Db, sqlx::Error> {
 pub struct AppState {
     pub db: Db,
     pub hub: SharedHub,
+    /// In-memory tracking of who is taking part in which Activity (ticket
+    /// #17). Shared by every clone so the relay sees one consistent view.
+    pub activities: Arc<crate::activities::ActivityRegistry>,
     /// The voice media backend, chosen by configuration (NFR-4). Used when the
     /// LiveKit backend is configured.
     pub voice: Arc<dyn crate::voice::MediaProvider>,
@@ -170,6 +173,7 @@ impl AppState {
         Self {
             db,
             hub,
+            activities: Arc::new(crate::activities::ActivityRegistry::default()),
             voice,
             cloudflare,
             storage_dir: std::path::PathBuf::from("uploads"),
@@ -192,6 +196,7 @@ impl AppState {
         Self {
             db,
             hub,
+            activities: Arc::new(crate::activities::ActivityRegistry::default()),
             voice,
             cloudflare,
             storage_dir: storage_dir.into(),

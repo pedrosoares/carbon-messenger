@@ -5,28 +5,29 @@
 use std::sync::Arc;
 
 use carbonis_protocol::{
-    invite_code_from_input, Attachment, AuditLogEntry, Channel, ChannelFollow, ChannelKind,
-    ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
+    invite_code_from_input, Activity, Attachment, AuditLogEntry, Channel, ChannelFollow,
+    ChannelKind, ChannelOverride, CompleteOnboardingRequest, Conversation, ConversationMessage,
     CreateEventRequest, CreateOnboardingOptionRequest, CreateOnboardingQuestionRequest, ForumPost,
     Invite, InvokeCommandRequest, Member, Message, ModerationAction, OnboardingAnswer,
-    OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, ReplyReference, Role,
-    ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail, ServerEvent, SlashCommand,
-    StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User, VerificationLevel,
-    WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS, INVITE_LINK_PREFIX,
-    MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
+    OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, PostSort, ReplyReference,
+    Role, RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
+    ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
+    VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
+    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
-    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
-    Toast, Toasts,
+    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, Slider,
+    TextField, Toast, Toasts,
 };
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
 
+use crate::activity_window::{ActivityWindow, ActivityWindowEvent, WindowCommand};
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
 use crate::slash;
-use crate::voice::{PttControl, VoiceManager, VoiceStatus};
+use crate::voice::{PttControl, VoiceManager, VoiceStatus, VOLUME_MAX, VOLUME_MIN};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -37,6 +38,10 @@ const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(0x00, 0xC9, 0xA
 
 /// The timeout the dialog offers first: ten minutes.
 const DEFAULT_TIMEOUT_SECS: i64 = 10 * 60;
+
+/// The longest timeout the dialog accepts, in minutes: 28 days, the server's
+/// `MAX_TIMEOUT_SECS`.
+const MAX_TIMEOUT_MINUTES: i64 = 28 * 24 * 60;
 
 /// The durations the timeout dialog offers, as (label, seconds).
 const TIMEOUT_PRESETS: &[(&str, i64)] = &[
@@ -93,6 +98,9 @@ enum MainView {
     Settings,
     /// The per-channel permission overrides of one channel (ticket #43).
     ChannelOverrides,
+    /// The Activities (embedded games and apps) that can be run in the
+    /// current channel, and those already running in it (ticket #17).
+    Activities,
 }
 
 /// The role being edited in the role-management screen.
@@ -377,6 +385,8 @@ pub struct App {
     dm_messages: Vec<ConversationMessage>,
     /// The text in the conversation composer.
     dm_input: String,
+    /// The caller's conversations, for the direct-messages list (ticket #48).
+    conversations: Vec<Conversation>,
 
     // file attachments (ticket #21)
     /// Files uploaded to the current channel that are waiting to be sent with
@@ -407,8 +417,10 @@ pub struct App {
     scroll_pending: bool,
 
     // forum channels
-    /// The current forum channel's posts, newest first.
+    /// The current forum channel's posts, in the order `post_sort` picks.
     posts: Vec<ForumPost>,
+    /// How the post list is ordered: Latest activity by default (ticket #59).
+    post_sort: PostSort,
     /// The post being read; `None` shows the list.
     open_post: Option<ForumPost>,
     /// The "New post" form, when open: (title, text).
@@ -438,6 +450,21 @@ pub struct App {
     /// The message a new thread is being started from, with the title draft:
     /// (message id, title).
     new_thread: Option<(i64, String)>,
+
+    // activities (ticket #17)
+    /// The Activities registered on the server, offered in the channel's
+    /// activity picker.
+    activities: Vec<Activity>,
+    /// The Activities currently running in the current channel, with their
+    /// participants.
+    running_activities: Vec<RunningActivity>,
+    /// The Activity window currently open, if any. Dropping it closes the
+    /// window; the UI also sends [`Command::LeaveActivity`] so the server
+    /// drops the participant.
+    activity_window: Option<ActivityWindow>,
+    /// Events coming from the Activity window's webview (messages the web app
+    /// sent, and the window closing).
+    activity_out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<ActivityWindowEvent>>,
 
     // role management
     view: MainView,
@@ -518,6 +545,8 @@ pub struct App {
     timeout_target: Option<Uuid>,
     /// The duration picked in the timeout dialog, in seconds.
     timeout_duration_secs: i64,
+    /// The text typed in the dialog's Minutes field, kept as typed.
+    timeout_minutes_text: String,
     /// The member whose timeout is about to be ended early.
     end_timeout_target: Option<Uuid>,
     /// The reason typed in either timeout dialog, for the audit log.
@@ -634,6 +663,7 @@ impl App {
             message_rects: std::collections::HashMap::new(),
             emoji_picker_for: None,
             open_conversation: None,
+            conversations: Vec::new(),
             dm_messages: Vec::new(),
             dm_input: String::new(),
             pending_attachments: Vec::new(),
@@ -646,6 +676,7 @@ impl App {
             scroll_to_message: None,
             scroll_pending: false,
             posts: Vec::new(),
+            post_sort: PostSort::default(),
             open_post: None,
             post_draft: None,
             posting: false,
@@ -660,6 +691,10 @@ impl App {
             thread_messages: Vec::new(),
             thread_input: String::new(),
             new_thread: None,
+            activities: Vec::new(),
+            running_activities: Vec::new(),
+            activity_window: None,
+            activity_out_rx: None,
             view: MainView::Chat,
             role_editor: None,
             channel_overrides_editor: None,
@@ -693,6 +728,7 @@ impl App {
             confirm_delete_role: None,
             timeout_target: None,
             timeout_duration_secs: DEFAULT_TIMEOUT_SECS,
+            timeout_minutes_text: (DEFAULT_TIMEOUT_SECS / 60).to_string(),
             end_timeout_target: None,
             moderation_reason: String::new(),
             audit_entries: Vec::new(),
@@ -731,6 +767,7 @@ impl App {
                 self.session.server_url = server_url;
                 self.session.save();
                 self.net.send(Command::RefreshServers);
+                self.net.send(Command::LoadConversations);
             }
             Event::AuthFailed(msg) => {
                 // Stored session no longer valid: back to sign-in.
@@ -863,6 +900,7 @@ impl App {
                     return; // stale
                 }
                 self.posts = posts;
+                sort_posts(&mut self.posts, self.post_sort);
                 if let Some(target) = self.pending_post_message.take() {
                     if let Some(post) = self.posts.iter().find(|p| p.message_id == target).cloned()
                     {
@@ -1020,6 +1058,11 @@ impl App {
                 self.net.send(Command::OpenConversation {
                     conversation_id: conversation.id,
                 });
+                // A new DM belongs in the list too (ticket #48).
+                self.net.send(Command::LoadConversations);
+            }
+            Event::Conversations(list) => {
+                self.conversations = list;
             }
             Event::ConversationMessages {
                 conversation_id,
@@ -1087,11 +1130,25 @@ impl App {
                 self.ws_connected = true;
                 // Catch up on posts created while disconnected.
                 self.load_posts();
+                // And on direct messages (ticket #48).
+                self.net.send(Command::LoadConversations);
             }
             Event::WsDisconnected => self.ws_connected = false,
             Event::InviteCreated(invite) => {
                 self.invite = Some(invite);
                 self.show_invite = true;
+            }
+            Event::Activities(activities) => {
+                self.activities = activities;
+            }
+            Event::RunningActivities {
+                channel_id,
+                activities,
+            } => {
+                // Only apply if this is still the open channel.
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    self.running_activities = activities;
+                }
             }
             Event::LoggedOut => {
                 self.reset_to_auth();
@@ -1140,6 +1197,13 @@ impl App {
                 post_id,
                 message,
             } => {
+                // The list moves the post with its newest reply (ticket #59),
+                // for every member viewing the channel, not only the reader.
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
+                    && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
+                {
+                    self.bump_post_activity(post_id, message.created_at);
+                }
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id)
                     && self.current_channel.as_ref().map(|c| c.id) == Some(channel_id)
                     && self.open_post.as_ref().map(|p| p.id) == Some(post_id)
@@ -1469,6 +1533,11 @@ impl App {
                 conversation_id,
                 message,
             } => {
+                // A conversation we do not list yet (a first message from
+                // someone): reload the list so it shows up (ticket #48).
+                if !self.conversations.iter().any(|c| c.id == conversation_id) {
+                    self.net.send(Command::LoadConversations);
+                }
                 if self
                     .open_conversation
                     .as_ref()
@@ -1484,6 +1553,192 @@ impl App {
             ServerEvent::CommandInvoked { .. }
             | ServerEvent::MessageDeleted { .. }
             | ServerEvent::Ready => {}
+            // An Activity started in a channel, or its participant list
+            // changed (ticket #17). Keep the channel's running-activities
+            // list and the open window in sync.
+            ServerEvent::ActivityStarted {
+                channel_id,
+                activity,
+                participants,
+                ..
+            } => {
+                // If the open window is this Activity, refresh its
+                // participant list.
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity.id {
+                        window.send(WindowCommand::SetParticipants(participants.clone()));
+                    }
+                }
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    match self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity.id)
+                    {
+                        Some(running) => running.participants = participants,
+                        None => self.running_activities.push(RunningActivity {
+                            activity,
+                            participants,
+                        }),
+                    }
+                }
+            }
+            // A member joined an Activity that was already running (ticket
+            // #17).
+            ServerEvent::ActivityJoined {
+                channel_id,
+                activity_id,
+                participants,
+                ..
+            } => {
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity_id {
+                        window.send(WindowCommand::SetParticipants(participants.clone()));
+                    }
+                }
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    if let Some(running) = self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity_id)
+                    {
+                        running.participants = participants;
+                    }
+                }
+            }
+            // A member left an Activity (ticket #17).
+            ServerEvent::ActivityLeft {
+                channel_id,
+                activity_id,
+                user_id,
+                ..
+            } => {
+                if self.current_channel.as_ref().map(|c| c.id) == Some(channel_id) {
+                    if let Some(running) = self
+                        .running_activities
+                        .iter_mut()
+                        .find(|r| r.activity.id == activity_id)
+                    {
+                        running.participants.retain(|p| p.user_id != user_id);
+                    }
+                }
+            }
+            // A message relayed between Activity participants (ticket #17).
+            // Forward it into the open window if it belongs to it.
+            ServerEvent::ActivityMessage {
+                channel_id,
+                activity_id,
+                from,
+                payload,
+                ..
+            } => {
+                if let Some(window) = &self.activity_window {
+                    if window.channel_id == channel_id && window.activity_id == activity_id {
+                        window.send(WindowCommand::RelayMessage {
+                            from: from.username,
+                            payload,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // -- activities (ticket #17) -----------------------------------------
+
+    /// Open the companion window for an Activity and join it. The first
+    /// member to join starts the Activity; later members join it. The server
+    /// checks that the caller may view the channel before adding them as a
+    /// participant (NFR-2).
+    fn start_activity(&mut self, activity: &Activity) {
+        let Some(channel_id) = self.current_channel.as_ref().map(|c| c.id) else {
+            return;
+        };
+        // Close any window already open for another Activity.
+        self.close_activity_window();
+
+        let username = self
+            .user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .unwrap_or_else(|| "you".to_string());
+        // The participants we know of: the running list for this Activity, or
+        // none. The server confirms with ActivityStarted/Joined.
+        let participants: Vec<carbonis_protocol::ActivityParticipant> = self
+            .running_activities
+            .iter()
+            .find(|r| r.activity.id == activity.id)
+            .map(|r| r.participants.clone())
+            .unwrap_or_default();
+
+        // Resolve the Activity URL: the example activity is served by the
+        // server at a relative path, so resolve it against the base URL.
+        let url = resolve_activity_url(&self.session.server_url, &activity.url);
+
+        let (window, out_rx) = ActivityWindow::open(
+            channel_id,
+            activity.id,
+            format!("{} — Carbonis", activity.name),
+            url,
+            username,
+            participants,
+        );
+        self.activity_window = Some(window);
+        self.activity_out_rx = Some(out_rx);
+
+        // Ask the server to add us as a participant.
+        self.net.send(Command::JoinActivity {
+            channel_id,
+            activity_id: activity.id,
+        });
+    }
+
+    /// Close the open Activity window and leave the Activity on the server.
+    fn close_activity_window(&mut self) {
+        if let Some(window) = self.activity_window.take() {
+            let channel_id = window.channel_id;
+            let activity_id = window.activity_id;
+            // Dropping the window asks the window thread to exit.
+            drop(window);
+            self.activity_out_rx = None;
+            // Tell the server to drop us as a participant.
+            self.net.send(Command::LeaveActivity {
+                channel_id,
+                activity_id,
+            });
+        }
+    }
+
+    /// Drain events from the Activity window's webview: messages the web app
+    /// sent are relayed to the other participants, and a closed window leaves
+    /// the Activity.
+    fn drain_activity_window(&mut self) {
+        let mut closed = false;
+        if let Some(rx) = &mut self.activity_out_rx {
+            while let Ok(evt) = rx.try_recv() {
+                match evt {
+                    ActivityWindowEvent::Message(payload) => {
+                        if let (Some(window), Some(channel)) =
+                            (&self.activity_window, &self.current_channel)
+                        {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) {
+                                self.net.send(Command::SendActivityMessage {
+                                    channel_id: channel.id,
+                                    activity_id: window.activity_id,
+                                    payload: value,
+                                });
+                            }
+                        }
+                    }
+                    ActivityWindowEvent::Closed => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if closed {
+            self.close_activity_window();
         }
     }
 
@@ -1660,13 +1915,21 @@ impl App {
         }
     }
 
-    /// Put a post in the list, keeping it newest first and without duplicates.
+    /// Put a post in the list in the chosen order, without duplicates.
     fn add_post(&mut self, post: ForumPost) {
         if !self.posts.iter().any(|p| p.id == post.id) {
-            let at = self
-                .posts
-                .partition_point(|p| p.message_id > post.message_id);
-            self.posts.insert(at, post);
+            self.posts.push(post);
+            sort_posts(&mut self.posts, self.post_sort);
+        }
+    }
+
+    /// A reply moved a post's latest activity forward. Re-order the list so
+    /// "Latest activity" brings the post to the top; "Newest" ignores it
+    /// because the order does not look at activity (ticket #59).
+    fn bump_post_activity(&mut self, post_id: Uuid, at: i64) {
+        if let Some(post) = self.posts.iter_mut().find(|p| p.id == post_id) {
+            post.last_activity_at = post.last_activity_at.max(at);
+            sort_posts(&mut self.posts, self.post_sort);
         }
     }
 
@@ -1677,6 +1940,7 @@ impl App {
                 self.net.send(Command::LoadPosts {
                     server_id: server.id,
                     channel_id: channel.id,
+                    sort: self.post_sort,
                 });
             }
         }
@@ -1842,6 +2106,13 @@ impl App {
         }
         self.load_posts();
         self.load_threads();
+        // Activities running in this channel, and the catalog of Activities
+        // that can be started here (ticket #17).
+        self.running_activities.clear();
+        self.net.send(Command::ListActivities);
+        self.net.send(Command::ListChannelActivities {
+            channel_id: channel.id,
+        });
     }
 
     /// Ask the server for a voice access token and connect to the media
@@ -1944,6 +2215,20 @@ impl App {
                     ui.label(RichText::new("(muted)").small().weak());
                 }
             });
+            // Per-user receive volume: how loudly *this* listener hears that
+            // participant. Only for other people; your own voice is not
+            // attenuated for yourself.
+            if !p.is_self {
+                let mut volume = p.volume;
+                let resp = ui.add(
+                    Slider::new(&mut volume, VOLUME_MIN..=VOLUME_MAX, "Volume")
+                        .step(0.05)
+                        .format(|v| format!("{}%", (v * 100.0).round() as i32)),
+                );
+                if resp.changed() {
+                    self.voice.set_volume(p.identity.clone(), volume);
+                }
+            }
         }
 
         // The controls wrap so they never overflow the narrow sidebar: Mute
@@ -2805,6 +3090,19 @@ impl App {
         self.view = MainView::Search;
     }
 
+    /// Open the Activities screen for the current channel (ticket #17). It
+    /// shows the catalogue of Activities and those already running here.
+    fn open_activities(&mut self) {
+        self.view = MainView::Activities;
+        // Refresh the catalogue and the running list for this channel.
+        self.net.send(Command::ListActivities);
+        if let Some(channel) = &self.current_channel {
+            self.net.send(Command::ListChannelActivities {
+                channel_id: channel.id,
+            });
+        }
+    }
+
     fn back_to_chat(&mut self) {
         self.view = MainView::Chat;
         self.role_editor = None;
@@ -3127,7 +3425,16 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.drain_activity_window();
         self.handle_ptt_input(ui.ctx());
+
+        // While an Activity window is open, keep polling its event channel so
+        // messages the web app sends are relayed promptly. The window thread
+        // wakes on its own ~30 ms cadence; match it here.
+        if self.activity_window.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
 
         // When a timeout expires while the app sits idle, repaint at that
         // moment so the notices and the member list marker clear without any
@@ -3282,6 +3589,7 @@ impl App {
                     MainView::Search => self.ui_search(ui),
                     MainView::Settings => self.ui_server_settings(ui),
                     MainView::ChannelOverrides => self.ui_channel_overrides(ui),
+                    MainView::Activities => self.ui_activities(ui),
                 }
             }
             self.ui_dialogs(ui);
@@ -3341,6 +3649,33 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+
+                // Direct messages (ticket #48). Shown whatever server is open,
+                // or none at all.
+                ui.add_space(10.0);
+                ui.label(RichText::new("DIRECT MESSAGES").small().weak());
+                let conversations = self.conversations.clone();
+                let open_id = self.open_conversation.as_ref().map(|c| c.id);
+                for conversation in &conversations {
+                    let title = match (&conversation.recipient, &conversation.name) {
+                        (Some(user), _) => user.username.clone(),
+                        (None, Some(name)) => name.clone(),
+                        (None, None) => "Group".to_string(),
+                    };
+                    if dm_row(ui, &title, Some(conversation.id) == open_id) {
+                        self.open_conversation = Some(conversation.clone());
+                        self.dm_messages.clear();
+                        self.dm_input = String::new();
+                        self.net.send(Command::OpenConversation {
+                            conversation_id: conversation.id,
+                        });
+                    }
+                }
+                if conversations.is_empty() {
+                    ui.label(RichText::new("No direct messages yet.").small().weak());
+                }
+                ui.separator();
+
                 // Server header
                 if let Some(server) = &self.current_server {
                     ui.add_space(10.0);
@@ -3482,6 +3817,23 @@ impl App {
                     let selected = self.view == MainView::Events;
                     if ui.add(Button::tonal("Events").full_width()).clicked() {
                         self.open_events();
+                    }
+                    if selected {
+                        ui.label(RichText::new("open").small().weak());
+                    }
+                }
+
+                // Activities (embedded games and apps) for the current channel.
+                // Every member may see and join them; the server checks that the
+                // caller may view the channel before adding them as a
+                // participant (NFR-2).
+                if self.current_channel.is_some() {
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    let selected = self.view == MainView::Activities;
+                    if ui.add(Button::tonal("Activities").full_width()).clicked() {
+                        self.open_activities();
                     }
                     if selected {
                         ui.label(RichText::new("open").small().weak());
@@ -3698,6 +4050,7 @@ impl App {
             } else {
                 self.timeout_target = Some(user_id);
                 self.timeout_duration_secs = DEFAULT_TIMEOUT_SECS;
+                self.timeout_minutes_text = (DEFAULT_TIMEOUT_SECS / 60).to_string();
             }
         }
         // Open a direct message with the chosen member (ticket #47).
@@ -4281,6 +4634,22 @@ impl App {
             ui.separator();
         } else if ui.add(Button::filled("New post")).clicked() {
             self.post_draft = Some(Default::default());
+        }
+        ui.add_space(6.0);
+
+        // The order is applied here, on the posts already loaded, so changing
+        // it needs no reload (ticket #59).
+        let mut sort = self.post_sort;
+        let mut select = Select::new(&mut sort, "Sort posts");
+        select = select.option(PostSort::LatestActivity, "Latest activity");
+        select = select.option(PostSort::Newest, "Newest");
+        ui.horizontal(|ui| {
+            ui.set_width(280.0);
+            ui.add(select);
+        });
+        if sort != self.post_sort {
+            self.post_sort = sort;
+            sort_posts(&mut self.posts, sort);
         }
         ui.add_space(6.0);
 
@@ -5686,6 +6055,140 @@ impl App {
         }
     }
 
+    // -- activities (ticket #17) ------------------------------------------
+
+    /// The Activities screen for the current channel: the Activities already
+    /// running here, and the catalogue of Activities that can be started. An
+    /// Activity is a web app run in a sandboxed companion window; the server
+    /// checks that the caller may view the channel before adding them as a
+    /// participant (NFR-2).
+    fn ui_activities(&mut self, ui: &mut Ui) {
+        let Some(channel) = self.current_channel.clone() else {
+            self.back_to_chat();
+            return;
+        };
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Activities").heading().size(18.0));
+            ui.add_space(8.0);
+            if ui.add(Button::text("Back to chat")).clicked() {
+                self.back_to_chat();
+            }
+        });
+        ui.label(
+            RichText::new(format!("#{} — embedded games and apps", channel.name))
+                .small()
+                .weak(),
+        );
+        ui.separator();
+        ui.add_space(6.0);
+
+        // Snapshot what the UI reads so the buttons can borrow `self` mutably.
+        let running = self.running_activities.clone();
+        let catalogue = self.activities.clone();
+        let open_activity_id = self.activity_window.as_ref().map(|w| w.activity_id);
+
+        let mut action: Option<ActivityAction> = None;
+
+        scroll_area(ui.ctx()).show(ui, |ui| {
+            // Activities already running in this channel.
+            ui.label(RichText::new("Running now").strong());
+            ui.add_space(4.0);
+            if running.is_empty() {
+                ui.label(RichText::new("Nothing is running in this channel yet.").weak());
+            }
+            for running_activity in &running {
+                let is_open = open_activity_id == Some(running_activity.activity.id);
+                self.ui_running_activity_card(ui, running_activity, is_open, &mut action);
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // The catalogue of Activities that can be started here.
+            ui.label(RichText::new("Available").strong());
+            ui.add_space(4.0);
+            if catalogue.is_empty() {
+                ui.label(RichText::new("No Activities are registered yet.").weak());
+            }
+            for activity in &catalogue {
+                self.ui_activity_card(ui, activity, &mut action);
+            }
+        });
+
+        if let Some(action) = action {
+            match action {
+                ActivityAction::Start(activity) => self.start_activity(&activity),
+            }
+        }
+    }
+
+    /// One card for an Activity already running in the channel: its name, who
+    /// is taking part, and a button to open (or re-open) its window.
+    fn ui_running_activity_card(
+        &mut self,
+        ui: &mut Ui,
+        running_activity: &RunningActivity,
+        is_open: bool,
+        action: &mut Option<ActivityAction>,
+    ) {
+        let activity = running_activity.activity.clone();
+        let participants = running_activity.participants.clone();
+        let names: Vec<String> = participants.iter().map(|p| p.username.clone()).collect();
+
+        Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&activity.name).strong());
+                    if !activity.description.is_empty() {
+                        ui.label(RichText::new(&activity.description).small().weak());
+                    }
+                    let who = if names.is_empty() {
+                        "no one yet".to_string()
+                    } else {
+                        names.join(", ")
+                    };
+                    ui.label(RichText::new(format!("Taking part: {who}")).small());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if is_open { "Open" } else { "Join" };
+                    if ui.add(Button::filled(label)).clicked() {
+                        *action = Some(ActivityAction::Start(activity.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// One card for a catalogue Activity: its name, description and a button
+    /// to start it in the channel.
+    fn ui_activity_card(
+        &mut self,
+        ui: &mut Ui,
+        activity: &Activity,
+        action: &mut Option<ActivityAction>,
+    ) {
+        Card::new().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&activity.name).strong());
+                    if !activity.description.is_empty() {
+                        ui.label(RichText::new(&activity.description).small().weak());
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::filled("Start")).clicked() {
+                        *action = Some(ActivityAction::Start(activity.clone()));
+                    }
+                });
+            });
+        });
+        ui.add_space(6.0);
+    }
+
     // -- message search ---------------------------------------------------
 
     /// The message-search screen: a search box and the matching messages the
@@ -5940,45 +6443,53 @@ impl App {
                             };
                             if ui.add(button).clicked() {
                                 self.timeout_duration_secs = *secs;
+                                self.timeout_minutes_text = (secs / 60).to_string();
                             }
                         }
                     });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label("Minutes:");
-                        let mut minutes = self.timeout_duration_secs.div_euclid(60).to_string();
-                        let field = TextField::new(&mut minutes, "").hint("10");
-                        if ui.add(field).changed() {
-                            self.timeout_duration_secs = minutes
-                                .trim()
-                                .parse::<i64>()
-                                .map(|m| m.saturating_mul(60))
-                                .unwrap_or(DEFAULT_TIMEOUT_SECS);
-                        }
+                        ui.add(TextField::new(&mut self.timeout_minutes_text, "").hint("10"));
                     });
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format_duration(self.timeout_duration_secs))
-                            .small()
-                            .weak(),
-                    );
+                    match parse_timeout_minutes(&self.timeout_minutes_text) {
+                        Ok(minutes) => {
+                            self.timeout_duration_secs = minutes * 60;
+                            ui.label(
+                                RichText::new(format_duration(self.timeout_duration_secs))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        Err(message) => {
+                            ui.label(
+                                RichText::new(message)
+                                    .small()
+                                    .color(ui.visuals().error_fg_color),
+                            );
+                        }
+                    }
                     ui.add_space(8.0);
                     reason_field(ui, &mut self.moderation_reason);
                 });
             // Only close on an answer: `chosen` is `None` on every frame the
-            // dialog is simply still open.
+            // dialog is simply still open. An invalid length sends nothing and
+            // keeps the dialog open, showing the allowed range.
             if chosen.is_some() {
-                if let (Some(server), Some(target)) =
-                    (self.current_server.as_ref(), self.timeout_target)
-                {
-                    self.net.send(Command::TimeoutMember {
-                        server_id: server.id,
-                        user_id: target,
-                        duration_secs: self.timeout_duration_secs,
-                        reason: typed_reason(&self.moderation_reason),
-                    });
+                if let Ok(minutes) = parse_timeout_minutes(&self.timeout_minutes_text) {
+                    if let (Some(server), Some(target)) =
+                        (self.current_server.as_ref(), self.timeout_target)
+                    {
+                        self.net.send(Command::TimeoutMember {
+                            server_id: server.id,
+                            user_id: target,
+                            duration_secs: minutes * 60,
+                            reason: typed_reason(&self.moderation_reason),
+                        });
+                    }
+                    self.timeout_target = None;
                 }
-                self.timeout_target = None;
             } else if !open {
                 self.timeout_target = None;
             }
@@ -6754,6 +7265,37 @@ fn avatar_circle(ui: &mut Ui, name: &str, size: f32, fill: Color32, text: Color3
     );
 }
 
+/// A clickable direct-message row across the sidebar (ticket #48). Returns
+/// true when clicked.
+fn dm_row(ui: &mut Ui, title: &str, selected: bool) -> bool {
+    let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    let fill = if selected {
+        colors.control
+    } else if response.hovered() {
+        colors.surface
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let text_color = if selected {
+        colors.on_surface
+    } else {
+        colors.on_surface_muted
+    };
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(15.0, egui::FontFamily::Proportional),
+        text_color,
+    );
+    response.clicked()
+}
+
 /// A clickable channel row. Returns true when clicked.
 fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
     let colors = carbonis_ui::current_theme(ui.ctx()).tokens().colors;
@@ -6806,6 +7348,20 @@ fn event_start_notice(servers: &[Server], server_id: Uuid, event_name: &str) -> 
     }
 }
 
+/// Order forum posts for the list (ticket #59). Latest activity puts the post
+/// with the newest reply, or the newest post, first. Newest orders by
+/// creation time alone.
+fn sort_posts(posts: &mut [ForumPost], sort: PostSort) {
+    match sort {
+        PostSort::LatestActivity => {
+            posts.sort_by_key(|p| std::cmp::Reverse((p.last_activity_at, p.message_id)));
+        }
+        PostSort::Newest => {
+            posts.sort_by_key(|p| std::cmp::Reverse((p.created_at, p.message_id)));
+        }
+    }
+}
+
 /// Who wrote a forum post, and when.
 fn post_byline(post: &ForumPost) -> String {
     format!(
@@ -6830,6 +7386,13 @@ enum RoleAction {
         role_id: Uuid,
         add: bool,
     },
+}
+
+/// What the user asked the Activities screen to do, collected during drawing
+/// and applied afterwards so the UI never borrows `self` twice.
+enum ActivityAction {
+    /// Start (or join) an Activity in the current channel.
+    Start(Activity),
 }
 
 /// What the user asked the events screen to do, collected during drawing and
@@ -6989,6 +7552,17 @@ fn typed_reason(reason: &str) -> Option<String> {
     Some(reason.trim().to_string()).filter(|r| !r.is_empty())
 }
 
+/// The whole minutes the timeout dialog's Minutes field holds, from 1 to
+/// [`MAX_TIMEOUT_MINUTES`]. The error names the allowed range.
+fn parse_timeout_minutes(text: &str) -> Result<i64, String> {
+    match text.trim().parse::<i64>() {
+        Ok(minutes) if (1..=MAX_TIMEOUT_MINUTES).contains(&minutes) => Ok(minutes),
+        _ => Err(format!(
+            "Enter whole minutes from 1 to {MAX_TIMEOUT_MINUTES} (28 days)."
+        )),
+    }
+}
+
 /// Format a duration in seconds the way the timeout dialog shows it.
 fn format_duration(secs: i64) -> String {
     let secs = secs.max(0);
@@ -7119,6 +7693,17 @@ fn ctx_input_enter(ui: &Ui) -> bool {
     ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
 }
 
+/// Resolve an Activity URL against the server's base URL. The built-in
+/// example activity is served by the server at a relative path, so it is
+/// resolved here; a registered Activity may already have an absolute URL.
+fn resolve_activity_url(base_url: &str, url: &str) -> String {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        url.to_string()
+    } else {
+        format!("{}{}", base_url.trim_end_matches('/'), url)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7140,5 +7725,30 @@ mod tests {
         assert!(same_local_day(now, now));
         // More than 24 hours ahead is always a different local day.
         assert!(!same_local_day(now, now + 25 * 3_600 * 1_000));
+    }
+
+    #[test]
+    fn timeout_minutes_accept_whole_minutes_in_range() {
+        assert_eq!(parse_timeout_minutes("45"), Ok(45));
+        assert_eq!(parse_timeout_minutes(" 1 "), Ok(1));
+        assert_eq!(parse_timeout_minutes("40320"), Ok(40_320));
+    }
+
+    #[test]
+    fn timeout_minutes_refuse_empty_zero_non_numeric_and_too_long() {
+        for text in [
+            "",
+            "   ",
+            "0",
+            "-5",
+            "40321",
+            "1.5",
+            "ten",
+            "99999999999999999999",
+        ] {
+            assert!(parse_timeout_minutes(text).is_err(), "accepted {text:?}");
+        }
+        let message = parse_timeout_minutes("0").unwrap_err();
+        assert!(message.contains("1 to 40320"), "{message}");
     }
 }

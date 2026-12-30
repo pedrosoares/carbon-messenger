@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shared Canvas</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, sans-serif; background: #1e1f22;
+    color: #dbdee1; display: flex; flex-direction: column; height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: #2b2d31; border-bottom: 1px solid #1e1f22; flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .swatches { display: flex; gap: 6px; }
+  .swatch {
+    width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent;
+    cursor: pointer;
+  }
+  .swatch.active { border-color: #ffffff; }
+  button {
+    background: #4e5058; color: #dbdee1; border: none; border-radius: 6px;
+    padding: 6px 12px; cursor: pointer; font-size: 13px;
+  }
+  button:hover { background: #6d6f78; }
+  #participants { margin-left: auto; font-size: 13px; color: #949ba4; }
+  #board { flex: 1; touch-action: none; cursor: crosshair; background: #313338; }
+  #status { font-size: 12px; color: #949ba4; padding: 4px 16px; background: #2b2d31; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Shared Canvas</h1>
+  <div class="swatches" id="swatches"></div>
+  <button id="clear">Clear</button>
+  <span id="participants"></span>
+</header>
+<canvas id="board"></canvas>
+<div id="status">Connecting…</div>
+<script>
+  const COLORS = ["#ed4245", "#5865f2", "#3ba55d", "#faa61a", "#eb459e", "#ffffff"];
+  const canvas = document.getElementById("board");
+  const ctx = canvas.getContext("2d");
+  const statusEl = document.getElementById("status");
+  const participantsEl = document.getElementById("participants");
+
+  let color = COLORS[0];
+  let drawing = false;
+  let last = null;
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    const tmp = document.createElement("canvas");
+    tmp.width = canvas.width; tmp.height = canvas.height;
+    tmp.getContext("2d").drawImage(canvas, 0, 0);
+    canvas.width = rect.width; canvas.height = rect.height;
+    ctx.drawImage(tmp, 0, 0);
+  }
+  window.addEventListener("resize", resize);
+
+  function buildSwatches() {
+    const el = document.getElementById("swatches");
+    COLORS.forEach((c, i) => {
+      const s = document.createElement("div");
+      s.className = "swatch" + (i === 0 ? " active" : "");
+      s.style.background = c;
+      s.addEventListener("click", () => {
+        color = c;
+        el.querySelectorAll(".swatch").forEach(x => x.classList.remove("active"));
+        s.classList.add("active");
+      });
+      el.appendChild(s);
+    });
+  }
+  buildSwatches();
+
+  function point(e) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  }
+
+  function drawSegment(a, b, c) {
+    ctx.strokeStyle = c; ctx.lineWidth = 4; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    drawing = true; last = point(e);
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!drawing) return;
+    const p = point(e);
+    drawSegment(last, p, color);
+    send({ type: "stroke", from: last, to: p, color: color });
+    last = p;
+  });
+  window.addEventListener("pointerup", () => { drawing = false; last = null; });
+
+  document.getElementById("clear").addEventListener("click", () => {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    send({ type: "clear" });
+  });
+
+  // --- Carbonis bridge -----------------------------------------------------
+  // The client injects window.carbonis with:
+  //   .self            { username }
+  //   .participants    [ { user_id, username } ]
+  //   .send(payload)   relay a message to the other participants
+  //   .onMessage(cb)   register a callback for incoming messages
+  //
+  // Incoming messages are either
+  //   { type: "participants", participants: [...] }
+  //   { type: "message", from: <username>, payload: <what .send received> }
+  function send(payload) {
+    if (window.carbonis && window.carbonis.send) {
+      window.carbonis.send(payload);
+    }
+  }
+  function setParticipants(list) {
+    participantsEl.textContent = list && list.length
+      ? "Playing: " + list.map(p => p.username).join(", ")
+      : "";
+  }
+  function setStatus(text) { statusEl.textContent = text; }
+
+  if (window.carbonis && window.carbonis.onMessage) {
+    window.carbonis.onMessage((msg) => {
+      if (!msg) return;
+      if (msg.type === "participants") {
+        setParticipants(msg.participants);
+      } else if (msg.type === "message") {
+        const p = msg.payload;
+        if (p && p.type === "stroke" && p.from && p.to) {
+          drawSegment(p.from, p.to, p.color || "#ffffff");
+        } else if (p && p.type === "clear") {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+      }
+    });
+    if (window.carbonis.self) {
+      setStatus("You are " + (window.carbonis.self.username || "a guest") + ". Draw to share!");
+    } else {
+      setStatus("Preview mode: no bridge connected.");
+    }
+    if (window.carbonis.participants) setParticipants(window.carbonis.participants);
+  } else {
+    setStatus("Preview mode: open inside Carbonis to play together.");
+  }
+
+  resize();
+</script>
+</body>
+</html>

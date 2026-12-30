@@ -177,6 +177,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::forum::router(state.clone()))
         .merge(crate::threads::router(state.clone()))
         .merge(crate::bots::router(state.clone()))
+        .merge(crate::activities::router(state.clone()))
         .merge(crate::commands::router(state.clone()))
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))

@@ -5,13 +5,14 @@
 //! sending a message; listing and reading need View Channel.
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::get,
     Json, Router,
 };
 use carbonis_protocol::{
-    CreateForumPostRequest, ForumPost, ForumPostsResponse, Message, MessagesResponse, ServerEvent,
+    CreateForumPostRequest, ForumPost, ForumPostsResponse, ListPostsQuery, Message,
+    MessagesResponse, PostSort, ServerEvent,
 };
 use sqlx::{sqlite::SqliteRow, Row};
 use uuid::Uuid;
@@ -26,9 +27,12 @@ use crate::{
 
 const MAX_TITLE_LEN: usize = 100;
 
-/// Each post with its author and its opening message.
+/// Each post with its author, its opening message and its last activity: the
+/// newest message in the post, which is the post itself until someone replies.
 const POST_SELECT: &str = "SELECT p.id, p.channel_id, p.author_id, p.title, p.created_at,
-               u.username AS author_name, m.id AS message_id, m.content
+               u.username AS author_name, m.id AS message_id, m.content,
+               COALESCE((SELECT MAX(created_at) FROM messages WHERE post_id = p.id),
+                        p.created_at) AS last_activity_at
         FROM forum_posts p
         JOIN users u ON u.id = p.author_id
         JOIN messages m ON m.id = (SELECT MIN(id) FROM messages WHERE post_id = p.id)";
@@ -73,6 +77,9 @@ fn row_to_post(row: &SqliteRow) -> Result<ForumPost> {
         content: row.try_get("content").map_err(AppError::Internal)?,
         message_id: row.try_get("message_id").map_err(AppError::Internal)?,
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+        last_activity_at: row
+            .try_get("last_activity_at")
+            .map_err(AppError::Internal)?,
     })
 }
 
@@ -173,6 +180,7 @@ async fn list_posts(
     State(state): State<AppState>,
     user: AuthUser,
     Path((server_id, channel_id)): Path<(String, String)>,
+    Query(query): Query<ListPostsQuery>,
 ) -> Result<Json<ForumPostsResponse>> {
     let server_id = routes::parse_uuid(&server_id)?;
     let channel_id = routes::parse_uuid(&channel_id)?;
@@ -188,8 +196,12 @@ async fn list_posts(
 
     // The opening message id grows with every post, so it orders posts even
     // when two share a millisecond.
+    let order = match query.sort {
+        PostSort::LatestActivity => "last_activity_at DESC, m.id DESC",
+        PostSort::Newest => "p.created_at DESC, m.id DESC",
+    };
     let rows = sqlx::query(&format!(
-        "{POST_SELECT} WHERE p.channel_id = ? ORDER BY m.id DESC"
+        "{POST_SELECT} WHERE p.channel_id = ? ORDER BY {order}"
     ))
     .bind(channel_id.to_string())
     .fetch_all(&state.db)
