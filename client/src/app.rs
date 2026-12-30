@@ -16,8 +16,8 @@ use carbonis_protocol::{
     INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::{
-    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, TextField,
-    Toast, Toasts,
+    icon, scroll_area, Button, Card, Checkbox, Dialog, IconButton, Material, Select, Slider,
+    TextField, Toast, Toasts,
 };
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
@@ -27,7 +27,7 @@ use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
 use crate::slash;
-use crate::voice::{PttControl, VoiceManager, VoiceStatus};
+use crate::voice::{PttControl, VoiceManager, VoiceStatus, VOLUME_MAX, VOLUME_MIN};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -2193,6 +2193,20 @@ impl App {
                     ui.label(RichText::new("(muted)").small().weak());
                 }
             });
+            // Per-user receive volume: how loudly *this* listener hears that
+            // participant. Only for other people; your own voice is not
+            // attenuated for yourself.
+            if !p.is_self {
+                let mut volume = p.volume;
+                let resp = ui.add(
+                    Slider::new(&mut volume, VOLUME_MIN..=VOLUME_MAX, "Volume")
+                        .step(0.05)
+                        .format(|v| format!("{}%", (v * 100.0).round() as i32)),
+                );
+                if resp.changed() {
+                    self.voice.set_volume(p.identity.clone(), volume);
+                }
+            }
         }
 
         // The controls wrap so they never overflow the narrow sidebar: Mute
