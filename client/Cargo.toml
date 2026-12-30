@@ -53,9 +53,24 @@ tao = { version = "0.34", features = ["x11"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
-# Game streaming (ticket #29): the X11 window list and window capture, in pure
-# Rust. X11 windows include XWayland windows on a Wayland desktop.
-x11rb = "0.13"
+# Screen sharing (ticket #28): X11 screen and window capture on Linux. Game
+# streaming (ticket #29) lists and captures X11 windows too, in pure Rust.
+# X11 windows include XWayland windows on a Wayland desktop.
+x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
+# Screen sharing on Wayland (ticket #28): the desktop's ScreenCast portal
+# picks the screen or window, and PipeWire delivers its frames. `ashpd` uses
+# the async-std flavour, as `rfd` already does: the tokio flavour cannot be
+# enabled next to it.
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+pipewire = "0.10"
+futures-executor = "0.3"
+
+# Screen sharing (ticket #28): GDI desktop capture on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

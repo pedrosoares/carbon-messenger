@@ -568,6 +568,7 @@ pub enum Event {
         can_publish: bool,
         /// Whether the token allows publishing webcam video (ticket #9).
         can_publish_video: bool,
+        /// Whether the user may share a screen here (ticket #28).
         can_stream: bool,
         /// The media backend the server chose for this join (ticket #10).
         media: crate::voice_cloudflare::VoiceMedia,

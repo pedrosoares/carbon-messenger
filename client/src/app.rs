@@ -2,7 +2,7 @@
 //! crate. Layout is Discord-like: server rail, channel list, message view and
 //! member list, with a dark theme and our own branding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use carbonis_protocol::{
@@ -27,9 +27,12 @@ use crate::activity_window::{ActivityWindow, ActivityWindowEvent, WindowCommand}
 use crate::config::Session;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
+use crate::screen;
 use crate::slash;
 use crate::stream;
-use crate::voice::{PttControl, VoiceManager, VoiceStatus, VoiceVideo, VOLUME_MAX, VOLUME_MIN};
+use crate::voice::{
+    PttControl, VoiceManager, VoiceState, VoiceStatus, VoiceVideo, VOLUME_MAX, VOLUME_MIN,
+};
 
 /// Carbonis brand accent (teal), applied over the Material dark scheme.
 const BRAND: Color32 = Color32::from_rgb(0x00, 0xC9, 0xA7);
@@ -345,6 +348,14 @@ pub struct App {
     /// The voice channel connection: join/leave, mute/deafen and the
     /// participant list.
     voice: VoiceManager,
+    /// Screen sharing (ticket #28): the source picker while it is open, with
+    /// the sources listed when it opened, or why none could be listed.
+    screen_picker: Option<Result<Vec<screen::CaptureTarget>, String>>,
+    /// Sharers whose screen the user chose to watch, by identity.
+    watching: HashSet<String>,
+    /// The texture of each watched screen, by sharer identity, with the frame
+    /// it shows so a newer frame is uploaded.
+    share_textures: HashMap<String, (Arc<screen::ShareFrame>, egui::TextureHandle)>,
 
     // session
     session: Session,
@@ -670,6 +681,9 @@ impl App {
             net,
             evt_rx,
             voice,
+            screen_picker: None,
+            watching: HashSet::new(),
+            share_textures: HashMap::new(),
             session,
             screen,
             user: None,
@@ -1038,6 +1052,9 @@ impl App {
                 can_stream,
                 media,
             } => {
+                // Screen sharing is allowed only if the server said so
+                // (ticket #28); the media server enforces it too.
+                self.voice.set_can_stream(can_stream);
                 // The server checked join permission before issuing the token;
                 // connect to the media server with it. A listen-only token
                 // (stage audience) connects without publishing the mic, and
@@ -2260,6 +2277,53 @@ impl App {
         }
     }
 
+    /// The screen share controls in the voice panel and the list of shares in
+    /// the channel (ticket #28). Sharing is offered only when the server said
+    /// the user may stream here.
+    fn ui_screen_share_controls(&mut self, ui: &mut Ui, state: &VoiceState) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if state.sharing {
+                if ui
+                    .small_button("Stop sharing")
+                    .on_hover_text("End your screen share for everyone")
+                    .clicked()
+                {
+                    self.voice.stop_share();
+                }
+            } else if state.can_stream
+                && ui
+                    .small_button("Share screen")
+                    .on_hover_text("Show a screen or window to the channel")
+                    .clicked()
+            {
+                self.screen_picker = Some(screen::list_targets());
+            }
+        });
+        if state.sharing {
+            ui.label(RichText::new("You are sharing your screen").small().weak());
+        }
+        for share in state.screen_shares.iter().filter(|s| !s.is_self) {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} is sharing", share.sharer)).small());
+                if self.watching.contains(&share.identity) {
+                    if ui.small_button("Stop watching").clicked() {
+                        self.watching.remove(&share.identity);
+                    }
+                } else if ui.small_button("Watch").clicked() {
+                    self.watching.insert(share.identity.clone());
+                }
+            });
+        }
+        if let Some(err) = &state.error {
+            ui.label(
+                RichText::new(err)
+                    .small()
+                    .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
+            );
+        }
+    }
+
     /// Opens the "Stream a game" dialog with the windows that can be picked
     /// (ticket #29).
     fn open_stream_dialog(&mut self) {
@@ -2313,6 +2377,103 @@ impl App {
                 .small()
                 .color(Color32::from_rgb(0xF2, 0xB8, 0xB5)),
             );
+        }
+    }
+
+    /// The source picker and the watched screen windows (ticket #28).
+    fn ui_screen_share_windows(&mut self, ctx: &egui::Context) {
+        if let Some(listing) = self.screen_picker.clone() {
+            let mut open = true;
+            let mut chosen = None;
+            egui::Window::new("Share your screen")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| match &listing {
+                    Ok(targets) => {
+                        ui.label("Choose a screen or window to share with the channel:");
+                        for target in targets {
+                            if ui.button(target.label()).clicked() {
+                                chosen = Some(target.clone());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        ui.label(RichText::new(err).color(Color32::from_rgb(0xF2, 0xB8, 0xB5)));
+                    }
+                });
+            if let Some(target) = chosen {
+                self.voice.start_share(target);
+                self.screen_picker = None;
+            } else if !open {
+                self.screen_picker = None;
+            }
+        }
+
+        let state = self.voice.state();
+        let shares: Vec<_> = state
+            .screen_shares
+            .iter()
+            .filter(|s| !s.is_self)
+            .cloned()
+            .collect();
+        // A share that ended is no longer watched; a new one starts hidden.
+        self.watching
+            .retain(|id| shares.iter().any(|s| &s.identity == id));
+
+        let mut stop_watching = Vec::new();
+        for share in shares
+            .iter()
+            .filter(|s| self.watching.contains(&s.identity))
+        {
+            if let Some(frame) = self.voice.share_frame(&share.identity) {
+                let is_new = self
+                    .share_textures
+                    .get(&share.identity)
+                    .is_none_or(|(shown, _)| !Arc::ptr_eq(shown, &frame));
+                if is_new {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba,
+                    );
+                    match self.share_textures.get_mut(&share.identity) {
+                        Some((shown, tex)) => {
+                            tex.set(image, egui::TextureOptions::LINEAR);
+                            *shown = Arc::clone(&frame);
+                        }
+                        None => {
+                            let tex = ctx.load_texture(
+                                format!("screen-share-{}", share.identity),
+                                image,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.share_textures
+                                .insert(share.identity.clone(), (Arc::clone(&frame), tex));
+                        }
+                    }
+                }
+            }
+            let Some((_, tex)) = self.share_textures.get(&share.identity) else {
+                continue;
+            };
+            // Show the screen at its own size, scaled down to fit the window.
+            let native = tex.resolution_vec2();
+            let scale = (960.0 / native.x).min(600.0 / native.y).min(1.0);
+            let mut open = true;
+            egui::Window::new(format!("{}'s screen", share.sharer))
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.add(egui::Image::new(tex).fit_to_exact_size(native * scale));
+                    if ui.button("Stop watching").clicked() {
+                        stop_watching.push(share.identity.clone());
+                    }
+                });
+            if !open {
+                stop_watching.push(share.identity.clone());
+            }
+        }
+        for identity in stop_watching {
+            self.watching.remove(&identity);
         }
     }
 
@@ -2490,6 +2651,7 @@ impl App {
         if ui.small_button("Disconnect").clicked() {
             self.voice.leave();
         }
+        self.ui_screen_share_controls(ui, &state);
 
         // Game streaming (ticket #29): share a running game's window into the
         // call. Only members the server let stream see the control.
@@ -3770,6 +3932,7 @@ impl eframe::App for App {
         self.drain_events();
         self.drain_activity_window();
         self.handle_ptt_input(ui.ctx());
+        self.ui_screen_share_windows(ui.ctx());
 
         // While an Activity window is open, keep polling its event channel so
         // messages the web app sends are relayed promptly. The window thread

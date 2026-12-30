@@ -836,9 +836,10 @@ pub(crate) async fn voice_access(
         && permissions::check(state, user_id, Action::Video, server_id, Some(channel_id))
             .await
             .is_ok();
-    // Streaming (ticket #29): the Stream permission decides, checked on this
-    // channel. In a stage channel only a speaker may stream, the same rule
-    // that decides who publishes audio there.
+    // Screen sharing (ticket #28) and game streaming (ticket #29): the Stream
+    // permission decides, checked on this channel. In a stage channel only a
+    // speaker may stream, the same rule that decides who publishes audio
+    // there. The media server enforces it through the token.
     let can_stream =
         permissions::check(state, user_id, Action::Stream, server_id, Some(channel_id))
             .await

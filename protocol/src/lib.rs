@@ -1101,9 +1101,10 @@ pub struct VoiceTokenResponse {
     pub can_publish_video: bool,
     /// Whether the token allows streaming a screen or game (video and its
     /// audio). The server sets this from the member's Stream permission and,
-    /// in a stage channel, from whether they are a speaker. The client must
-    /// not publish a stream when this is false. Always false for the
-    /// Cloudflare backend.
+    /// in a stage channel, from whether they are a speaker (tickets #28, #29).
+    /// The client must not publish a stream when this is false. Always false
+    /// for the Cloudflare backend. Missing in responses from older servers,
+    /// which means no share.
     #[serde(default)]
     pub can_stream: bool,
     /// Which backend the server runs: `livekit` or `cloudflare` (ticket #10).

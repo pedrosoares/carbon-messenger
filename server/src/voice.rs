@@ -50,9 +50,10 @@ pub struct ParticipantGrant {
     /// this from the member's Video permission, so a member without it
     /// cannot send video even with a hand-crafted client.
     pub can_publish_video: bool,
-    /// Whether the participant may stream a screen or game (video and its
-    /// audio). The server sets this from the member's Stream permission, so a
-    /// member without it cannot publish a stream even with a hand-crafted client.
+    /// Whether the participant may share a screen, window or game (publish
+    /// the `screen_share` and `screen_share_audio` sources). The server sets
+    /// this from the member's Stream permission, so a member without it
+    /// cannot start a share even with a hand-crafted client.
     pub can_stream: bool,
 }
 
@@ -446,5 +447,23 @@ mod tests {
     }
 
     #[test]
-    fn streamer_token_may_publish_screen_share_only_with_stream_grant() {}
+    fn screen_share_source_is_granted_only_with_stream_permission() {
+        let provider = LiveKitProvider::new("ws://localhost:7880", "devkey", "secret");
+        let grant = |can_stream: bool| ParticipantGrant {
+            identity: "user-4".into(),
+            display_name: "Dan".into(),
+            room: "room-1".into(),
+            can_publish: true,
+            can_publish_video: false,
+            can_stream,
+        };
+
+        let (_, allowed) = granted_sources(&provider.access_token(&grant(true)));
+        assert!(allowed.iter().any(|s| s == "screen_share"));
+        assert!(allowed.iter().any(|s| s == "screen_share_audio"));
+
+        let (_, denied) = granted_sources(&provider.access_token(&grant(false)));
+        assert_eq!(denied, ["microphone"]);
+        assert!(!denied.iter().any(|s| s.starts_with("screen_share")));
+    }
 }
