@@ -13,9 +13,14 @@
 //!   TURN credentials the client needs to reach Cloudflare;
 //! - every route goes through the same join checks as LiveKit
 //!   ([`crate::routes::voice_access`]): Connect, not timed out, the channel is
-//!   a voice or stage channel. Publishing also needs the `can_publish` verdict,
-//!   and pulling only ever attaches a microphone published in the same channel,
-//!   so a caller cannot reach arbitrary Cloudflare sessions.
+//!   a voice or stage channel. Publishing also needs the verdict for that
+//!   track's source (Speak for the microphone, Video for the camera, Stream
+//!   for a screen or game share), and pulling only ever attaches a track
+//!   published in the same channel, so a caller cannot reach arbitrary
+//!   Cloudflare sessions;
+//! - each published track and each subscription is its own WebRTC connection,
+//!   so it gets its own Cloudflare session (Cloudflare's model is one session
+//!   per connection).
 //!
 //! Configuration (environment variables; all are required for this backend):
 //!   CARBONIS_VOICE_BACKEND        `cloudflare`
@@ -29,7 +34,7 @@
 //! credentials are reported when a member joins: the join answers 503 and says
 //! which variables to check.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -39,7 +44,8 @@ use axum::{
     Json,
 };
 use carbonis_protocol::{
-    CloudflarePublisher, CloudflareSdp, CloudflareSubscribeRequest, IceServer,
+    cloudflare_source, CloudflarePublishRequest, CloudflarePublisher, CloudflareSdp,
+    CloudflareSubscribeRequest, IceServer,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -53,9 +59,6 @@ use crate::{
 
 /// The public Cloudflare Realtime API base, unless overridden.
 pub const DEFAULT_API_URL: &str = "https://rtc.live.cloudflare.com";
-
-/// The track name every published microphone uses.
-const MIC_TRACK: &str = "mic";
 
 /// How long the TURN credentials stay valid, in seconds (one day).
 const TURN_TTL_SECS: u64 = 86_400;
@@ -146,19 +149,26 @@ impl CloudflareRealtime {
             })
     }
 
-    /// Publish the caller's microphone: attach it to the caller's session with
-    /// the SDP offer and return the SDP answer.
-    pub async fn push(&self, session_id: &str, offer_sdp: &str) -> Result<String> {
+    /// Publish one of the caller's tracks (`track_name` is its source, see
+    /// [`cloudflare_source`]): attach it to the caller's session with the SDP
+    /// offer and return the SDP answer.
+    pub async fn push(
+        &self,
+        session_id: &str,
+        track_name: &str,
+        offer_sdp: &str,
+    ) -> Result<String> {
         let mid = first_mid(offer_sdp)?;
         let body = json!({
             "sessionDescription": { "type": "offer", "sdp": offer_sdp },
-            "tracks": [{ "location": "local", "trackName": MIC_TRACK, "mid": mid }],
+            "tracks": [{ "location": "local", "trackName": track_name, "mid": mid }],
         });
         self.tracks_new(session_id, &body).await
     }
 
-    /// Subscribe to another participant's published microphone: attach the
-    /// remote track to the caller's session and return the SDP answer.
+    /// Subscribe to another participant's published track (audio or video):
+    /// attach the remote track to the caller's session and return the SDP
+    /// answer.
     pub async fn pull(
         &self,
         session_id: &str,
@@ -314,15 +324,20 @@ pub struct PublishedTrack {
     pub mid: String,
 }
 
+/// The tracks published in one channel, by (user, track name).
+type ChannelTracks = HashMap<(Uuid, String), PublishedTrack>;
+
 /// The Cloudflare backend's live state: which Cloudflare session each member
 /// joined with, and which microphones are published in each channel. It lives
 /// in memory; a restart clears it, and members rejoin.
 pub struct CloudflareVoice {
     pub api: CloudflareRealtime,
-    /// (channel, user) to the Cloudflare session the user joined with.
-    joined: Mutex<HashMap<(Uuid, Uuid), String>>,
-    /// channel to the microphones published in it, by user.
-    published: Mutex<HashMap<Uuid, HashMap<Uuid, PublishedTrack>>>,
+    /// The (channel, user) pairs that passed the join checks. Every WebRTC
+    /// connection (one per published or subscribed track) gets its own
+    /// Cloudflare session when it is negotiated, so joining needs none.
+    joined: Mutex<HashSet<(Uuid, Uuid)>>,
+    /// channel to the tracks published in it, by (user, track name).
+    published: Mutex<HashMap<Uuid, ChannelTracks>>,
 }
 
 impl CloudflareVoice {
@@ -335,41 +350,37 @@ impl CloudflareVoice {
     }
 
     /// Record a fresh join. A member who joins a channel leaves any other
-    /// channel and drops their earlier publication.
-    pub fn join(&self, channel_id: Uuid, user_id: Uuid, session_id: String) {
+    /// channel and drops their earlier publications.
+    pub fn join(&self, channel_id: Uuid, user_id: Uuid) {
         self.joined
             .lock()
             .unwrap()
-            .retain(|(_, user), _| *user != user_id);
+            .retain(|(_, user)| *user != user_id);
         self.published
             .lock()
             .unwrap()
             .values_mut()
             .for_each(|tracks| {
-                tracks.remove(&user_id);
+                tracks.retain(|(user, _), _| *user != user_id);
             });
-        self.joined
-            .lock()
-            .unwrap()
-            .insert((channel_id, user_id), session_id);
+        self.joined.lock().unwrap().insert((channel_id, user_id));
     }
 
-    /// The Cloudflare session the user joined this channel with, if any.
-    pub fn session_for(&self, channel_id: Uuid, user_id: Uuid) -> Option<String> {
-        self.joined
-            .lock()
-            .unwrap()
-            .get(&(channel_id, user_id))
-            .cloned()
+    /// Whether the user passed the join checks for this channel.
+    pub fn is_joined(&self, channel_id: Uuid, user_id: Uuid) -> bool {
+        self.joined.lock().unwrap().contains(&(channel_id, user_id))
     }
 
-    fn publish(&self, channel_id: Uuid, track: PublishedTrack) {
+    /// Record a published track. A track of the same source the member had
+    /// published before replaces it; the replaced one is returned so the
+    /// caller can close it on Cloudflare.
+    fn publish(&self, channel_id: Uuid, track: PublishedTrack) -> Option<PublishedTrack> {
         self.published
             .lock()
             .unwrap()
             .entry(channel_id)
             .or_default()
-            .insert(track.user_id, track);
+            .insert((track.user_id, track.track_name.clone()), track)
     }
 
     /// The microphones published in a channel by everyone but `user_id`.
@@ -407,15 +418,34 @@ impl CloudflareVoice {
             })
     }
 
-    /// Forget the member's join and publication in a channel, returning the
-    /// published track if there was one.
-    fn leave(&self, channel_id: Uuid, user_id: Uuid) -> Option<PublishedTrack> {
-        self.joined.lock().unwrap().remove(&(channel_id, user_id));
+    /// Forget one published track of the member in a channel, returning it.
+    fn unpublish(
+        &self,
+        channel_id: Uuid,
+        user_id: Uuid,
+        track_name: &str,
+    ) -> Option<PublishedTrack> {
         self.published
             .lock()
             .unwrap()
             .get_mut(&channel_id)
-            .and_then(|tracks| tracks.remove(&user_id))
+            .and_then(|tracks| tracks.remove(&(user_id, track_name.to_string())))
+    }
+
+    /// Forget the member's join and every track they publish in a channel,
+    /// returning the tracks so they can be closed.
+    fn leave(&self, channel_id: Uuid, user_id: Uuid) -> Vec<PublishedTrack> {
+        self.joined.lock().unwrap().remove(&(channel_id, user_id));
+        let mut published = self.published.lock().unwrap();
+        let Some(tracks) = published.get_mut(&channel_id) else {
+            return Vec::new();
+        };
+        let mine: Vec<(Uuid, String)> = tracks
+            .keys()
+            .filter(|(user, _)| *user == user_id)
+            .cloned()
+            .collect();
+        mine.iter().filter_map(|key| tracks.remove(key)).collect()
     }
 }
 
@@ -424,55 +454,86 @@ fn cloudflare(state: &AppState) -> Result<&CloudflareVoice> {
     state.cloudflare.as_deref().ok_or(AppError::NotFound)
 }
 
-/// Requires a join first: the caller must hold a Cloudflare session in this
-/// channel, which only the voice-token route creates after the checks.
-fn joined_session(cf: &CloudflareVoice, channel_id: Uuid, user_id: Uuid) -> Result<String> {
-    cf.session_for(channel_id, user_id)
-        .ok_or_else(|| AppError::Denied("join the voice channel before using its media".into()))
+/// Requires a join first: the caller must have passed the join checks for
+/// this channel, which the voice-token route records.
+fn require_joined(cf: &CloudflareVoice, channel_id: Uuid, user_id: Uuid) -> Result<()> {
+    if cf.is_joined(channel_id, user_id) {
+        Ok(())
+    } else {
+        Err(AppError::Denied(
+            "join the voice channel before using its media".into(),
+        ))
+    }
+}
+
+/// Whether a member holding `access` may publish the track `source`. Each
+/// source has its own permission, enforced here and not only in the UI:
+/// microphone needs Speak, camera needs Video, a screen or game share (and
+/// its audio) needs Stream.
+fn may_publish(access: &crate::routes::VoiceAccess, source: &str) -> Result<bool> {
+    match source {
+        cloudflare_source::MICROPHONE => Ok(access.can_publish),
+        cloudflare_source::CAMERA => Ok(access.can_publish_video),
+        cloudflare_source::SCREEN_SHARE
+        | cloudflare_source::SCREEN_SHARE_AUDIO
+        | cloudflare_source::GAME_STREAM
+        | cloudflare_source::GAME_STREAM_AUDIO => Ok(access.can_stream),
+        other => Err(AppError::BadRequest(format!(
+            "unknown track source {other:?}"
+        ))),
+    }
 }
 
 /// POST /api/servers/{id}/channels/{channel_id}/voice/cloudflare/publish
 ///
-/// Push the caller's microphone. Refused unless the caller may publish audio
-/// in this channel (Speak, or a stage speaker) — the same verdict the LiveKit
-/// token carries.
+/// Publish one of the caller's tracks (`source`: microphone, camera or a
+/// screen share). Refused unless the caller holds the permission for that
+/// source in this channel, the same verdicts the LiveKit token carries. The
+/// track goes on its own Cloudflare session.
 pub async fn publish(
     State(state): State<AppState>,
     user: AuthUser,
     Path((id, channel_id)): Path<(String, String)>,
-    Json(body): Json<CloudflareSdp>,
+    Json(body): Json<CloudflarePublishRequest>,
 ) -> Result<Json<CloudflareSdp>> {
     let server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
     let cf = cloudflare(&state)?;
-    let can_publish = voice_access(&state, user.id, server_id, channel_id)
-        .await?
-        .can_publish;
-    if !can_publish {
-        return Err(AppError::Denied(
-            "you may not publish audio in this channel".into(),
-        ));
+    let access = voice_access(&state, user.id, server_id, channel_id).await?;
+    if !may_publish(&access, &body.source)? {
+        return Err(AppError::Denied(format!(
+            "you may not publish {} in this channel",
+            body.source.replace('_', " ")
+        )));
     }
-    let session_id = joined_session(cf, channel_id, user.id)?;
-    let answer = cf.api.push(&session_id, &body.sdp).await?;
+    require_joined(cf, channel_id, user.id)?;
+    let session_id = cf.api.create_session().await?;
+    let answer = cf.api.push(&session_id, &body.source, &body.sdp).await?;
     let mid = first_mid(&body.sdp)?;
-    cf.publish(
+    let replaced = cf.publish(
         channel_id,
         PublishedTrack {
             user_id: user.id,
             display_name: user.username.clone(),
             session_id,
-            track_name: MIC_TRACK.into(),
-            mid,
+            track_name: body.source.clone(),
+            mid: mid.clone(),
         },
     );
+    // A track of the same source replaces the earlier one; close the old one.
+    if let Some(old) = replaced {
+        if let Err(e) = cf.api.close_track(&old.session_id, &old.mid).await {
+            tracing::warn!(error = %e, "closing the replaced Cloudflare track failed");
+        }
+    }
     Ok(Json(CloudflareSdp { sdp: answer }))
 }
 
 /// GET /api/servers/{id}/channels/{channel_id}/voice/cloudflare/publishers
 ///
-/// The microphones other members publish in this channel, so the client can
-/// attach them. Only members who may connect and have joined see them.
+/// The tracks other members publish in this channel (microphones, cameras and
+/// shares), so the client can attach them. Only members who may connect and
+/// have joined see them.
 pub async fn publishers(
     State(state): State<AppState>,
     user: AuthUser,
@@ -482,25 +543,41 @@ pub async fn publishers(
     let channel_id = parse_uuid(&channel_id)?;
     let cf = cloudflare(&state)?;
     voice_access(&state, user.id, server_id, channel_id).await?;
-    joined_session(cf, channel_id, user.id)?;
-    let list = cf
-        .publishers(channel_id, user.id)
-        .into_iter()
-        .map(|t| CloudflarePublisher {
+    require_joined(cf, channel_id, user.id)?;
+    let mut list = Vec::new();
+    for t in cf.publishers(channel_id, user.id) {
+        // A track whose publisher lost the permission for its source (Video
+        // or Stream revoked mid-call) is dropped from the registry and closed
+        // on Cloudflare, so no viewer keeps attaching it (ticket #30).
+        let still_allowed = match voice_access(&state, t.user_id, server_id, channel_id).await {
+            Ok(access) => may_publish(&access, &t.track_name).unwrap_or(false),
+            Err(AppError::Forbidden | AppError::Denied(_)) => false,
+            Err(e) => return Err(e),
+        };
+        if !still_allowed {
+            if let Some(revoked) = cf.unpublish(channel_id, t.user_id, &t.track_name) {
+                if let Err(e) = cf.api.close_track(&revoked.session_id, &revoked.mid).await {
+                    tracing::warn!(error = %e, "closing the revoked Cloudflare track failed");
+                }
+            }
+            continue;
+        }
+        list.push(CloudflarePublisher {
             user_id: t.user_id,
             display_name: t.display_name,
             session_id: t.session_id,
             track_name: t.track_name,
-        })
-        .collect();
+        });
+    }
     Ok(Json(list))
 }
 
 /// POST /api/servers/{id}/channels/{channel_id}/voice/cloudflare/subscribe
 ///
-/// Attach another member's published microphone to the caller's connection.
-/// Refused unless that exact track is published in this channel by someone
-/// else.
+/// Attach another member's published track (microphone, camera or share) to a
+/// new connection of the caller's. Refused unless that exact track is
+/// published in this channel by someone else. The connection gets its own
+/// Cloudflare session.
 pub async fn subscribe(
     State(state): State<AppState>,
     user: AuthUser,
@@ -511,27 +588,44 @@ pub async fn subscribe(
     let channel_id = parse_uuid(&channel_id)?;
     let cf = cloudflare(&state)?;
     voice_access(&state, user.id, server_id, channel_id).await?;
-    let own_session = joined_session(cf, channel_id, user.id)?;
+    require_joined(cf, channel_id, user.id)?;
     let track = cf
         .published_track(channel_id, &body.session_id, &body.track_name)
         .filter(|t| t.user_id != user.id)
         .ok_or_else(|| AppError::Denied("that track is not published in this channel".into()))?;
+    let session_id = cf.api.create_session().await?;
     let answer = cf
         .api
-        .pull(
-            &own_session,
-            &track.session_id,
-            &track.track_name,
-            &body.sdp,
-        )
+        .pull(&session_id, &track.session_id, &track.track_name, &body.sdp)
         .await?;
     Ok(Json(CloudflareSdp { sdp: answer }))
 }
 
+/// DELETE /api/servers/{id}/channels/{channel_id}/voice/cloudflare/publish/{source}
+///
+/// Stop one of the caller's published tracks (for example the camera when it
+/// is turned off). Always allowed for the caller's own tracks.
+pub async fn unpublish(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path((id, channel_id, source)): Path<(String, String, String)>,
+) -> Result<StatusCode> {
+    let _server_id = parse_uuid(&id)?;
+    let channel_id = parse_uuid(&channel_id)?;
+    let cf = cloudflare(&state)?;
+    if let Some(track) = cf.unpublish(channel_id, user.id, &source) {
+        // Best effort: the session expires on Cloudflare's side anyway.
+        if let Err(e) = cf.api.close_track(&track.session_id, &track.mid).await {
+            tracing::warn!(error = %e, "closing the Cloudflare track failed");
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// DELETE /api/servers/{id}/channels/{channel_id}/voice/cloudflare
 ///
-/// Leave the channel: stop the caller's published microphone and forget the
-/// join. Always allowed for the caller's own state.
+/// Leave the channel: stop all of the caller's published tracks and forget
+/// the join. Always allowed for the caller's own state.
 pub async fn leave(
     State(state): State<AppState>,
     user: AuthUser,
@@ -540,7 +634,7 @@ pub async fn leave(
     let _server_id = parse_uuid(&id)?;
     let channel_id = parse_uuid(&channel_id)?;
     let cf = cloudflare(&state)?;
-    if let Some(track) = cf.leave(channel_id, user.id) {
+    for track in cf.leave(channel_id, user.id) {
         // Best effort: the session expires on Cloudflare's side anyway.
         if let Err(e) = cf.api.close_track(&track.session_id, &track.mid).await {
             tracing::warn!(error = %e, "closing the Cloudflare track failed");

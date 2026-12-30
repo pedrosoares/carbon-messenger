@@ -201,14 +201,21 @@ changes and no client rebuilds are needed to switch:
 - **Self-hosted LiveKit** (default, bundled in the compose stack): the client
   connects to `CARBONIS_VOICE_URL` with a token the server signs with
   `LIVEKIT_API_KEY`/`LIVEKIT_API_SECRET`. Needs no third-party account.
-- **Cloudflare Realtime** (voice only; video and streams are not supported on
-  this backend yet): set `CARBONIS_VOICE_BACKEND=cloudflare` and the four
-  credentials below. The server calls Cloudflare's Realtime SFU API and TURN
-  API with them; clients get only SDP answers relayed by the server and
-  short-lived TURN credentials, never the app secret or the TURN API token.
-  Members who may not connect or speak are refused by the same checks as on
-  LiveKit. Switching back to LiveKit is `CARBONIS_VOICE_BACKEND=livekit` (or
-  unset) and a restart.
+- **Cloudflare Realtime** (voice, webcam and screen or game streams): set
+  `CARBONIS_VOICE_BACKEND=cloudflare` and the four credentials below. The
+  server calls Cloudflare's Realtime SFU API and TURN API with them; clients
+  get only SDP answers relayed by the server and short-lived TURN
+  credentials, never the app secret or the TURN API token. Each published
+  track (microphone, camera, share) and each received track is its own
+  connection, with its own Cloudflare session. Members who may not connect or
+  speak are refused by the same checks as on LiveKit; a camera needs the Video
+  permission and a screen or game stream needs the Stream permission, checked
+  on the server for every publish. A screen share or game stream carries the
+  computer's audio output as a second track (captured from the system audio
+  monitor of PulseAudio or PipeWire; without one the stream is video only). On
+  Cloudflare that audio is its own connection, published as `screen_share_audio`
+  or `game_stream_audio`. Switching back to LiveKit is
+  `CARBONIS_VOICE_BACKEND=livekit` (or unset) and a restart.
 
   | Variable | Meaning |
   | --- | --- |

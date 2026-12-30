@@ -443,7 +443,7 @@ async fn two_members_publish_and_attach_each_other_without_secrets() {
     let publishers: Vec<CloudflarePublisher> = resp.json().await.unwrap();
     assert_eq!(publishers.len(), 1);
     assert_eq!(publishers[0].user_id, alice.user.id);
-    assert_eq!(publishers[0].track_name, "mic");
+    assert_eq!(publishers[0].track_name, "microphone");
     let session_id = publishers[0].session_id.clone();
 
     let resp = reqwest::Client::new()
@@ -451,7 +451,7 @@ async fn two_members_publish_and_attach_each_other_without_secrets() {
         .bearer_auth(&bob.token)
         .json(&json!({
             "session_id": session_id,
-            "track_name": "mic",
+            "track_name": "microphone",
             "sdp": offer("0"),
         }))
         .send()
@@ -661,6 +661,146 @@ async fn wrong_app_secret_is_reported_clearly() {
         "{message}"
     );
     assert!(!message.contains("not-the-secret"));
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// webcam and screen shares need their permissions, also when called directly
+// (tickets #9, #28, #29, #30)
+// ---------------------------------------------------------------------------
+
+/// Publish one track of the given source through the API.
+async fn publish_source(
+    server: &TestServer,
+    token: &str,
+    server_id: Uuid,
+    channel_id: Uuid,
+    source: &str,
+) -> reqwest::StatusCode {
+    reqwest::Client::new()
+        .post(server.url(&cf_path(server_id, channel_id, "/publish")))
+        .bearer_auth(token)
+        .json(&json!({ "sdp": offer("0"), "source": source }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn video_and_share_need_their_permissions_at_the_api() {
+    let (api_url, mock) = start_mock().await;
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let server = start(tmp.path().to_str().unwrap(), &api_url, APP_SECRET).await;
+
+    let alice = register(&server, "alice@example.com").await;
+    let bob = register(&server, "bob@example.com").await;
+    let srv = create_server(&server, &alice.token).await;
+    let channel = create_voice_channel(&server, &alice.token, srv.id).await;
+    let invite = create_invite(&server, &alice.token, srv.id).await;
+    join(&server, &bob.token, &invite.code).await;
+
+    // @everyone may connect and speak, but not show video or stream.
+    set_everyone(
+        &server,
+        &alice.token,
+        srv.id,
+        Permissions::VIEW_SERVER
+            | Permissions::VIEW_CHANNEL
+            | Permissions::POST_MESSAGE
+            | Permissions::CONNECT
+            | Permissions::SPEAK,
+    )
+    .await;
+
+    let resp = join_voice(&server, &bob.token, srv.id, channel.id).await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let token: VoiceTokenResponse = resp.json().await.unwrap();
+    assert_eq!(token.backend, "cloudflare");
+    assert!(token.can_publish);
+    assert!(!token.can_publish_video);
+    assert!(!token.can_stream);
+
+    // Refused when called directly, whatever the client shows.
+    for source in ["camera", "screen_share", "screen_share_audio"] {
+        assert_eq!(
+            publish_source(&server, &bob.token, srv.id, channel.id, source).await,
+            reqwest::StatusCode::FORBIDDEN,
+            "{source} must be refused without its permission"
+        );
+    }
+    assert_eq!(
+        publish_source(&server, &bob.token, srv.id, channel.id, "webcam").await,
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    // Nothing reached Cloudflare for the refused publishes.
+    let track_calls = |mock: &Mock| {
+        mock.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.starts_with("tracks/new"))
+            .count()
+    };
+    assert_eq!(track_calls(&mock), 0);
+
+    // The microphone is still allowed, on a track of its own name.
+    assert_eq!(
+        publish_source(&server, &bob.token, srv.id, channel.id, "microphone").await,
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(track_calls(&mock), 1);
+    let mic_track = mock
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(path, _)| path.starts_with("tracks/new"))
+        .map(|(_, body)| body["tracks"][0]["trackName"].clone())
+        .unwrap();
+    assert_eq!(mic_track, "microphone");
+
+    // Grant Video and Stream: the same member may now publish each source.
+    set_everyone(
+        &server,
+        &alice.token,
+        srv.id,
+        Permissions::VIEW_SERVER
+            | Permissions::VIEW_CHANNEL
+            | Permissions::POST_MESSAGE
+            | Permissions::CONNECT
+            | Permissions::SPEAK
+            | Permissions::VIDEO
+            | Permissions::STREAM,
+    )
+    .await;
+    let resp = join_voice(&server, &bob.token, srv.id, channel.id).await;
+    let token: VoiceTokenResponse = resp.json().await.unwrap();
+    assert!(token.can_publish_video);
+    assert!(token.can_stream);
+    for source in ["camera", "screen_share", "screen_share_audio"] {
+        assert_eq!(
+            publish_source(&server, &bob.token, srv.id, channel.id, source).await,
+            reqwest::StatusCode::OK,
+            "{source} must be allowed with its permission"
+        );
+    }
+
+    // Turning the camera off stops that track on Cloudflare.
+    let resp = reqwest::Client::new()
+        .delete(server.url(&cf_path(srv.id, channel.id, "/publish/camera")))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(mock
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(path, _)| path.starts_with("tracks/close")));
 
     server.stop().await;
 }

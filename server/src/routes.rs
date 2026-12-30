@@ -77,6 +77,10 @@ pub fn router(state: AppState) -> Router {
             post(crate::voice_cloudflare::subscribe),
         )
         .route(
+            "/api/servers/{id}/channels/{channel_id}/voice/cloudflare/publish/{source}",
+            delete(crate::voice_cloudflare::unpublish),
+        )
+        .route(
             "/api/servers/{id}/channels/{channel_id}/voice/cloudflare",
             delete(crate::voice_cloudflare::leave),
         )
@@ -746,21 +750,24 @@ async fn voice_token(
     let channel_id = parse_uuid(&channel_id)?;
     let access = voice_access(&state, user.id, server_id, channel_id).await?;
 
-    // Cloudflare Realtime (ticket #10): the join creates the member's
-    // Cloudflare session; the client then does SDP through the
-    // /voice/cloudflare routes. Only the TURN credentials go to the client.
-    // Video and streams are not supported on this backend yet, so their
-    // flags stay false.
+    // Cloudflare Realtime (tickets #10, #30): the join records that the
+    // member passed the checks; each published or subscribed track then gets
+    // its own Cloudflare session through the /voice/cloudflare routes, which
+    // check the permission for that track's source. Only the TURN credentials
+    // go to the client, with the same publish verdicts LiveKit's token has.
     if let Some(cf) = state.cloudflare.clone() {
-        let session_id = cf.api.create_session().await?;
+        // A wrong app secret is reported at join (ticket #10), so the join
+        // makes one session to check it. The session is not used: Cloudflare
+        // expires it, and every track gets its own session when published.
+        let _credential_check = cf.api.create_session().await?;
         let ice_servers = cf.api.turn_credentials().await?;
-        cf.join(channel_id, user.id, session_id);
+        cf.join(channel_id, user.id);
         return Ok(Json(VoiceTokenResponse {
             url: String::new(),
             token: String::new(),
             can_publish: access.can_publish,
-            can_publish_video: false,
-            can_stream: false,
+            can_publish_video: access.can_publish_video,
+            can_stream: access.can_stream,
             backend: crate::voice::VoiceBackendKind::Cloudflare.as_str().into(),
             ice_servers,
         }));

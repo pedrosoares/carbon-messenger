@@ -1105,13 +1105,15 @@ pub struct VoiceTokenResponse {
     /// this from the member's Video permission (ticket #9); it is only true
     /// when [`can_publish`](Self::can_publish) is also true. The client must
     /// not publish the camera when this is false: the media server would
-    /// reject the publish. Always false for the Cloudflare backend.
+    /// reject the publish. The Cloudflare backend enforces the same rule on
+    /// each camera publish.
     pub can_publish_video: bool,
     /// Whether the token allows streaming a screen or game (video and its
     /// audio). The server sets this from the member's Stream permission and,
     /// in a stage channel, from whether they are a speaker (tickets #28, #29).
-    /// The client must not publish a stream when this is false. Always false
-    /// for the Cloudflare backend. Missing in responses from older servers,
+    /// The client must not publish a stream when this is false. The
+    /// Cloudflare backend enforces the same rule on each screen publish.
+    /// Missing in responses from older servers,
     /// which means no share.
     #[serde(default)]
     pub can_stream: bool,
@@ -1144,6 +1146,39 @@ pub struct IceServer {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CloudflareSdp {
     pub sdp: String,
+}
+
+/// The track sources a member can publish on the Cloudflare voice backend
+/// (tickets #9, #28, #29, #30). The server checks the matching permission
+/// for each one, the same rule the LiveKit token enforces.
+pub mod cloudflare_source {
+    /// The microphone; needs Speak (or a stage speaker).
+    pub const MICROPHONE: &str = "microphone";
+    /// The webcam; needs Video on top of publishing audio.
+    pub const CAMERA: &str = "camera";
+    /// A shared screen or window; needs Stream.
+    pub const SCREEN_SHARE: &str = "screen_share";
+    /// The audio of a shared screen; needs Stream.
+    pub const SCREEN_SHARE_AUDIO: &str = "screen_share_audio";
+    /// A streamed game window (ticket #29); needs Stream. Its own name, so a
+    /// screen share and a game stream can run at the same time.
+    pub const GAME_STREAM: &str = "game_stream";
+    /// The audio of a streamed game; needs Stream.
+    pub const GAME_STREAM_AUDIO: &str = "game_stream_audio";
+}
+
+/// An SDP offer for one track to publish, with the source it carries.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CloudflarePublishRequest {
+    pub sdp: String,
+    /// One of the [`cloudflare_source`] names. Missing means the microphone,
+    /// which is what the publish route carried before sources existed.
+    #[serde(default = "default_cloudflare_source")]
+    pub source: String,
+}
+
+fn default_cloudflare_source() -> String {
+    cloudflare_source::MICROPHONE.into()
 }
 
 /// Asks the server to attach another participant's published microphone to

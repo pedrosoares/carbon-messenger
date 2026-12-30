@@ -7,9 +7,12 @@
 //! listed or captured by the app, so it does not appear in the picker. Windows
 //! has no capture backend yet; the picker says so.
 //!
-//! Game audio is not captured on any platform yet. The streamer is told that
-//! in the dialog and the stream carries video only. Because no application
-//! audio is sent, call voices cannot come back to viewers in the stream audio.
+//! The stream carries the computer's audio output as a second track (ticket
+//! #30), captured from the system audio monitor (PulseAudio or PipeWire).
+//! Without a monitor the stream goes out as video only. The monitor records
+//! everything the computer plays, so voices of the call can reach viewers too
+//! when they play through the same output; the streamer is told that in the
+//! dialog.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,10 +33,11 @@ use livekit::webrtc::video_track::RtcVideoTrack;
 /// The frame rates a streamer may choose.
 pub const FRAME_RATES: [u32; 2] = [30, 60];
 
-/// Shown to the streamer: application audio cannot be captured yet, so the
-/// stream goes out as video only.
-pub const GAME_AUDIO_UNAVAILABLE: &str =
-    "Game audio can't be captured on this system yet, so viewers will only see the video.";
+/// Shown to the streamer: the stream carries this computer's audio output (its
+/// system audio monitor), so viewers hear whatever it plays. Without a monitor
+/// the stream goes out as video only.
+pub const SHARE_AUDIO_NOTE: &str =
+    "Viewers hear this computer's audio output along with the video. Without an audio monitor the stream is video only.";
 
 /// Shown where window capture has no backend.
 #[cfg(not(target_os = "linux"))]
