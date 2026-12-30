@@ -768,16 +768,37 @@ async fn voice_token(
         can_publish
     };
 
+    // Webcam video (ticket #9): publishing video needs the Video permission
+    // on top of being allowed to publish at all. The token's
+    // `canPublishSources` grant then lets the media server enforce it.
+    let can_publish_video = can_publish
+        && permissions::check(&state, user.id, Action::Video, server_id, Some(channel_id))
+            .await
+            .is_ok();
+    // Screen sharing (ticket #28) and game streaming (ticket #29): the Stream
+    // permission decides, checked on this channel. In a stage channel only a
+    // speaker may stream, the same rule that decides who publishes audio
+    // there. The media server enforces it through the token.
+    let can_stream =
+        permissions::check(&state, user.id, Action::Stream, server_id, Some(channel_id))
+            .await
+            .is_ok()
+            && (kind != "stage" || can_publish);
+
     let token = state.voice.access_token(&ParticipantGrant {
         identity: user.id.to_string(),
         display_name: user.username.clone(),
         room: channel_id.to_string(),
         can_publish,
+        can_publish_video,
+        can_stream,
     });
     Ok(Json(VoiceTokenResponse {
         url: state.voice.url().to_string(),
         token,
         can_publish,
+        can_publish_video,
+        can_stream,
     }))
 }
 
@@ -1078,8 +1099,10 @@ pub(crate) async fn send_message(
     // (ticket #31). Enforced here so a direct API call cannot bypass it.
     crate::verification::check_can_post(&state, server_id, user.id).await?;
 
+    // A message is text, files, or both: the text may be empty when files are
+    // attached, but a message with neither is refused.
     let content = body.content.trim();
-    if content.is_empty() || content.len() > MAX_MESSAGE_LEN {
+    if content.len() > MAX_MESSAGE_LEN || (content.is_empty() && body.attachment_ids.is_empty()) {
         return Err(AppError::BadRequest(format!(
             "message must be 1-{} characters",
             MAX_MESSAGE_LEN
@@ -1123,6 +1146,7 @@ pub(crate) async fn send_message(
     // any attachment id is invalid (missing, from another channel, already
     // attached, or uploaded by someone else) the whole send is rolled back, so
     // a rejected send never leaves a message in history or half-linked files.
+    // The transaction is dropped without commit on error, which rolls back.
     let mut tx = state.db.begin().await?;
     let result = sqlx::query(
         "INSERT INTO messages (channel_id, author_id, content, reply_to, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -2029,6 +2053,9 @@ async fn timeout_member(
     )
     .await?;
     tx.commit().await?;
+
+    // A member already in a voice channel stops being heard at once (ticket #51).
+    crate::voice::silence_timed_out_member(&state, server_id, target_id).await;
 
     // Tell everyone the member is muted until `expires_at`.
     let member_ids = permissions::member_ids(&state, server_id).await;

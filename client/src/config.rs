@@ -1,6 +1,7 @@
 //! Where the client keeps its settings and session, so a restart stays signed
 //! in. Stored as JSON in the per-user config directory.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use carbonis_protocol::User;
@@ -70,6 +71,39 @@ impl Session {
     }
 }
 
+/// Per-participant receive volumes, so a listener's choices survive rejoining
+/// and restarting the app. Keyed by participant identity.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VoiceVolumes {
+    pub volumes: HashMap<String, f32>,
+}
+
+impl VoiceVolumes {
+    pub fn path() -> Option<PathBuf> {
+        dirs::config_dir().map(|dir| dir.join("carbonis").join("voice_volumes.json"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::path() else {
+            return Self::default();
+        };
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::path() else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
 fn default_noise_suppression() -> bool {
     true
 }
@@ -77,6 +111,30 @@ fn default_noise_suppression() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_volumes_round_trip_through_json() {
+        // The chosen volumes must survive a restart: whatever `save` writes
+        // is exactly what `load` reads back.
+        let mut volumes = HashMap::new();
+        volumes.insert("alice".to_string(), 0.5f32);
+        volumes.insert("bob".to_string(), 0.0f32);
+        volumes.insert("carol".to_string(), 2.0f32);
+        let json = serde_json::to_string(&VoiceVolumes {
+            volumes: volumes.clone(),
+        })
+        .unwrap();
+        let back: VoiceVolumes = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.volumes, volumes);
+    }
+
+    #[test]
+    fn voice_volumes_default_is_empty() {
+        // A fresh install (or an unreadable file) starts with no stored
+        // volumes, so every participant plays at the default.
+        let loaded = VoiceVolumes::default();
+        assert!(loaded.volumes.is_empty());
+    }
 
     /// A session file written by an older client has no noise suppression
     /// field; loading it must not fail and must keep the default (on).

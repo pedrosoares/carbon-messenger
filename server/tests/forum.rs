@@ -196,6 +196,7 @@ async fn create_post(
         .json(&CreateForumPostRequest {
             title: title.into(),
             content: content.into(),
+            tag_ids: Vec::new(),
         })
         .send()
         .await
@@ -215,6 +216,7 @@ async fn create_reply(
         .json(&CreateForumPostRequest {
             title: String::new(),
             content: content.into(),
+            tag_ids: Vec::new(),
         })
         .send()
         .await
@@ -345,6 +347,59 @@ async fn posts_are_listed_newest_first_delivered_live_and_kept() {
     .unwrap();
     assert_eq!(read, first);
     server.stop().await;
+}
+
+/// Latest activity (the default) moves a post with a new reply to the top;
+/// Newest orders by creation time and replies do not move a post (ticket #59).
+#[tokio::test]
+async fn post_list_sorts_by_latest_activity_or_newest() {
+    let f = setup("sort").await;
+    let old: ForumPost = create_post(&f.server, &f.owner.token, &f.posts, "Old", "a")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let new: ForumPost = create_post(&f.server, &f.owner.token, &f.posts, "New", "b")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let ids = |list: ForumPostsResponse| -> Vec<Uuid> { list.posts.iter().map(|p| p.id).collect() };
+    let list = |sort: &str| format!("{}?sort={sort}", f.posts);
+
+    let before: ForumPostsResponse = get(&f.server, &f.guest.token, &f.posts)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        ids(before),
+        vec![new.id, old.id],
+        "default is latest activity"
+    );
+
+    // A reply to the old post is its newest activity. The pause keeps the
+    // reply's timestamp clearly after the newer post's creation.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let replies = format!("{}/{}/messages", f.posts, old.id);
+    let resp = create_reply(&f.server, &f.guest.token, &replies, "bump").await;
+    assert_eq!(resp.status(), 204);
+
+    let latest: ForumPostsResponse = get(&f.server, &f.guest.token, &list("latest_activity"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(latest.posts[0].id, old.id);
+    assert!(latest.posts[0].last_activity_at > old.created_at);
+    assert_eq!(ids(latest), vec![old.id, new.id]);
+
+    let newest: ForumPostsResponse = get(&f.server, &f.guest.token, &list("newest"))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ids(newest), vec![new.id, old.id]);
 }
 
 #[tokio::test]

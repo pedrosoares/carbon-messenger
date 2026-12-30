@@ -7,6 +7,9 @@
 # Local build shim for machines without the ALSA development headers.
 /.cargo/
 uploads/
+# Host-specific build shims (e.g. a pkg-config stub for ALSA on machines
+# without the -devel headers); not part of the project.
+/.cargo/
 # deployment secrets and local backups
 .env
 backups/

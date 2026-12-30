@@ -7,7 +7,9 @@ mod app;
 mod config;
 mod net;
 mod ptt;
+mod screen;
 mod slash;
+mod stream;
 mod voice;
 
 fn main() -> eframe::Result {

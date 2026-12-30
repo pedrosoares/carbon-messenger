@@ -23,6 +23,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 livekit = "0.15"
+# Webcam capture (ticket #9): cross-platform camera access (V4L2 on Linux,
+# Media Foundation on Windows) so the voice panel can publish video. The
+# `decoding` feature adds MJPEG decoding, which many webcams use natively.
+nokhwa = { version = "0.10", default-features = false, features = ["input-native", "decoding"] }
 # Client-side microphone noise suppression (ticket #25): the WebRTC audio
 # processing module, already built as a transitive dependency of livekit.
 webrtc-sys = "0.4.2"
@@ -30,6 +34,9 @@ webrtc-sys = "0.4.2"
 # an image decoder so image attachments can be previewed inline.
 rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Manual receive-audio mixing so each remote participant can have their own
+# volume (livekit 0.15 has no per-track receive volume). cpal plays the mixed
+# output; the platform ADM playout is disabled while mixing is active.
 cpal = "0.18.2"
 global-hotkey = "0.11.0"
 # Activities (ticket #17): a sandboxed webview for embedded games and apps.
@@ -46,6 +53,24 @@ tao = { version = "0.34", features = ["x11"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+# Screen sharing (ticket #28): X11 screen and window capture on Linux. Game
+# streaming (ticket #29) lists and captures X11 windows too, in pure Rust.
+# X11 windows include XWayland windows on a Wayland desktop.
+x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
+# Screen sharing on Wayland (ticket #28): the desktop's ScreenCast portal
+# picks the screen or window, and PipeWire delivers its frames. `ashpd` uses
+# the async-std flavour, as `rfd` already does: the tokio flavour cannot be
+# enabled next to it.
+ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
+pipewire = "0.10"
+futures-executor = "0.3"
+
+# Screen sharing (ticket #28): GDI desktop capture on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

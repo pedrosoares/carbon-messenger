@@ -73,9 +73,15 @@ pub enum Action {
     Connect,
     /// Speak in a voice channel (publish audio).
     Speak,
+    /// Share webcam video in a voice channel (publish video).
+    Video,
     /// Manage a stage channel: invite speakers, move them back to the
     /// audience, and start or end the stage with a topic (ticket #11).
     ManageStage,
+    /// Share a screen or game into a voice channel (streaming).
+    Stream,
+    /// Add and delete a forum channel's tags (ticket #60).
+    ManageChannels,
 }
 
 impl Action {
@@ -97,7 +103,10 @@ impl Action {
             Action::ViewAuditLog => Permissions::VIEW_AUDIT_LOG,
             Action::Connect => Permissions::CONNECT,
             Action::Speak => Permissions::SPEAK,
+            Action::Video => Permissions::VIDEO,
             Action::ManageStage => Permissions::MANAGE_STAGE,
+            Action::Stream => Permissions::STREAM,
+            Action::ManageChannels => Permissions::MANAGE_CHANNELS,
         }
     }
 }
@@ -200,7 +209,8 @@ pub fn is_privileged(permissions: Permissions) -> bool {
         | Permissions::TIMEOUT_MEMBERS.0
         | Permissions::MANAGE_EVENTS.0
         | Permissions::MANAGE_WEBHOOKS.0
-        | Permissions::MANAGE_AUTOMOD.0;
+        | Permissions::MANAGE_AUTOMOD.0
+        | Permissions::MANAGE_CHANNELS.0;
     (permissions.0 & PRIVILEGED) != 0
 }
 
