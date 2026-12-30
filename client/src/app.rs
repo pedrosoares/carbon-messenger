@@ -4177,20 +4177,28 @@ impl App {
                 if let Some(server) = &self.current_server {
                     Card::new().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(glass::name(&server.name, 16.0));
-                        ui.label(
-                            RichText::new(if self.ws_connected {
-                                "connected"
-                            } else {
-                                "connecting…"
-                            })
-                            .small()
-                            .color(if self.ws_connected {
-                                colors.on_surface_muted
-                            } else {
-                                GLASS_COLORS.error
-                            }),
-                        );
+                        ui.horizontal(|ui| {
+                            glass::avatar(ui, &server.name, &initials(&server.name), 38.0, true);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(glass::name(&server.name, 16.0));
+                                ui.label(
+                                    RichText::new(if self.ws_connected {
+                                        "connected"
+                                    } else {
+                                        "connecting…"
+                                    })
+                                    .small()
+                                    .color(
+                                        if self.ws_connected {
+                                            colors.on_surface_muted
+                                        } else {
+                                            GLASS_COLORS.error
+                                        },
+                                    ),
+                                );
+                            });
+                        });
                     });
                     ui.add_space(10.0);
                 }
@@ -4760,7 +4768,8 @@ impl App {
         // anything already typed is kept.
         let timed_out_until = self.my_timeout_until();
         self.sync_slash_commands();
-        let panel_height = (if replying { 92.0 } else { 62.0 })
+        let panel_height = glass::COMPOSER_HEIGHT
+            + if replying { 30.0 } else { 0.0 }
             + if has_pending { 40.0 } else { 0.0 }
             + if timed_out_until.is_some() { 22.0 } else { 0.0 };
         egui::Panel::bottom("message_input")
@@ -4807,25 +4816,10 @@ impl App {
                             }
                         });
                     }
-                    // The composer is one rounded box: attach button, the field
-                    // filling the middle, and the Send button at the right edge.
+                    // The composer is one rounded box: the field, and below it
+                    // the attach button and the Send button.
                     glass::composer(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(41.0);
-                            // The attach button opens the native file picker.
-                            if ui
-                                .add(IconButton::new(icon::UPLOAD, "Attach a file"))
-                                .on_hover_text("Attach a file")
-                                .clicked()
-                            {
-                                self.attach_files();
-                            }
-                            // The field takes the width that is left after the Send
-                            // button, which keeps its width at the right edge.
-                            let send_width = 72.0;
-                            let field_width =
-                                (ui.available_width() - send_width - ui.spacing().item_spacing.x)
-                                    .max(80.0);
+                        ui.vertical(|ui| {
                             let field = TextField::new(&mut self.input, "").hint(format!(
                                 "Message #{}",
                                 self.current_channel
@@ -4833,15 +4827,18 @@ impl App {
                                     .map(|c| c.name.as_str())
                                     .unwrap_or("")
                             ));
-                            let response = ui
-                                .scope(|ui| {
-                                    ui.set_width(field_width);
-                                    ui.add(field)
-                                })
-                                .inner;
-                            let send = ui.add(Button::filled("Send").min_width(send_width));
-                            glass::shine(ui, send.rect, 6.0);
-                            let send_clicked = send.clicked();
+                            let response = ui.add(field);
+                            let attach_width = 32.0 + ui.spacing().item_spacing.x;
+                            let send_clicked = glass::toolbar(ui, attach_width, |ui| {
+                                // The attach button opens the native file picker.
+                                if ui
+                                    .add(IconButton::new(icon::UPLOAD, "Attach a file"))
+                                    .on_hover_text("Attach a file")
+                                    .clicked()
+                                {
+                                    self.attach_files();
+                                }
+                            });
                             if std::mem::take(&mut self.refocus_input) {
                                 response.request_focus();
                                 let end = egui::text::CCursor::new(self.input.chars().count());
@@ -4942,22 +4939,17 @@ impl App {
         // The composer is pinned to the bottom of the message area, like the
         // channel view's.
         egui::Panel::bottom("dm_input")
-            .exact_size(62.0)
+            .exact_size(glass::COMPOSER_HEIGHT)
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 glass::composer(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(41.0);
-                        // The Send button is added first so it keeps its width;
-                        // the field fills the rest.
-                        let send = ui.add(Button::filled("Send").min_width(72.0));
-                        glass::shine(ui, send.rect, 6.0);
-                        let send_clicked = send.clicked();
+                    ui.vertical(|ui| {
                         let field = TextField::new(&mut self.dm_input, "")
                             .hint(format!("Message @{title}"));
                         let response = ui.add(field);
+                        let send_clicked = glass::toolbar(ui, 0.0, |_| {});
                         // A single-line field gives up focus on Enter, so that is
                         // the frame to look for; take the focus back afterwards.
                         let entered = response.lost_focus() && ctx_input_enter(ui);
@@ -5398,7 +5390,7 @@ impl App {
             ui.add_space(6.0);
             // The text leaves room for the buttons after it, so they line up
             // at the right edge and long messages wrap before them.
-            let buttons = if in_thread { 112.0 } else { 172.0 };
+            let buttons = if in_thread { 124.0 } else { 184.0 };
             // In a narrow window they go below the text instead.
             let narrow = ui.available_width() - buttons < 200.0;
             let text_width = ui.available_width() - if narrow { 12.0 } else { buttons };
@@ -5466,7 +5458,7 @@ impl App {
                 // Emoji reactions: each shows its emoji and count; the viewer's
                 // own are highlighted. Clicking one toggles the reaction.
                 let server_id = self.current_server.as_ref().map(|s| s.id);
-                glass::mini(ui, |ui| {
+                glass::emoji(ui, |ui| {
                     if !message.reactions.is_empty() {
                         ui.horizontal_wrapped(|ui| {
                             for reaction in &message.reactions {
@@ -5553,11 +5545,11 @@ impl App {
 
     /// The buttons of a message: react, reply and start a thread.
     fn ui_message_actions(&mut self, ui: &mut Ui, message: &Message, in_thread: bool) {
+        // Reaction affordance: open the emoji picker for this message.
+        if glass::emoji(ui, |ui| ui.add(Button::text("\u{1f600} +"))).clicked() {
+            self.emoji_picker_for = Some(message.id);
+        }
         glass::mini(ui, |ui| {
-            // Reaction affordance: open the emoji picker for this message.
-            if ui.add(Button::text("\u{1f600} +")).clicked() {
-                self.emoji_picker_for = Some(message.id);
-            }
             // Reply affordance: starts composing a reply to this message.
             if ui.add(Button::text("Reply")).clicked() {
                 self.replying_to = Some(ReplyReference {
@@ -5644,21 +5636,18 @@ impl App {
 
         // The composer is pinned to the bottom, like the channel view.
         egui::Panel::bottom("thread_input")
-            .exact_size(62.0)
+            .exact_size(glass::COMPOSER_HEIGHT)
             .show_separator_line(false)
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 ui.add_space(6.0);
                 glass::composer(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(41.0);
-                        let send = ui.add(Button::filled("Send").min_width(72.0));
-                        glass::shine(ui, send.rect, 6.0);
-                        let send_clicked = send.clicked();
+                    ui.vertical(|ui| {
                         let response = ui.add(
                             TextField::new(&mut self.thread_input, "")
                                 .hint(format!("Message thread “{}”", thread.title)),
                         );
+                        let send_clicked = glass::toolbar(ui, 0.0, |_| {});
                         let entered = response.lost_focus() && ctx_input_enter(ui);
                         if entered {
                             response.request_focus();

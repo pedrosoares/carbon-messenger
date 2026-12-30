@@ -12,7 +12,7 @@ use carbonis_ui::theme::{
     ButtonStyle, CardStyle, IconButtonStyle, Interaction, ListRowStyle, ListSectionStyle,
     SliderStyle, TextFieldStyle, Theme, Tokens,
 };
-use carbonis_ui::{with_theme, ButtonVariant, Material};
+use carbonis_ui::{with_theme, Button, ButtonVariant, Material};
 use egui::epaint::{Mesh, RectShape};
 use egui::{
     Align2, Color32, CornerRadius, FontFamily, Frame, Margin, Rect, RichText, Sense, Shadow, Shape,
@@ -60,6 +60,9 @@ enum Part {
     Rail,
     /// Small buttons next to a message, a member or a voice participant.
     Mini,
+    /// [`Part::Mini`] for labels with an emoji, which needs a larger size and
+    /// the dark text colour to be legible.
+    Emoji,
     /// The box around the message field.
     Composer,
 }
@@ -84,10 +87,13 @@ impl Glass {
                 tokens.label_size = 12.0;
                 tokens.touch_target = 24.0;
             }
+            Part::Emoji => {
+                tokens.label_size = 17.0;
+                tokens.touch_target = 24.0;
+            }
             Part::Rail => tokens.touch_target = 46.0,
             // A text field always has a label line above it. The composer's
-            // label is empty, so its line is made as low as possible to keep
-            // the field level with the buttons beside it.
+            // label is empty, so its line is made as low as possible.
             Part::Composer => tokens.caption_size = 1.0,
             Part::Panel | Part::SelectedRow => {}
         }
@@ -98,7 +104,7 @@ impl Glass {
     fn shape(&self, variant: ButtonVariant, line: Color32, style: ButtonStyle) -> ButtonStyle {
         let (radius, padding_x) = match self.part {
             Part::Rail => (0.5 * self.tokens.touch_target, 4.0),
-            Part::Mini => (5.0, 8.0),
+            Part::Mini | Part::Emoji => (5.0, 8.0),
             _ => (6.0, 14.0),
         };
         ButtonStyle {
@@ -129,7 +135,11 @@ impl Theme for Glass {
         } else {
             CONTROL_LINE
         };
-        self.shape(variant, line, self.base.button(variant, state))
+        let mut style = self.base.button(variant, state);
+        if self.part == Part::Emoji && variant == ButtonVariant::Text {
+            style.text = GLASS_COLORS.on_surface;
+        }
+        self.shape(variant, line, style)
     }
 
     fn destructive_button(&self, variant: ButtonVariant, state: Interaction) -> ButtonStyle {
@@ -221,6 +231,11 @@ pub fn mini<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     with_theme(ui, Glass::theme(Part::Mini), add)
 }
 
+/// Add small buttons with an emoji in their label.
+pub fn emoji<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    with_theme(ui, Glass::theme(Part::Emoji), add)
+}
+
 /// Add a round server button.
 pub fn rail<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     with_theme(ui, Glass::theme(Part::Rail), add)
@@ -236,7 +251,12 @@ pub fn row<R>(ui: &mut Ui, selected: bool, add: impl FnOnce(&mut Ui) -> R) -> R 
     with_theme(ui, Glass::theme(part), add)
 }
 
-/// The white box holding the message field and its buttons.
+/// The height of a panel that holds only a [`composer`].
+pub const COMPOSER_HEIGHT: f32 = 104.0;
+/// The width of the Send button.
+const SEND_WIDTH: f32 = 72.0;
+
+/// The white box holding the message field and, below it, a [`toolbar`].
 pub fn composer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
         .fill(Color32::WHITE)
@@ -250,6 +270,24 @@ pub fn composer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         })
         .show(ui, |ui| with_theme(ui, Glass::theme(Part::Composer), add))
         .inner
+}
+
+/// The row below the message field: the buttons that `add` adds, `width` wide
+/// in total, and the Send button at the right edge. Returns whether Send was
+/// clicked.
+pub fn toolbar(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+    let line = ui.available_rect_before_wrap();
+    ui.painter()
+        .hline(line.x_range(), line.top(), Stroke::new(1.0, CONTROL_LINE));
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space((ui.available_width() - width - SEND_WIDTH).max(0.0));
+        add(ui);
+        let send = ui.add(Button::filled("Send").min_width(SEND_WIDTH));
+        shine(ui, send.rect, 6.0);
+        send.clicked()
+    })
+    .inner
 }
 
 /// The frame of a panel, without a fill: [`paint_panel`] paints it.
@@ -391,7 +429,13 @@ mod tests {
 
     #[test]
     fn small_buttons_are_as_high_as_their_target() {
-        for part in [Part::Panel, Part::Rail, Part::Mini, Part::Composer] {
+        for part in [
+            Part::Panel,
+            Part::Rail,
+            Part::Mini,
+            Part::Emoji,
+            Part::Composer,
+        ] {
             let theme = Glass::theme(part);
             let target = theme.tokens().touch_target;
             let state = Interaction::default();
