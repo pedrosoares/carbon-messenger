@@ -658,7 +658,7 @@ impl App {
         );
 
         let session = Session::load();
-        let server_url = session.server_url.clone();
+        let server_url = session.active_url();
 
         // Push-to-talk (ticket #26): restore the stored mode and key, then
         // register the key system-wide so it works while the app is not
@@ -699,7 +699,7 @@ impl App {
 
         // If we have a stored token, start on the main screen and validate it
         // in the background; otherwise show the sign-in screen.
-        let screen = if session.token.is_some() {
+        let screen = if session.active_token().is_some() {
             Screen::Main
         } else {
             Screen::Auth
@@ -850,9 +850,7 @@ impl App {
                 self.screen = Screen::Main;
                 self.auth_error = None;
                 self.busy = false;
-                self.session.token = Some(token);
-                self.session.user = Some(user);
-                self.session.server_url = server_url;
+                self.session.sign_in(&server_url, token, user);
                 self.session.save();
                 self.net.send(Command::RefreshServers);
                 self.net.send(Command::LoadConversations);
@@ -1456,7 +1454,7 @@ impl App {
                     }
                     // The signed-in user's own roles changed, so their channel
                     // visibility may have changed too (ticket #44).
-                    if self.session.user.as_ref().map(|u| u.id) == Some(user_id) {
+                    if self.session.active_user().map(|u| u.id) == Some(user_id) {
                         self.net.send(Command::RefreshServerDetail { server_id });
                     }
                 }
@@ -1812,7 +1810,7 @@ impl App {
 
         // Resolve the Activity URL: the example activity is served by the
         // server at a relative path, so resolve it against the base URL.
-        let url = resolve_activity_url(&self.session.server_url, &activity.url);
+        let url = resolve_activity_url(&self.session.active_url(), &activity.url);
 
         let (window, out_rx) = ActivityWindow::open(
             channel_id,
@@ -3541,6 +3539,64 @@ impl App {
         self.pending_attachments.retain(|a| a.id != id);
     }
 
+    /// The saved-server picker and a remove action per saved server (ticket
+    /// #68). Choosing one fills the address; removing one drops it from the
+    /// list.
+    fn ui_saved_servers(&mut self, ui: &mut egui::Ui) {
+        let mut pick: Option<String> = None;
+        let mut select = Select::new(&mut pick, "Saved servers").hint("Choose a saved server");
+        for server in &self.session.servers {
+            select = select.option(Some(server.url.clone()), server.url.clone());
+        }
+        ui.horizontal(|ui| {
+            ui.set_width(280.0);
+            ui.add(select);
+        });
+
+        let mut removed: Option<String> = None;
+        for server in &self.session.servers {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&server.url).small());
+                if ui.add(Button::text("Remove")).clicked() {
+                    removed = Some(server.url.clone());
+                }
+            });
+        }
+
+        if let Some(url) = pick {
+            self.choose_saved_server(url);
+        }
+        if let Some(url) = removed {
+            self.remove_saved_server(url);
+        }
+    }
+
+    /// Use a saved server: its address fills the field. If it still has a
+    /// token, the client signs in with it straight away.
+    fn choose_saved_server(&mut self, url: String) {
+        if self.busy {
+            return;
+        }
+        self.auth_error = None;
+        self.server_url = url.clone();
+        self.session.select_server(&url);
+        self.session.save();
+        if let Some(token) = self.session.active_token().map(str::to_string) {
+            self.busy = true;
+            self.net.send(Command::Restore {
+                server_url: url,
+                token,
+            });
+        }
+    }
+
+    /// Drop a server from the saved list. Its token goes with it; the other
+    /// saved servers are kept.
+    fn remove_saved_server(&mut self, url: String) {
+        self.session.remove_server(&url);
+        self.session.save();
+    }
+
     fn submit_auth(&mut self) {
         if self.busy {
             return;
@@ -3676,6 +3732,10 @@ impl App {
                         });
                         ui.add_space(8.0);
 
+                        if !self.session.servers.is_empty() {
+                            self.ui_saved_servers(ui);
+                            ui.add_space(4.0);
+                        }
                         ui.add(
                             TextField::new(&mut self.server_url, "Server address")
                                 .hint("http://localhost:8080"),
