@@ -4,7 +4,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use carbonis_protocol::{AuthResponse, Invite, RegisterRequest, Server, ServerDetail, ServerEvent};
+use carbonis_protocol::{
+    AuthResponse, CreateRoleRequest, Invite, Permissions, RegisterRequest, Role, Server,
+    ServerDetail, ServerEvent, SetMemberRolesRequest,
+};
 use carbonis_server::{routes, state::open_db, AppState, Hub};
 use futures_util::{Stream, StreamExt};
 use reqwest::{
@@ -493,4 +496,110 @@ async fn only_the_owner_sets_the_server_icon_and_members_see_it_live() {
     ));
     let resp = server.get(&bob.token, &icon_path).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// Give `member` a role with `permissions` on `server_id` (owner's token).
+async fn grant_role(
+    server: &TestServer,
+    owner_token: &str,
+    member_token_user: Uuid,
+    server_id: Uuid,
+    name: &str,
+    permissions: Permissions,
+) {
+    let role: Role = reqwest::Client::new()
+        .post(server.url(&format!("/api/servers/{server_id}/roles")))
+        .bearer_auth(owner_token)
+        .json(&CreateRoleRequest {
+            name: name.into(),
+            permissions: Some(permissions),
+            position: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp = reqwest::Client::new()
+        .put(server.url(&format!(
+            "/api/servers/{server_id}/members/{member_token_user}/roles"
+        )))
+        .bearer_auth(owner_token)
+        .json(&SetMemberRolesRequest {
+            role_ids: vec![role.id],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success(), "role assignment failed");
+}
+
+#[tokio::test]
+async fn roles_never_grant_the_server_icon() {
+    let server = TestServer::start(DEFAULT_LIMIT).await;
+    let alice = server.register("alice@example.com").await;
+    let bob = server.register("bob@example.com").await;
+    let carol = server.register("carol@example.com").await;
+    let guild = server.create_server(&alice.token, "Guild").await;
+    server.join(&alice.token, &bob.token, guild.id).await;
+    server.join(&alice.token, &carol.token, guild.id).await;
+    grant_role(
+        &server,
+        &alice.token,
+        bob.user.id,
+        guild.id,
+        "Manager",
+        Permissions::MANAGE_SERVER,
+    )
+    .await;
+    grant_role(
+        &server,
+        &alice.token,
+        carol.user.id,
+        guild.id,
+        "Admin",
+        Permissions::ADMINISTRATOR,
+    )
+    .await;
+    let icon_path = format!("/api/servers/{}/icon", guild.id);
+
+    // The owner's icon is in place before the members try to change it.
+    let icon = png(300);
+    let resp = server
+        .send_picture(
+            Method::PUT,
+            &icon_path,
+            &alice.token,
+            icon.clone(),
+            "icon.png",
+            "image/png",
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // A MANAGE_SERVER holder and an ADMINISTRATOR holder are refused, both for
+    // upload and removal.
+    for token in [&bob.token, &carol.token] {
+        let resp = server
+            .send_picture(
+                Method::PUT,
+                &icon_path,
+                token,
+                png(200),
+                "icon.png",
+                "image/png",
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "upload not refused");
+        let resp = server.delete(token, &icon_path).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "removal not refused");
+    }
+
+    // The icon did not change.
+    let resp = server.get(&alice.token, &icon_path).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), icon.as_slice());
 }

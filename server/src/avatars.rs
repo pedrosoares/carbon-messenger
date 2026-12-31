@@ -283,8 +283,23 @@ pub async fn get_user_avatar(
     Ok(picture_response(content_type, bytes))
 }
 
-/// `PUT /api/servers/{id}/icon`: set a server's icon. Only the owner may
-/// (`Action::ManageServer`); roles do not grant it.
+/// Refuse unless `user_id` is the owner of the server. Roles never grant the
+/// server icon, not even `MANAGE_SERVER` or `ADMINISTRATOR`.
+async fn require_owner(state: &AppState, user_id: Uuid, server_id: Uuid) -> Result<()> {
+    let owner: Option<String> = sqlx::query_scalar("SELECT owner_id FROM servers WHERE id = ?")
+        .bind(server_id.to_string())
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if owner.as_deref() == Some(user_id.to_string().as_str()) {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
+/// `PUT /api/servers/{id}/icon`: set a server's icon. Only the owner may;
+/// roles do not grant it.
 pub async fn upload_icon(
     State(state): State<AppState>,
     user: AuthUser,
@@ -292,7 +307,7 @@ pub async fn upload_icon(
     mut multipart: Multipart,
 ) -> Result<StatusCode> {
     let server_id = parse_uuid(&id)?;
-    permissions::check(&state, user.id, Action::ManageServer, server_id, None).await?;
+    require_owner(&state, user.id, server_id).await?;
 
     let (bytes, content_type) = read_picture(&mut multipart, state.max_avatar_bytes).await?;
     let stored_name = new_stored_name("icon");
@@ -325,7 +340,7 @@ pub async fn remove_icon(
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
     let server_id = parse_uuid(&id)?;
-    permissions::check(&state, user.id, Action::ManageServer, server_id, None).await?;
+    require_owner(&state, user.id, server_id).await?;
 
     let previous: Option<String> =
         sqlx::query_scalar("SELECT icon_stored_name FROM servers WHERE id = ?")
