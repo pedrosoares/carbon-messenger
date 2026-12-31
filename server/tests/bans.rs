@@ -267,7 +267,8 @@ async fn setup(server: &TestServer) -> Fixture {
 
 #[tokio::test]
 async fn moderator_bans_member_who_loses_access_immediately() {
-    let server = TestServer::start("bans_ban.db").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let f = setup(&server).await;
 
     // Ban Carol.
@@ -300,7 +301,6 @@ async fn moderator_bans_member_who_loses_access_immediately() {
     assert_eq!(bans[0].username, "carol");
 
     server.stop().await;
-    let _ = std::fs::remove_file("bans_ban.db");
 }
 
 // ---------------------------------------------------------------------------
@@ -309,7 +309,8 @@ async fn moderator_bans_member_who_loses_access_immediately() {
 
 #[tokio::test]
 async fn banned_user_cannot_rejoin_by_invite() {
-    let server = TestServer::start("bans_rejoin.db").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let f = setup(&server).await;
 
     assert_eq!(
@@ -334,7 +335,6 @@ async fn banned_user_cannot_rejoin_by_invite() {
     );
 
     server.stop().await;
-    let _ = std::fs::remove_file("bans_rejoin.db");
 }
 
 // ---------------------------------------------------------------------------
@@ -343,7 +343,8 @@ async fn banned_user_cannot_rejoin_by_invite() {
 
 #[tokio::test]
 async fn unban_lets_the_user_join_again() {
-    let server = TestServer::start("bans_unban.db").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let f = setup(&server).await;
 
     assert_eq!(
@@ -374,7 +375,6 @@ async fn unban_lets_the_user_join_again() {
     assert!(detail.members.iter().any(|m| m.user_id == f.carol.user.id));
 
     server.stop().await;
-    let _ = std::fs::remove_file("bans_unban.db");
 }
 
 // ---------------------------------------------------------------------------
@@ -383,7 +383,8 @@ async fn unban_lets_the_user_join_again() {
 
 #[tokio::test]
 async fn member_without_permission_cannot_ban_or_unban() {
-    let server = TestServer::start("bans_perm.db").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let f = setup(&server).await;
 
     // Carol (no BAN_MEMBERS) cannot ban Bob.
@@ -418,7 +419,6 @@ async fn member_without_permission_cannot_ban_or_unban() {
     );
 
     server.stop().await;
-    let _ = std::fs::remove_file("bans_perm.db");
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +427,8 @@ async fn member_without_permission_cannot_ban_or_unban() {
 
 #[tokio::test]
 async fn banned_users_socket_stops_receiving_events() {
-    let server = TestServer::start("bans_ws.db").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let f = setup(&server).await;
 
     // Carol connects live.
@@ -461,7 +462,6 @@ async fn banned_users_socket_stops_receiving_events() {
     }
 
     server.stop().await;
-    let _ = std::fs::remove_file("bans_ws.db");
 }
 
 // ---------------------------------------------------------------------------
@@ -470,7 +470,8 @@ async fn banned_users_socket_stops_receiving_events() {
 
 #[tokio::test]
 async fn cannot_ban_the_owner_or_a_higher_ranked_member() {
-    let server = TestServer::start("bans_rank.db").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let f = setup(&server).await;
 
     // Bob cannot ban the owner Alice.
@@ -519,7 +520,6 @@ async fn cannot_ban_the_owner_or_a_higher_ranked_member() {
     );
 
     server.stop().await;
-    let _ = std::fs::remove_file("bans_rank.db");
 }
 
 // ---------------------------------------------------------------------------
@@ -528,7 +528,8 @@ async fn cannot_ban_the_owner_or_a_higher_ranked_member() {
 
 #[tokio::test]
 async fn bans_require_authentication() {
-    let server = TestServer::start("bans_auth.db").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let f = setup(&server).await;
 
     let resp = reqwest::Client::new()
@@ -552,5 +553,4 @@ async fn bans_require_authentication() {
     assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     server.stop().await;
-    let _ = std::fs::remove_file("bans_auth.db");
 }

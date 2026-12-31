@@ -292,8 +292,8 @@ async fn setup(server: &TestServer) -> Fixture {
 
 #[tokio::test]
 async fn owner_can_set_verification_level() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
 
     // A fresh server starts with no verification.
@@ -362,8 +362,8 @@ async fn owner_can_set_verification_level() {
 
 #[tokio::test]
 async fn member_below_verification_cannot_post() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -398,8 +398,8 @@ async fn member_below_verification_cannot_post() {
 
 #[tokio::test]
 async fn member_below_account_age_cannot_post() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -433,8 +433,8 @@ async fn member_below_account_age_cannot_post() {
 
 #[tokio::test]
 async fn member_can_post_once_membership_condition_met() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -468,8 +468,8 @@ async fn member_can_post_once_membership_condition_met() {
 
 #[tokio::test]
 async fn member_can_post_once_account_age_condition_met() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -504,8 +504,8 @@ async fn member_can_post_once_account_age_condition_met() {
 
 #[tokio::test]
 async fn member_with_role_is_exempt() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -548,8 +548,8 @@ async fn member_with_role_is_exempt() {
 
 #[tokio::test]
 async fn owner_is_exempt_and_only_owner_can_set_level() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 

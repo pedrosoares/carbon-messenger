@@ -126,14 +126,19 @@ async fn join(server: &TestServer, owner: &str, guest: &str, server_id: Uuid) {
     assert!(resp.status().is_success());
 }
 
-fn temp_db(name: &str) -> String {
-    std::env::temp_dir()
-        .join(format!("carbonis-forum-tags-{name}-{}.db", Uuid::new_v4()))
-        .to_string_lossy()
-        .into_owned()
+/// A database path in its own directory. Dropping the `TempDir` removes the
+/// database together with its `-wal` and `-shm` files.
+fn temp_db(name: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("carbonis-forum-tags-{name}-"))
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("carbonis.db").to_str().unwrap().to_string();
+    (dir, path)
 }
 
 struct Forum {
+    _tmp: tempfile::TempDir,
     server: TestServer,
     owner: AuthResponse,
     guest: AuthResponse,
@@ -143,7 +148,8 @@ struct Forum {
 }
 
 async fn setup(name: &str) -> Forum {
-    let server = TestServer::start(&temp_db(name)).await;
+    let (tmp, db_path) = temp_db(name);
+    let server = TestServer::start(&db_path).await;
     let owner = register(&server, "owner@example.com").await;
     let guest = register(&server, "guest@example.com").await;
     let server_id = create_server(&server, &owner.token).await.id;
@@ -152,6 +158,7 @@ async fn setup(name: &str) -> Forum {
         create_channel(&server, &owner.token, server_id, "bugs", ChannelKind::Forum).await;
     let base = format!("/api/servers/{server_id}/channels/{}", channel.id);
     Forum {
+        _tmp: tmp,
         server,
         owner,
         guest,

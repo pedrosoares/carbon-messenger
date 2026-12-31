@@ -182,8 +182,8 @@ fn jwt_claims(token: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn voice_channel_creation_and_token_issued() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -241,8 +241,8 @@ async fn voice_channel_creation_and_token_issued() {
 
 #[tokio::test]
 async fn stream_grant_follows_stream_permission() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -296,8 +296,8 @@ async fn stream_grant_follows_stream_permission() {
 
 #[tokio::test]
 async fn voice_token_requires_membership_and_auth() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let mallory = register(&server, "mallory@example.com", "password123").await;
@@ -329,8 +329,8 @@ async fn voice_token_requires_membership_and_auth() {
 
 #[tokio::test]
 async fn voice_token_refused_without_connect_permission() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -380,8 +380,8 @@ async fn voice_token_refused_without_connect_permission() {
 
 #[tokio::test]
 async fn voice_token_refused_for_text_channel() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Voice").await;
@@ -428,8 +428,8 @@ async fn set_everyone_permissions(
 
 #[tokio::test]
 async fn screen_share_source_needs_stream_permission() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -509,8 +509,8 @@ async fn screen_share_source_needs_stream_permission() {
 
 #[tokio::test]
 async fn timed_out_member_cannot_get_voice_token() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -554,8 +554,8 @@ async fn timed_out_member_cannot_get_voice_token() {
 
 #[tokio::test]
 async fn voice_token_video_permission_controls_camera_source() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;

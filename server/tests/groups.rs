@@ -166,8 +166,8 @@ async fn next_event(
 
 #[tokio::test]
 async fn group_creation_and_live_delivery_to_all_members() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -291,8 +291,8 @@ async fn group_creation_and_live_delivery_to_all_members() {
 
 #[tokio::test]
 async fn member_can_add_another_user() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -398,8 +398,8 @@ async fn member_can_add_another_user() {
 
 #[tokio::test]
 async fn leaving_stops_delivery_and_reading() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -530,8 +530,8 @@ async fn leaving_stops_delivery_and_reading() {
 
 #[tokio::test]
 async fn non_member_cannot_read_the_group() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;

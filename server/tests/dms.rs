@@ -175,8 +175,8 @@ async fn next_event(
 
 #[tokio::test]
 async fn dm_creation_and_id_reuse() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -233,8 +233,8 @@ async fn dm_creation_and_id_reuse() {
 
 #[tokio::test]
 async fn dm_without_shared_server_is_refused() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -275,8 +275,8 @@ async fn dm_without_shared_server_is_refused() {
 
 #[tokio::test]
 async fn dm_message_is_pushed_to_both_and_readable() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -459,8 +459,8 @@ async fn dm_persists_across_restart() {
 
 #[tokio::test]
 async fn third_user_is_refused_and_cannot_see_the_conversation() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;

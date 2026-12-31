@@ -310,8 +310,8 @@ async fn setup(server: &TestServer) -> Fixture {
 
 #[tokio::test]
 async fn blocked_word_blocks_message_and_tells_author() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -369,8 +369,8 @@ async fn blocked_word_blocks_message_and_tells_author() {
 
 #[tokio::test]
 async fn link_blocking_can_be_toggled() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -425,8 +425,8 @@ async fn link_blocking_can_be_toggled() {
 
 #[tokio::test]
 async fn rate_limit_can_be_toggled() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -485,8 +485,8 @@ async fn rate_limit_can_be_toggled() {
 
 #[tokio::test]
 async fn exempt_roles_are_not_filtered() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -533,8 +533,8 @@ async fn exempt_roles_are_not_filtered() {
 
 #[tokio::test]
 async fn users_without_permission_cannot_change_rules() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
 
     let body = CreateAutoModRuleRequest {

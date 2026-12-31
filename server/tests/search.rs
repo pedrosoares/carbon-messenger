@@ -122,8 +122,8 @@ async fn post_message(
 
 #[tokio::test]
 async fn search_finds_channel_and_dm_messages_and_filters_by_permission() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -247,8 +247,8 @@ async fn search_finds_channel_and_dm_messages_and_filters_by_permission() {
 
 #[tokio::test]
 async fn search_query_with_quotes_and_operators_does_not_error() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
@@ -308,8 +308,8 @@ async fn search_query_with_quotes_and_operators_does_not_error() {
 
 #[tokio::test]
 async fn search_requires_authentication() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let client = reqwest::Client::new();
     let resp = client
@@ -327,8 +327,8 @@ async fn search_index_stays_correct_on_delete() {
     // The FTS5 index is maintained by triggers; deleting a message must
     // remove it from the index. There is no delete-message API yet, so this
     // checks the index directly through the database.
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db_path = tmp.path().to_str().unwrap().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db").to_str().unwrap().to_string();
     let server = TestServer::start(&db_path).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;

@@ -184,14 +184,19 @@ async fn connect(server: &TestServer, token: &str) -> Socket {
     ws
 }
 
-fn temp_db(name: &str) -> String {
-    std::env::temp_dir()
-        .join(format!("carbonis-threads-{name}-{}.db", Uuid::new_v4()))
-        .to_string_lossy()
-        .into_owned()
+/// A database path in its own directory. Dropping the `TempDir` removes the
+/// database together with its `-wal` and `-shm` files.
+fn temp_db(name: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("carbonis-threads-{name}-"))
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("carbonis.db").to_str().unwrap().to_string();
+    (dir, path)
 }
 
 struct Threads {
+    _tmp: tempfile::TempDir,
     server: TestServer,
     db_path: String,
     owner: AuthResponse,
@@ -201,7 +206,7 @@ struct Threads {
 }
 
 async fn setup(name: &str) -> Threads {
-    let db_path = temp_db(name);
+    let (tmp, db_path) = temp_db(name);
     let server = TestServer::start(&db_path).await;
     let owner = register(&server, "owner@example.com", "password123").await;
     let guest = register(&server, "guest@example.com", "password123").await;
@@ -216,6 +221,7 @@ async fn setup(name: &str) -> Threads {
     )
     .await;
     Threads {
+        _tmp: tmp,
         server,
         db_path,
         owner,
@@ -387,7 +393,6 @@ async fn a_thread_can_be_started_posted_in_listed_and_survives_a_restart() {
     assert_eq!(view.messages.len(), 1);
     assert_eq!(view.messages[0].content, "in the thread");
     server.stop().await;
-    std::fs::remove_file(&t.db_path).ok();
 }
 
 #[tokio::test]
@@ -425,7 +430,6 @@ async fn thread_messages_are_delivered_live_without_a_reload() {
     }
     assert!(got_message);
     t.server.stop().await;
-    std::fs::remove_file(&t.db_path).ok();
 }
 
 #[tokio::test]
@@ -474,7 +478,6 @@ async fn a_user_without_access_to_the_channel_cannot_read_or_post_in_the_thread(
     assert!(view.messages.is_empty());
 
     t.server.stop().await;
-    std::fs::remove_file(&t.db_path).ok();
 }
 
 #[tokio::test]
@@ -510,5 +513,4 @@ async fn a_thread_cannot_be_started_from_a_message_of_another_channel() {
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
 
     t.server.stop().await;
-    std::fs::remove_file(&t.db_path).ok();
 }

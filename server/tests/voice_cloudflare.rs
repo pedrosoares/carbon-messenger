@@ -395,8 +395,13 @@ async fn set_everyone(server: &TestServer, owner: &str, server_id: Uuid, permiss
 #[tokio::test]
 async fn two_members_publish_and_attach_each_other_without_secrets() {
     let (api_url, mock) = start_mock().await;
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = start(tmp.path().to_str().unwrap(), &api_url, APP_SECRET).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start(
+        tmp.path().join("carbonis.db").to_str().unwrap(),
+        &api_url,
+        APP_SECRET,
+    )
+    .await;
 
     let alice = register(&server, "alice@example.com").await;
     let bob = register(&server, "bob@example.com").await;
@@ -497,8 +502,13 @@ async fn two_members_publish_and_attach_each_other_without_secrets() {
 #[tokio::test]
 async fn cloudflare_routes_refuse_non_members_and_unjoined_callers() {
     let (api_url, _mock) = start_mock().await;
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = start(tmp.path().to_str().unwrap(), &api_url, APP_SECRET).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start(
+        tmp.path().join("carbonis.db").to_str().unwrap(),
+        &api_url,
+        APP_SECRET,
+    )
+    .await;
 
     let alice = register(&server, "alice@example.com").await;
     let bob = register(&server, "bob@example.com").await;
@@ -601,8 +611,13 @@ async fn cloudflare_routes_refuse_non_members_and_unjoined_callers() {
 #[tokio::test]
 async fn listen_only_member_cannot_publish() {
     let (api_url, _mock) = start_mock().await;
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = start(tmp.path().to_str().unwrap(), &api_url, APP_SECRET).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start(
+        tmp.path().join("carbonis.db").to_str().unwrap(),
+        &api_url,
+        APP_SECRET,
+    )
+    .await;
 
     let alice = register(&server, "alice@example.com").await;
     let bob = register(&server, "bob@example.com").await;
@@ -644,8 +659,13 @@ async fn listen_only_member_cannot_publish() {
 #[tokio::test]
 async fn wrong_app_secret_is_reported_clearly() {
     let (api_url, _mock) = start_mock().await;
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = start(tmp.path().to_str().unwrap(), &api_url, "not-the-secret").await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start(
+        tmp.path().join("carbonis.db").to_str().unwrap(),
+        &api_url,
+        "not-the-secret",
+    )
+    .await;
 
     let alice = register(&server, "alice@example.com").await;
     let srv = create_server(&server, &alice.token).await;
@@ -691,8 +711,13 @@ async fn publish_source(
 #[tokio::test]
 async fn video_and_share_need_their_permissions_at_the_api() {
     let (api_url, mock) = start_mock().await;
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = start(tmp.path().to_str().unwrap(), &api_url, APP_SECRET).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start(
+        tmp.path().join("carbonis.db").to_str().unwrap(),
+        &api_url,
+        APP_SECRET,
+    )
+    .await;
 
     let alice = register(&server, "alice@example.com").await;
     let bob = register(&server, "bob@example.com").await;

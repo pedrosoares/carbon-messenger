@@ -71,14 +71,15 @@ async fn register(server: &TestServer, email: &str) -> AuthResponse {
     resp.json().await.expect("register body")
 }
 
-fn temp_db(name: &str) -> String {
-    std::env::temp_dir()
-        .join(format!(
-            "carbonis-search-forum-{name}-{}.db",
-            Uuid::new_v4()
-        ))
-        .to_string_lossy()
-        .into_owned()
+/// A database path in its own directory. Dropping the `TempDir` removes the
+/// database together with its `-wal` and `-shm` files.
+fn temp_db(name: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("carbonis-search-forum-{name}-"))
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("carbonis.db").to_str().unwrap().to_string();
+    (dir, path)
 }
 
 async fn search(server: &TestServer, token: &str, q: &str) -> Vec<SearchHit> {
@@ -128,7 +129,7 @@ fn post_place(hit: &SearchHit) -> (Uuid, String) {
 
 #[tokio::test]
 async fn forum_post_titles_text_and_replies_are_searchable_by_viewers_only() {
-    let db_path = temp_db("viewers");
+    let (_tmp, db_path) = temp_db("viewers");
     let server = TestServer::start(&db_path).await;
     let owner = register(&server, "owner@example.com").await;
     let guest = register(&server, "guest@example.com").await;

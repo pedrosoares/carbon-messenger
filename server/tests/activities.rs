@@ -178,8 +178,8 @@ async fn invite_join(server: &TestServer, owner: &AuthResponse, guest: &AuthResp
 
 #[tokio::test]
 async fn member_starts_activity_and_second_member_joins() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -272,8 +272,8 @@ async fn member_starts_activity_and_second_member_joins() {
 
 #[tokio::test]
 async fn action_by_one_participant_is_seen_by_the_other() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -374,8 +374,8 @@ async fn action_by_one_participant_is_seen_by_the_other() {
 
 #[tokio::test]
 async fn non_member_cannot_join_activity() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let mallory = register(&server, "mallory@example.com", "password123").await;
@@ -449,8 +449,8 @@ async fn non_member_cannot_join_activity() {
 
 #[tokio::test]
 async fn activity_events_and_html_do_not_leak_the_token() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let (_server_id, channel_id) = setup_server_with_channel(&server, &alice).await;
@@ -502,8 +502,8 @@ async fn activity_events_and_html_do_not_leak_the_token() {
 
 #[tokio::test]
 async fn example_activity_is_seeded_and_listed() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
 
@@ -539,8 +539,8 @@ async fn example_activity_is_seeded_and_listed() {
 
 #[tokio::test]
 async fn create_activity_rejects_unsafe_urls() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
 
@@ -592,8 +592,8 @@ async fn create_activity_rejects_unsafe_urls() {
 
 #[tokio::test]
 async fn leaving_an_activity_updates_the_participant_list() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;

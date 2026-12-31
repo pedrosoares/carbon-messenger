@@ -155,8 +155,9 @@ fn timeout(reason: Option<&str>) -> Value {
 
 #[tokio::test]
 async fn actions_are_logged_and_survive_a_restart() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db = tmp.path().to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db");
+    let db = db_path.to_str().unwrap();
     let server = TestServer::start(db).await;
     let (alice, bob, id) = setup(&server).await;
     let t = &alice.token;
@@ -216,8 +217,8 @@ async fn actions_are_logged_and_survive_a_restart() {
 
 #[tokio::test]
 async fn only_holders_of_view_audit_log_may_read_it() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, bob, id) = setup(&server).await;
     let outsider = server.register("eve@example.com").await;
     let path = format!("/api/servers/{id}/audit-log");
@@ -250,8 +251,8 @@ async fn only_holders_of_view_audit_log_may_read_it() {
 
 #[tokio::test]
 async fn long_reasons_are_refused_and_the_log_is_paged() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, bob, id) = setup(&server).await;
     let t = &alice.token;
     let mute = format!("/api/servers/{id}/members/{}/timeout", bob.user.id);

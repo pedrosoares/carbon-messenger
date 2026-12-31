@@ -231,8 +231,8 @@ async fn next_event(
 
 #[tokio::test]
 async fn owner_creates_question_with_role_options() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Onboarding").await;
@@ -286,8 +286,8 @@ async fn owner_creates_question_with_role_options() {
 
 #[tokio::test]
 async fn new_member_answers_questions_and_gets_roles() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -376,8 +376,8 @@ async fn new_member_answers_questions_and_gets_roles() {
 
 #[tokio::test]
 async fn member_roles_updated_is_broadcast_on_completion() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -456,8 +456,8 @@ async fn member_roles_updated_is_broadcast_on_completion() {
 
 #[tokio::test]
 async fn role_gated_channel_appears_after_onboarding() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db_path = tmp.path().to_str().unwrap().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db").to_str().unwrap().to_string();
     let server = TestServer::start(&db_path).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
@@ -561,8 +561,8 @@ async fn role_gated_channel_appears_after_onboarding() {
 
 #[tokio::test]
 async fn privileged_role_cannot_be_granted() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Onboarding").await;
@@ -631,8 +631,8 @@ async fn privileged_role_cannot_be_granted() {
 
 #[tokio::test]
 async fn only_permitted_members_can_manage_questions() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -716,8 +716,8 @@ async fn only_permitted_members_can_manage_questions() {
 
 #[tokio::test]
 async fn onboarding_requires_authentication() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Onboarding").await;

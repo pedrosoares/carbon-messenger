@@ -126,8 +126,8 @@ async fn get_json(
 
 #[tokio::test]
 async fn register_signin_signout() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     // Register.
     let auth = register(&server, "alice@example.com", "password123").await;
@@ -161,8 +161,8 @@ async fn register_signin_signout() {
 
 #[tokio::test]
 async fn wrong_password_is_rejected() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     register(&server, "bob@example.com", "password123").await;
 
     let client = reqwest::Client::new();
@@ -185,8 +185,8 @@ async fn wrong_password_is_rejected() {
 
 #[tokio::test]
 async fn create_server_channel_and_invite_join() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -290,8 +290,8 @@ async fn create_server_channel_and_invite_join() {
 
 #[tokio::test]
 async fn non_member_cannot_read_or_post() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let mallory = register(&server, "mallory@example.com", "password123").await;
@@ -376,8 +376,8 @@ async fn non_member_cannot_read_or_post() {
 
 #[tokio::test]
 async fn websocket_requires_valid_token() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
 
     // No token: the upgrade is refused.
@@ -410,8 +410,8 @@ async fn websocket_requires_valid_token() {
 
 #[tokio::test]
 async fn message_is_delivered_live_to_members() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -525,8 +525,8 @@ async fn next_event(
 
 #[tokio::test]
 async fn catchup_returns_missed_messages() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
@@ -703,8 +703,8 @@ async fn history_persists_across_restart() {
 
 #[tokio::test]
 async fn passwords_are_stored_as_argon2_hashes() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db_path = tmp.path().to_str().unwrap().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db").to_str().unwrap().to_string();
     let server = TestServer::start(&db_path).await;
 
     let password = "super-secret-123";
@@ -736,8 +736,8 @@ async fn passwords_are_stored_as_argon2_hashes() {
 
 #[tokio::test]
 async fn message_content_is_returned_verbatim() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
     let srv: Server = client
@@ -807,8 +807,8 @@ async fn message_content_is_returned_verbatim() {
 
 #[tokio::test]
 async fn history_is_paginated() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
     let srv: Server = client
@@ -1105,8 +1105,8 @@ async fn owner_manages_roles_and_they_persist() {
 
 #[tokio::test]
 async fn member_gains_and_loses_abilities_without_reconnecting() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -1283,8 +1283,8 @@ async fn member_gains_and_loses_abilities_without_reconnecting() {
 
 #[tokio::test]
 async fn role_manager_cannot_edit_higher_role_or_over_grant() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -1518,8 +1518,8 @@ fn overrides_path(server_id: Uuid, channel_id: Uuid) -> String {
 
 #[tokio::test]
 async fn channel_overrides_owner_sets_and_persists() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db_str = tmp.path().to_str().unwrap().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_str = tmp.path().join("carbonis.db").to_str().unwrap().to_string();
 
     let role_id;
     let channel_id;
@@ -1709,8 +1709,8 @@ async fn channel_overrides_owner_sets_and_persists() {
 
 #[tokio::test]
 async fn channel_override_blocks_posting_without_reconnecting() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -1914,8 +1914,8 @@ async fn channel_override_blocks_posting_without_reconnecting() {
 
 #[tokio::test]
 async fn channel_overrides_refuse_unauthorized() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -2023,8 +2023,8 @@ async fn channel_overrides_refuse_unauthorized() {
 
 #[tokio::test]
 async fn role_manager_cannot_override_higher_role_or_unheld_permission() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -2338,8 +2338,9 @@ async fn legacy_db(path: &str) -> (Uuid, Uuid, String) {
 
 #[tokio::test]
 async fn migration_backfills_everyone_for_existing_servers() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let path = tmp.path().to_str().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db");
+    let path = db_path.to_str().unwrap();
     let (_owner, _legacy_member, server_id) = legacy_db(path).await;
 
     // Upgrading runs 0002 (creates the tables) and 0003 (backfills).
@@ -2455,8 +2456,8 @@ fn now_ms() -> i64 {
 
 #[tokio::test]
 async fn duplicate_role_names_are_refused() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
 
     let client = reqwest::Client::new();
@@ -2592,8 +2593,8 @@ async fn duplicate_role_names_are_refused() {
 
 #[tokio::test]
 async fn role_errors_explain_themselves() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
 
@@ -2776,8 +2777,8 @@ async fn role_errors_explain_themselves() {
 
 #[tokio::test]
 async fn reply_quotes_parent_message() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -2927,8 +2928,8 @@ async fn reply_quotes_parent_message() {
 
 #[tokio::test]
 async fn reply_to_message_in_other_channel_is_rejected() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
 
@@ -3028,8 +3029,8 @@ async fn reply_to_message_in_other_channel_is_rejected() {
 
 #[tokio::test]
 async fn reply_excerpt_is_truncated() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
 
@@ -3107,8 +3108,8 @@ async fn reply_excerpt_is_truncated() {
 
 #[tokio::test]
 async fn reply_survives_when_parent_is_deleted() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db_path = tmp.path().to_str().unwrap().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db").to_str().unwrap().to_string();
     let server = TestServer::start(&db_path).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let client = reqwest::Client::new();
@@ -3398,8 +3399,8 @@ fn reaction_path(server_id: Uuid, channel_id: Uuid, message_id: i64, emoji: &str
 
 #[tokio::test]
 async fn reaction_add_remove_and_duplicate_refused() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
     let client = reqwest::Client::new();
     let path = reaction_path(server_id, channel_id, message_id, THUMBS_UP);
@@ -3522,8 +3523,8 @@ async fn reaction_add_remove_and_duplicate_refused() {
 
 #[tokio::test]
 async fn reaction_updates_are_delivered_live() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
     let client = reqwest::Client::new();
 
@@ -3647,8 +3648,8 @@ async fn client_put_reaction(server: &TestServer, token: &str, path: &str) {
 
 #[tokio::test]
 async fn non_member_cannot_react() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, _bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
     let mallory = register(&server, "mallory@example.com", "password123").await;
     let client = reqwest::Client::new();
@@ -3725,8 +3726,8 @@ async fn drain(ws: &mut Socket) -> Vec<ServerEvent> {
 
 #[tokio::test]
 async fn live_events_follow_view_channel() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
     let client = reqwest::Client::new();
     let mut alice_ws = connect(&server, &alice.token).await;
@@ -3915,8 +3916,8 @@ async fn server_channels(server: &TestServer, token: &str, server_id: Uuid) -> V
 
 #[tokio::test]
 async fn view_channel_override_hides_channel_and_blocks_access() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, bob, srv, staff_id) = hidden_channel_setup(&server).await;
     let client = reqwest::Client::new();
 
@@ -4050,8 +4051,8 @@ async fn view_channel_override_hides_channel_and_blocks_access() {
 
 #[tokio::test]
 async fn view_channel_override_precedence_everyone_deny_role_allow() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, bob, srv, staff_id) = hidden_channel_setup(&server).await;
     let client = reqwest::Client::new();
     let carol = register(&server, "carol@example.com", "password123").await;
@@ -4202,8 +4203,8 @@ async fn view_channel_override_precedence_everyone_deny_role_allow() {
 
 #[tokio::test]
 async fn live_events_follow_channel_overrides() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let (alice, bob, server_id, channel_id, message_id) = reaction_setup(&server).await;
     let client = reqwest::Client::new();
     let mut bob_ws = connect(&server, &bob.token).await;

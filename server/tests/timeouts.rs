@@ -265,8 +265,8 @@ async fn post_message(
 
 #[tokio::test]
 async fn moderator_times_out_member_who_cannot_post() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -329,8 +329,8 @@ async fn moderator_times_out_member_who_cannot_post() {
 
 #[tokio::test]
 async fn timed_out_member_sees_until_when() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
 
     // Carol connects over the WebSocket.
@@ -381,8 +381,8 @@ async fn timed_out_member_sees_until_when() {
 
 #[tokio::test]
 async fn timeout_blocks_reactions_and_removal_restores_posting() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -460,8 +460,8 @@ async fn timeout_blocks_reactions_and_removal_restores_posting() {
 
 #[tokio::test]
 async fn timeout_expires_and_restores_posting() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
     let path = messages_path(fx.server_id, fx.channel_id);
 
@@ -500,8 +500,8 @@ async fn timeout_expires_and_restores_posting() {
 
 #[tokio::test]
 async fn member_without_permission_cannot_time_out() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
 
     // Carol has no TIMEOUT_MEMBERS: she cannot time out Bob.
@@ -525,8 +525,8 @@ async fn member_without_permission_cannot_time_out() {
 
 #[tokio::test]
 async fn member_ranked_lower_cannot_time_out() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -586,8 +586,8 @@ async fn member_ranked_lower_cannot_time_out() {
 
 #[tokio::test]
 async fn cannot_time_out_the_owner() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
 
     // Bob (moderator) tries to time out Alice (owner): refused.
@@ -615,8 +615,8 @@ async fn cannot_time_out_the_owner() {
 
 #[tokio::test]
 async fn invalid_duration_is_rejected() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
 
     // Zero seconds: bad request.
@@ -660,8 +660,8 @@ async fn invalid_duration_is_rejected() {
 
 #[tokio::test]
 async fn timeout_requires_authentication() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let fx = setup(&server).await;
 
     // No token: 401.

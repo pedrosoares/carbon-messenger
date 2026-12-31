@@ -173,8 +173,8 @@ async fn next_event(
 
 #[tokio::test]
 async fn webhook_create_post_and_revoke() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Deploy Server").await;
@@ -290,8 +290,8 @@ async fn webhook_create_post_and_revoke() {
 
 #[tokio::test]
 async fn webhook_message_delivered_live() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -419,8 +419,8 @@ fn push_payload(commits: usize, subject: &str) -> String {
 
 #[tokio::test]
 async fn github_events_post_readable_messages() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Dev").await;
     let channel_id = server_detail(&server, &alice.token, srv.id).await.channels[0].id;
@@ -508,8 +508,8 @@ async fn github_events_post_readable_messages() {
 
 #[tokio::test]
 async fn webhook_secret_requires_a_valid_signature() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Dev").await;
     let channel_id = server_detail(&server, &alice.token, srv.id).await.channels[0].id;
@@ -568,8 +568,8 @@ async fn webhook_secret_requires_a_valid_signature() {
 
 #[tokio::test]
 async fn webhook_requires_permission() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -667,8 +667,8 @@ async fn webhook_requires_permission() {
 
 #[tokio::test]
 async fn webhook_size_and_rate_limits() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Limits Server").await;
@@ -768,8 +768,8 @@ async fn webhook_size_and_rate_limits() {
 
 #[tokio::test]
 async fn webhook_post_refused_while_creator_timed_out() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;

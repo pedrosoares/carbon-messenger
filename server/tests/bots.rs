@@ -153,8 +153,8 @@ async fn next_event(
 
 #[tokio::test]
 async fn bot_create_add_and_member_list() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Bot Server").await;
@@ -222,8 +222,8 @@ async fn bot_create_add_and_member_list() {
 
 #[tokio::test]
 async fn only_the_manager_may_add_a_bot() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -290,8 +290,8 @@ async fn only_the_manager_may_add_a_bot() {
 
 #[tokio::test]
 async fn bot_receives_message_and_replies() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Bot Server").await;
@@ -380,8 +380,8 @@ async fn bot_receives_message_and_replies() {
 
 #[tokio::test]
 async fn bot_is_limited_by_its_roles() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv_a = create_server(&server, &alice.token, "Server A").await;
@@ -544,8 +544,8 @@ async fn bot_is_limited_by_its_roles() {
 
 #[tokio::test]
 async fn reset_token_disconnects_old_token() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Bot Server").await;
@@ -653,8 +653,8 @@ async fn reset_token_disconnects_old_token() {
 
 #[tokio::test]
 async fn only_the_owner_may_reset_a_token() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -695,8 +695,8 @@ async fn only_the_owner_may_reset_a_token() {
 
 #[tokio::test]
 async fn bot_password_is_stored_as_argon2_hash() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db_path = tmp.path().to_str().unwrap().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("carbonis.db").to_str().unwrap().to_string();
     let server = TestServer::start(&db_path).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;

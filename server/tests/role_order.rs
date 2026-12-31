@@ -175,8 +175,8 @@ async fn move_role(
 
 #[tokio::test]
 async fn move_is_one_step_even_with_tied_positions() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let path = tmp.path().to_str().unwrap().to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("carbonis.db").to_str().unwrap().to_string();
     let server = TestServer::start(&path).await;
 
     let alice = register(&server, "alice@example.com").await;
@@ -231,8 +231,8 @@ async fn move_is_one_step_even_with_tied_positions() {
 
 #[tokio::test]
 async fn role_manager_cannot_move_a_role_onto_their_highest() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com").await;
     let bob = register(&server, "bob@example.com").await;

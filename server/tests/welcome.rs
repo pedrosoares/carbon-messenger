@@ -157,9 +157,8 @@ fn names(screen: &WelcomeScreen) -> Vec<&str> {
 
 #[tokio::test]
 async fn welcome_screen_lifecycle() {
-    let dir = std::env::temp_dir().join(format!("carbonis-welcome-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let server = TestServer::start(dir.join("db.sqlite").to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
     let owner = register(&server, "owner@example.com", "password123").await;
     let early = register(&server, "early@example.com", "password123").await;
     let newbie = register(&server, "new@example.com", "password123").await;
@@ -245,5 +244,4 @@ async fn welcome_screen_lifecycle() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     server.stop().await;
-    let _ = std::fs::remove_dir_all(dir);
 }

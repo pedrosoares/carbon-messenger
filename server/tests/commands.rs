@@ -24,7 +24,7 @@ type Socket =
 /// registered `/greet`.
 struct World {
     base: String,
-    _db: tempfile::NamedTempFile,
+    _db: tempfile::TempDir,
     pool: carbonis_server::state::Db,
     http: reqwest::Client,
     owner: AuthResponse,
@@ -61,8 +61,10 @@ async fn ok<T: serde::de::DeserializeOwned>(request: reqwest::RequestBuilder) ->
 
 impl World {
     async fn start(timeout: Duration) -> Self {
-        let db = tempfile::NamedTempFile::new().unwrap();
-        let pool = open_db(db.path().to_str().unwrap()).await.unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let pool = open_db(db.path().join("carbonis.db").to_str().unwrap())
+            .await
+            .unwrap();
         let mut state = AppState::new(pool.clone(), Arc::new(Hub::default()));
         state.command_timeout = timeout;
         let app = routes::router(state);

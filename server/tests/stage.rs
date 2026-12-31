@@ -259,8 +259,8 @@ async fn can_publish(server: &TestServer, token: &str, server_id: Uuid, channel_
 
 #[tokio::test]
 async fn stage_channel_creation_and_state() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Stage").await;
@@ -288,8 +288,8 @@ async fn stage_channel_creation_and_state() {
 
 #[tokio::test]
 async fn audience_cannot_publish_speakers_can() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -345,8 +345,8 @@ async fn audience_cannot_publish_speakers_can() {
 
 #[tokio::test]
 async fn raise_hand_and_invite() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -392,8 +392,8 @@ async fn raise_hand_and_invite() {
 
 #[tokio::test]
 async fn only_permitted_users_manage_stage() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let bob = register(&server, "bob@example.com", "password123").await;
@@ -495,8 +495,8 @@ async fn only_permitted_users_manage_stage() {
 /// A clean install runs every migration, including the stage tables.
 #[tokio::test]
 async fn clean_install_creates_stage_tables() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db = carbonis_server::state::open_db(tmp.path().to_str().unwrap())
+    let tmp = tempfile::tempdir().unwrap();
+    let db = carbonis_server::state::open_db(tmp.path().join("carbonis.db").to_str().unwrap())
         .await
         .unwrap();
 
@@ -515,8 +515,11 @@ async fn clean_install_creates_stage_tables() {
 /// path an operator takes when they pull a new build.
 #[tokio::test]
 async fn upgrade_from_0024_applies_stage_migration() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let db_url = format!("sqlite:{}", tmp.path().display());
+    let tmp = tempfile::tempdir().unwrap();
+    let db_url = format!(
+        "sqlite:{}?mode=rwc",
+        tmp.path().join("carbonis.db").display()
+    );
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect(&db_url)
@@ -589,8 +592,8 @@ async fn upgrade_from_0024_applies_stage_migration() {
 
 #[tokio::test]
 async fn stage_endpoints_refuse_text_channel() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let server = TestServer::start(tmp.path().to_str().unwrap()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let server = TestServer::start(tmp.path().join("carbonis.db").to_str().unwrap()).await;
 
     let alice = register(&server, "alice@example.com", "password123").await;
     let srv = create_server(&server, &alice.token, "Stage").await;
