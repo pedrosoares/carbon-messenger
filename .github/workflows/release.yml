@@ -47,7 +47,12 @@ jobs:
             libxrandr-dev libxi-dev libxcb1-dev libudev-dev \
             libpipewire-0.3-dev libspa-0.2-dev libclang-dev libgl1-mesa-dev
 
+      # NO_STRIP=1: linuxdeploy's bundled strip cannot read the newer
+      # libzstd.so.1 from the runner (".relr.dyn" section) and aborts the
+      # bundle step. Skipping strip only makes the AppImage a bit larger.
       - name: Build AppImage
+        env:
+          NO_STRIP: "1"
         run: scripts/package-linux.sh
 
       - name: Create release if missing
