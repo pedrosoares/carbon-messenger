@@ -27,7 +27,7 @@ use uuid::Uuid;
 mod voice_ui;
 
 use crate::activity_window::{ActivityWindow, ActivityWindowEvent, WindowCommand};
-use crate::config::Session;
+use crate::config::{parse_server_url, Session};
 use crate::glass;
 use crate::icons;
 use crate::net::{self, Command, Event, NetHandle};
@@ -3545,11 +3545,14 @@ impl App {
         if self.busy {
             return;
         }
-        let server_url = self.server_url.trim().to_string();
-        if server_url.is_empty() {
-            self.auth_error = Some("Enter a server address.".into());
-            return;
-        }
+        // Refuse a malformed address here, before any connection attempt.
+        let server_url = match parse_server_url(&self.server_url) {
+            Ok(url) => url,
+            Err(msg) => {
+                self.auth_error = Some(msg);
+                return;
+            }
+        };
         let email = self.email.trim().to_string();
         let password = self.password.clone();
         if email.is_empty() || password.is_empty() {

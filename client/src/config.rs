@@ -108,6 +108,37 @@ fn default_noise_suppression() -> bool {
     true
 }
 
+/// Check and tidy a server address typed on the sign-in screen.
+///
+/// The address must be `http://` or `https://` followed by a host. The
+/// scheme is lower-cased, surrounding whitespace and trailing slashes are
+/// dropped, so `http://host:8080/` and `http://host:8080` are the same
+/// address. Returns the address to use, or a message naming the problem.
+pub fn parse_server_url(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a server address.".into());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(
+            "The server address must start with http:// or https://, e.g. http://localhost:8080."
+                .into(),
+        );
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "The server address must start with http:// or https://, not {scheme}://."
+        ));
+    }
+    let rest = rest.trim_end_matches('/');
+    let host = rest.split('/').next().unwrap_or("");
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
+        return Err("The server address needs a host, e.g. http://localhost:8080.".into());
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +174,71 @@ mod tests {
         let json = r#"{"server_url":"http://localhost:8080","token":null,"user":null}"#;
         let session: Session = serde_json::from_str(json).unwrap();
         assert!(session.noise_suppression);
+    }
+
+    #[test]
+    fn server_url_accepts_http_and_https_with_host() {
+        assert_eq!(
+            parse_server_url("http://localhost:8080").as_deref(),
+            Ok("http://localhost:8080")
+        );
+        assert_eq!(
+            parse_server_url("https://chat.example.com").as_deref(),
+            Ok("https://chat.example.com")
+        );
+        assert_eq!(
+            parse_server_url("  HTTPS://chat.example.com  ").as_deref(),
+            Ok("https://chat.example.com")
+        );
+    }
+
+    #[test]
+    fn server_url_refuses_missing_or_other_scheme() {
+        for bad in ["localhost:8080", "ftp://host", "ws://host:8080", "://host"] {
+            let err = parse_server_url(bad).unwrap_err();
+            assert!(
+                err.contains("http://") || err.contains("https://"),
+                "message for {bad:?} should name the scheme requirement: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_url_refuses_empty_or_hostless() {
+        assert!(parse_server_url("").is_err());
+        assert!(parse_server_url("   ").is_err());
+        assert!(parse_server_url("http://").is_err());
+        assert!(parse_server_url("http:///path").is_err());
+        assert!(parse_server_url("http://ho st").is_err());
+    }
+
+    #[test]
+    fn server_url_trailing_slash_is_removed() {
+        assert_eq!(
+            parse_server_url("http://host:8080/").as_deref(),
+            Ok("http://host:8080")
+        );
+        assert_eq!(
+            parse_server_url("http://host:8080///").as_deref(),
+            Ok("http://host:8080")
+        );
+        assert_eq!(
+            parse_server_url("http://host:8080").as_deref(),
+            parse_server_url("http://host:8080/").as_deref()
+        );
+    }
+
+    /// A session file from before the voice and server-address fields loads
+    /// with the stored address and the defaults for the newer fields.
+    #[test]
+    fn older_session_file_loads_default_address() {
+        let json = r#"{"server_url":"http://localhost:8080","token":"abc","user":null}"#;
+        let session: Session = serde_json::from_str(json).unwrap();
+        assert_eq!(session.server_url, "http://localhost:8080");
+        assert_eq!(session.token.as_deref(), Some("abc"));
+        assert!(session.noise_suppression);
+        assert!(!session.voice_ptt_enabled);
+        assert!(session.voice_ptt_key.is_empty());
     }
 
     /// The setting survives a restart: what is saved is what loads back.
