@@ -601,6 +601,7 @@ mod imp {
             name: String::new(),
         })
         .ok_or("no screen size")?;
+        let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
         // SAFETY: every handle is created here and released before returning;
         // the pixel buffer is sized for a 32-bit image of w x h pixels.
         unsafe {
@@ -624,7 +625,6 @@ mod imp {
                 biCompression: BI_RGB,
                 ..std::mem::zeroed()
             };
-            let mut data = vec![0u8; (w as usize) * (h as usize) * 4];
             let lines = GetDIBits(
                 mem,
                 bitmap,
