@@ -180,7 +180,7 @@ async fn list_activities(
                     .try_get::<Option<String>, _>("creator_name")
                     .ok()
                     .flatten()
-                    .unwrap_or_else(|| "Carbonis".to_string()),
+                    .unwrap_or_else(|| "Carbon Messenger".to_string()),
                 created_at: row.try_get("created_at").map_err(AppError::Internal)?,
             })
         })
@@ -302,7 +302,7 @@ async fn load_activity(state: &AppState, id: Uuid) -> Result<Option<Activity>> {
             .try_get::<Option<String>, _>("creator_name")
             .ok()
             .flatten()
-            .unwrap_or_else(|| "Carbonis".to_string()),
+            .unwrap_or_else(|| "Carbon Messenger".to_string()),
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
     }))
 }

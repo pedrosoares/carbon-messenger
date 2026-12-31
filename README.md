@@ -1,4 +1,4 @@
-# Carbonis
+# Carbon Messenger
 
 A self-hosted, Discord-inspired chat for a community that develops games.
 Native desktop client (Windows and Linux) with a server that owns all data.
@@ -10,6 +10,9 @@ Native desktop client (Windows and Linux) with a server that owns all data.
 
 The server is vendor-neutral and self-hostable: it only needs a SQLite
 database file. Configuration comes from environment variables.
+
+The project was previously called Carbonis. The crates, binaries, installers,
+Docker names and `CARBONIS_*` environment variables still use that name.
 
 ## Layout
 

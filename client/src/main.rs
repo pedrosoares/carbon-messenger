@@ -61,13 +61,13 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([820.0, 540.0])
-            .with_title("Carbonis")
+            .with_title("Carbon Messenger")
             .with_icon(icon),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Carbonis",
+        "Carbon Messenger",
         options,
         Box::new(move |cc| {
             let app = app::App::new(cc, handle.clone());

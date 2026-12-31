@@ -471,7 +471,7 @@ impl App {
             };
             ui.label(
                 RichText::new(format!(
-                    "{why}Push-to-talk only works while the Carbonis window is focused."
+                    "{why}Push-to-talk only works while the Carbon Messenger window is focused."
                 ))
                 .small()
                 .weak(),

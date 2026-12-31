@@ -1817,7 +1817,7 @@ impl App {
         let (window, out_rx) = ActivityWindow::open(
             channel_id,
             activity.id,
-            format!("{} — Carbonis", activity.name),
+            format!("{} — Carbon Messenger", activity.name),
             url,
             username,
             participants,
@@ -3636,7 +3636,12 @@ impl App {
                     Card::new().show(ui, |ui| {
                         ui.vertical_centered(|ui| {
                             ui.add_space(8.0);
-                            ui.label(RichText::new("Carbonis").heading().size(28.0).color(BRAND));
+                            ui.label(
+                                RichText::new("Carbon Messenger")
+                                    .heading()
+                                    .size(28.0)
+                                    .color(BRAND),
+                            );
                             ui.label(
                                 RichText::new("Chat for your community's games")
                                     .small()
@@ -4282,7 +4287,7 @@ impl App {
                         open_follows = true;
                     }
                 } else {
-                    ui.label(RichText::new("Carbonis").heading().size(18.0));
+                    ui.label(RichText::new("Carbon Messenger").heading().size(18.0));
                 }
             });
         });
@@ -4317,7 +4322,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
                 if self.servers.is_empty() {
-                    ui.label(RichText::new("Welcome to Carbonis!").heading());
+                    ui.label(RichText::new("Welcome to Carbon Messenger!").heading());
                     ui.label("Create a server or join one with an invite code.");
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
