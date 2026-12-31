@@ -189,6 +189,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::automod::router(state.clone()))
         .merge(crate::verification::router(state.clone()))
         .merge(crate::welcome::router(state.clone()))
+        .merge(crate::avatars::router(state.clone()))
         .merge(crate::webhooks::router(state))
 }
 
@@ -196,12 +197,19 @@ pub fn router(state: AppState) -> Router {
 // helpers
 // ---------------------------------------------------------------------------
 
+/// Build a [`User`] from a row that selects `id, email, username, created_at`
+/// and `avatar_stored_name`.
 fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> Result<User> {
+    let id = uuid_of(row, "id")?;
+    let avatar: Option<String> = row
+        .try_get("avatar_stored_name")
+        .map_err(AppError::Internal)?;
     Ok(User {
-        id: uuid_of(row, "id")?,
+        id,
         email: row.try_get("email").map_err(AppError::Internal)?,
         username: row.try_get("username").map_err(AppError::Internal)?,
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
+        avatar_url: crate::avatars::avatar_url(id, avatar.as_deref()),
     })
 }
 
@@ -211,9 +219,15 @@ pub(crate) fn uuid_of(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Uui
         .map_err(|_| AppError::Internal(sqlx::Error::Protocol(format!("bad uuid in {column}"))))
 }
 
+/// Build a [`Server`] from a row that selects the server columns and
+/// `icon_stored_name` (ticket #69).
 pub(crate) fn row_to_server(row: &sqlx::sqlite::SqliteRow) -> Result<Server> {
+    let id = uuid_of(row, "id")?;
+    let icon: Option<String> = row
+        .try_get("icon_stored_name")
+        .map_err(AppError::Internal)?;
     Ok(Server {
-        id: uuid_of(row, "id")?,
+        id,
         name: row.try_get("name").map_err(AppError::Internal)?,
         owner_id: uuid_of(row, "owner_id")?,
         created_at: row.try_get("created_at").map_err(AppError::Internal)?,
@@ -222,6 +236,7 @@ pub(crate) fn row_to_server(row: &sqlx::sqlite::SqliteRow) -> Result<Server> {
                 .unwrap_or_default(),
         ),
         verification_duration_secs: row.try_get("verification_duration_secs").unwrap_or(0),
+        icon_url: crate::avatars::icon_url(id, icon.as_deref()),
     })
 }
 
@@ -331,8 +346,12 @@ pub(crate) fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
 }
 
 fn row_to_member(row: &sqlx::sqlite::SqliteRow, role_ids: Vec<Uuid>) -> Result<Member> {
+    let user_id = uuid_of(row, "user_id")?;
+    let avatar: Option<String> = row
+        .try_get("avatar_stored_name")
+        .map_err(AppError::Internal)?;
     Ok(Member {
-        user_id: uuid_of(row, "user_id")?,
+        user_id,
         username: row.try_get("username").map_err(AppError::Internal)?,
         joined_at: row.try_get("joined_at").map_err(AppError::Internal)?,
         role_ids,
@@ -342,6 +361,7 @@ fn row_to_member(row: &sqlx::sqlite::SqliteRow, role_ids: Vec<Uuid>) -> Result<M
         timeout_until: row
             .try_get::<Option<i64>, _>("timeout_until")
             .unwrap_or(None),
+        avatar_url: crate::avatars::avatar_url(user_id, avatar.as_deref()),
     })
 }
 
@@ -352,7 +372,7 @@ fn row_to_member(row: &sqlx::sqlite::SqliteRow, role_ids: Vec<Uuid>) -> Result<M
 async fn members_with_roles(state: &AppState, server_id: Uuid) -> Result<Vec<Member>> {
     let now = now_ms();
     let member_rows = sqlx::query(
-        "SELECT m.user_id, m.joined_at, u.username, u.is_bot,
+        "SELECT m.user_id, m.joined_at, u.username, u.is_bot, u.avatar_stored_name,
                 mt.expires_at AS timeout_until
          FROM server_members m
          JOIN users u ON u.id = m.user_id
@@ -491,6 +511,8 @@ async fn register(
                 email,
                 username,
                 created_at: now,
+                // A new account has no picture yet (ticket #69).
+                avatar_url: None,
             },
         }),
     ))
@@ -502,7 +524,7 @@ async fn login(
 ) -> Result<Json<AuthResponse>> {
     let email = body.email.trim().to_lowercase();
     let row = sqlx::query(
-        "SELECT id, email, username, password_hash, created_at FROM users WHERE email = ?",
+        "SELECT id, email, username, password_hash, created_at, avatar_stored_name FROM users WHERE email = ?",
     )
     .bind(&email)
     .fetch_optional(&state.db)
@@ -523,11 +545,13 @@ async fn logout(State(state): State<AppState>, user: AuthUser) -> StatusCode {
 }
 
 async fn me(State(state): State<AppState>, user: AuthUser) -> Result<Json<User>> {
-    let row = sqlx::query("SELECT id, email, username, created_at FROM users WHERE id = ?")
-        .bind(user.id.to_string())
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let row = sqlx::query(
+        "SELECT id, email, username, created_at, avatar_stored_name FROM users WHERE id = ?",
+    )
+    .bind(user.id.to_string())
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
     Ok(Json(row_to_user(&row)?))
 }
 
@@ -587,6 +611,7 @@ async fn create_server(
         created_at: now,
         verification_level: carbonis_protocol::VerificationLevel::None,
         verification_duration_secs: 0,
+        icon_url: None,
     };
     state
         .hub
@@ -602,7 +627,7 @@ async fn create_server(
 
 async fn list_servers(State(state): State<AppState>, user: AuthUser) -> Result<Json<Vec<Server>>> {
     let rows = sqlx::query(
-        "SELECT s.id, s.name, s.owner_id, s.created_at, s.verification_level, s.verification_duration_secs
+        "SELECT s.id, s.name, s.owner_id, s.created_at, s.verification_level, s.verification_duration_secs, s.icon_stored_name
          FROM servers s
          JOIN server_members m ON m.server_id = s.id
          WHERE m.user_id = ?
@@ -627,7 +652,7 @@ async fn server_detail(
     permissions::check(&state, user.id, Action::ViewServer, server_id, None).await?;
 
     let row = sqlx::query(
-        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
+        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs, icon_stored_name
          FROM servers WHERE id = ?",
     )
     .bind(server_id.to_string())
@@ -2572,7 +2597,7 @@ async fn join_by_invite(
     }
 
     let row = sqlx::query(
-        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
+        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs, icon_stored_name
          FROM servers WHERE id = ?",
     )
     .bind(server_id.to_string())
@@ -2622,6 +2647,7 @@ async fn join_by_invite(
         is_bot: false,
         // A member who just joined cannot be timed out yet.
         timeout_until: None,
+        avatar_url: crate::avatars::avatar_url_of(&state, user.id).await?,
     };
     let member_ids: Vec<Uuid> = members.iter().map(|m| m.user_id).collect();
     state
@@ -2676,7 +2702,7 @@ async fn existing_dm(state: &AppState, a: Uuid, b: Uuid) -> Result<Option<(Uuid,
 }
 
 /// True when both users belong to at least one common server.
-async fn share_a_server(state: &AppState, a: Uuid, b: Uuid) -> Result<bool> {
+pub(crate) async fn share_a_server(state: &AppState, a: Uuid, b: Uuid) -> Result<bool> {
     let row = sqlx::query(
         "SELECT 1 FROM server_members mine
          JOIN server_members theirs ON theirs.server_id = mine.server_id
@@ -2743,11 +2769,13 @@ async fn start_dm(
             "cannot start a DM with yourself".into(),
         ));
     }
-    let other_row = sqlx::query("SELECT id, email, username, created_at FROM users WHERE id = ?")
-        .bind(body.user_id.to_string())
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let other_row = sqlx::query(
+        "SELECT id, email, username, created_at, avatar_stored_name FROM users WHERE id = ?",
+    )
+    .bind(body.user_id.to_string())
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(AppError::NotFound)?;
     let other = row_to_user(&other_row)?;
 
     // A DM requires a shared server: that is how the two users know each
@@ -2802,7 +2830,8 @@ async fn list_conversations(
     // group yields a single row.
     let rows = sqlx::query(
         "SELECT c.id AS conversation_id, c.kind, c.name, c.created_at,
-                u.id AS user_id, u.email, u.username, u.created_at AS user_created_at
+                u.id AS user_id, u.email, u.username, u.created_at AS user_created_at,
+                u.avatar_stored_name
          FROM conversations c
          JOIN conversation_members me ON me.conversation_id = c.id AND me.user_id = ?
          LEFT JOIN conversation_members other
@@ -2823,11 +2852,16 @@ async fn list_conversations(
     for row in &rows {
         let kind: String = row.try_get("kind").map_err(AppError::Internal)?;
         let recipient = if kind == "dm" {
+            let id = uuid_of(row, "user_id")?;
+            let avatar: Option<String> = row
+                .try_get("avatar_stored_name")
+                .map_err(AppError::Internal)?;
             Some(User {
-                id: uuid_of(row, "user_id")?,
+                id,
                 email: row.try_get("email").map_err(AppError::Internal)?,
                 username: row.try_get("username").map_err(AppError::Internal)?,
                 created_at: row.try_get("user_created_at").map_err(AppError::Internal)?,
+                avatar_url: crate::avatars::avatar_url(id, avatar.as_deref()),
             })
         } else {
             None

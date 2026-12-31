@@ -444,6 +444,12 @@ pub struct App {
     /// Decoded image previews, keyed by attachment id, so an image attachment
     /// can be shown inline without re-downloading on every frame.
     attachment_images: std::collections::HashMap<Uuid, egui::ColorImage>,
+    /// Decoded profile pictures and server icons, by their URL path (ticket
+    /// #69). A changed picture has a new URL (`?v=`), so it is fetched again.
+    picture_images: std::collections::HashMap<String, egui::ColorImage>,
+    picture_textures: std::collections::HashMap<String, egui::TextureHandle>,
+    /// The picture URLs already requested, so each is downloaded once.
+    picture_requested: std::collections::HashSet<String>,
     /// Attachments whose preview has been requested, so each is fetched once.
     attachment_requested: std::collections::HashSet<Uuid>,
     /// Uploaded textures for the decoded previews, created once per image.
@@ -744,6 +750,9 @@ impl App {
             dm_input: String::new(),
             pending_attachments: Vec::new(),
             attachment_images: std::collections::HashMap::new(),
+            picture_images: std::collections::HashMap::new(),
+            picture_textures: std::collections::HashMap::new(),
+            picture_requested: std::collections::HashSet::new(),
             attachment_requested: std::collections::HashSet::new(),
             attachment_textures: std::collections::HashMap::new(),
             search_query: String::new(),
@@ -1152,6 +1161,20 @@ impl App {
             Event::AttachmentImageFailed(id) => {
                 self.attachment_requested.remove(&id);
             }
+            // A profile picture or server icon was decoded: keep it until its
+            // texture is made for drawing (ticket #69).
+            Event::PictureImage {
+                url,
+                rgba,
+                width,
+                height,
+            } => {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [width as usize, height as usize],
+                    &rgba,
+                );
+                self.picture_images.insert(url, image);
+            }
             // An attachment was saved to disk: confirm it.
             Event::AttachmentDownloaded(filename) => {
                 self.toasts.add(Toast::new(format!("Saved {filename}")));
@@ -1433,6 +1456,39 @@ impl App {
                 }
                 if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
                     self.current_server = Some(server);
+                }
+            }
+            // Someone changed or removed their profile picture: show it on
+            // their footer, member row and messages at once (ticket #69).
+            ServerEvent::UserAvatarUpdated {
+                user_id,
+                avatar_url,
+            } => {
+                if let Some(user) = self.user.as_mut().filter(|u| u.id == user_id) {
+                    user.avatar_url = avatar_url.clone();
+                }
+                for member in self.members.iter_mut().filter(|m| m.user_id == user_id) {
+                    member.avatar_url = avatar_url.clone();
+                }
+                if let Some(conversation) = self.open_conversation.as_mut() {
+                    if let Some(recipient) =
+                        conversation.recipient.as_mut().filter(|u| u.id == user_id)
+                    {
+                        recipient.avatar_url = avatar_url;
+                    }
+                }
+            }
+            // The owner changed or removed the server icon: the rail and the
+            // server card show it at once (ticket #69).
+            ServerEvent::ServerIconUpdated {
+                server_id,
+                icon_url,
+            } => {
+                if let Some(existing) = self.servers.iter_mut().find(|s| s.id == server_id) {
+                    existing.icon_url = icon_url.clone();
+                }
+                if let Some(current) = self.current_server.as_mut().filter(|s| s.id == server_id) {
+                    current.icon_url = icon_url;
                 }
             }
             ServerEvent::MemberJoined { server_id, member } => {
@@ -3509,6 +3565,82 @@ impl App {
         }
     }
 
+    /// The URL path of a user's profile picture, if they have one. Looks at the
+    /// signed-in user, the member list and the open direct message (ticket #69).
+    fn user_picture_url(&self, user_id: Uuid) -> Option<String> {
+        if let Some(user) = self.user.as_ref().filter(|u| u.id == user_id) {
+            return user.avatar_url.clone();
+        }
+        if let Some(member) = self.members.iter().find(|m| m.user_id == user_id) {
+            return member.avatar_url.clone();
+        }
+        self.open_conversation
+            .as_ref()
+            .and_then(|c| c.recipient.as_ref())
+            .filter(|u| u.id == user_id)
+            .and_then(|u| u.avatar_url.clone())
+    }
+
+    /// The texture of a profile picture or server icon, or `None` until it has
+    /// been downloaded (the initials show meanwhile). The first call for a URL
+    /// asks the background task for it; the texture is kept for later frames.
+    /// A changed picture has a new URL, so it is downloaded again (ticket #69).
+    fn picture_texture(
+        &mut self,
+        ctx: &egui::Context,
+        url: Option<&str>,
+    ) -> Option<egui::TextureHandle> {
+        let url = url?;
+        if let Some(texture) = self.picture_textures.get(url) {
+            return Some(texture.clone());
+        }
+        if let Some(image) = self.picture_images.remove(url) {
+            let texture = ctx.load_texture(
+                format!("picture-{url}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            self.picture_textures
+                .insert(url.to_string(), texture.clone());
+            return Some(texture);
+        }
+        if self.picture_requested.insert(url.to_string()) {
+            self.net.send(Command::FetchPicture {
+                url: url.to_string(),
+            });
+        }
+        None
+    }
+
+    /// The texture of a user's profile picture (ticket #69).
+    fn user_picture(&mut self, ctx: &egui::Context, user_id: Uuid) -> Option<egui::TextureHandle> {
+        let url = self.user_picture_url(user_id);
+        self.picture_texture(ctx, url.as_deref())
+    }
+
+    /// Whether the signed-in user owns the current server. Only the owner sets
+    /// the server icon (ticket #69).
+    fn is_server_owner(&self) -> bool {
+        match (self.user.as_ref(), self.current_server.as_ref()) {
+            (Some(user), Some(server)) => user.id == server.owner_id,
+            _ => false,
+        }
+    }
+
+    /// Pick a file and upload it as the signed-in user's profile picture.
+    fn choose_avatar(&mut self) {
+        if let Some(path) = pick_picture_file("Choose a profile picture") {
+            self.net.send(Command::UploadAvatar { path });
+        }
+    }
+
+    /// Pick a file and upload it as the server's icon (ticket #69).
+    fn choose_server_icon(&mut self, server_id: Uuid) {
+        if let Some(path) = pick_picture_file("Choose a server icon") {
+            self.net.send(Command::UploadServerIcon { server_id, path });
+        }
+    }
+
     /// Open the native file picker and upload the chosen file(s) to the
     /// current channel. Each upload becomes a pending attachment that rides
     /// along with the next sent message.
@@ -3878,7 +4010,8 @@ impl App {
                 let servers = self.servers.clone();
                 let current = self.current_server.as_ref().map(|s| s.id);
                 for server in &servers {
-                    if server_circle(ui, server, Some(server.id) == current) {
+                    let picture = self.picture_texture(ui.ctx(), server.icon_url.as_deref());
+                    if server_circle(ui, server, Some(server.id) == current, picture.as_ref()) {
                         self.net.send(Command::OpenServer {
                             server_id: server.id,
                         });
@@ -3923,10 +4056,18 @@ impl App {
                 // The open server: its name and connection state, in a card at
                 // the top of the sidebar.
                 if let Some(server) = self.current_server.clone() {
+                    let server_picture = self.picture_texture(ui.ctx(), server.icon_url.as_deref());
                     Card::new().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            glass::avatar(ui, &server.name, &initials(&server.name), 38.0, true);
+                            glass::avatar(
+                                ui,
+                                &server.name,
+                                &initials(&server.name),
+                                38.0,
+                                true,
+                                server_picture.as_ref(),
+                            );
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.set_width((ui.available_width() - 34.0).max(0.0));
@@ -4112,9 +4253,18 @@ impl App {
     }
 
     fn ui_user_panel(&mut self, ui: &mut Ui) {
+        let me = self.user.as_ref().map(|u| u.id);
+        let picture = me.and_then(|id| self.user_picture(ui.ctx(), id));
         ui.horizontal(|ui| {
             if let Some(user) = &self.user {
-                glass::avatar(ui, &user.username, &initials(&user.username), 34.0, true);
+                glass::avatar(
+                    ui,
+                    &user.username,
+                    &initials(&user.username),
+                    34.0,
+                    true,
+                    picture.as_ref(),
+                );
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     // Leave room for the three buttons.
@@ -4175,9 +4325,17 @@ impl App {
             // A timeout that has already ended counts as no timeout.
             let timed_out = member.timeout_until.and_then(active_timeout).is_some();
             let can_timeout = self.can_timeout(member);
+            let picture = self.user_picture(ui.ctx(), member.user_id);
             ui.horizontal_top(|ui| {
                 let own = Some(member.user_id) == me;
-                glass::avatar(ui, &member.username, &initials(&member.username), 30.0, own);
+                glass::avatar(
+                    ui,
+                    &member.username,
+                    &initials(&member.username),
+                    30.0,
+                    own,
+                    picture.as_ref(),
+                );
                 // The text leaves room for the buttons, so a long name is
                 // shortened instead of pushing them out of the panel.
                 let buttons = if own { 6.0 } else { 36.0 } + if can_timeout { 50.0 } else { 0.0 };
@@ -4642,6 +4800,7 @@ impl App {
             }
             let messages = self.dm_messages.clone();
             for message in &messages {
+                let picture = self.user_picture(ui.ctx(), message.sender_id);
                 ui.horizontal_top(|ui| {
                     let own = self.user.as_ref().map(|u| u.id) == Some(message.sender_id);
                     glass::avatar(
@@ -4650,6 +4809,7 @@ impl App {
                         &initials(&message.sender_name),
                         24.0,
                         own,
+                        picture.as_ref(),
                     );
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
@@ -5047,6 +5207,7 @@ impl App {
         // Reserved behind the row, so a hovered row can be tinted once its
         // extent is known.
         let hover_slot = ui.painter().add(egui::Shape::Noop);
+        let picture = self.user_picture(ui.ctx(), message.author_id);
         let response = ui.horizontal_top(|ui| {
             glass::avatar(
                 ui,
@@ -5054,6 +5215,7 @@ impl App {
                 &initials(&message.author_name),
                 42.0,
                 Some(message.author_id) == me,
+                picture.as_ref(),
             );
             ui.add_space(6.0);
             // The text leaves room for the buttons after it, so they line up
@@ -5811,6 +5973,13 @@ impl App {
 
         scroll_area(ui.ctx()).show(ui, |ui| {
             if can_manage {
+                // Only the owner sets the server icon (ticket #69).
+                if self.is_server_owner() {
+                    self.ui_server_icon_settings(ui, &server);
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
                 self.ui_verification_settings(ui, &server);
                 ui.add_space(16.0);
                 ui.separator();
@@ -5824,6 +5993,37 @@ impl App {
                     ui.add_space(6.0);
                 }
                 self.ui_audit_log(ui);
+            }
+        });
+    }
+
+    /// The server icon (ticket #69): the owner sets or removes it. It shows in
+    /// the server rail for every member.
+    fn ui_server_icon_settings(&mut self, ui: &mut Ui, server: &Server) {
+        ui.label(RichText::new("Server icon").heading().size(16.0));
+        ui.label(
+            RichText::new("Shown in the server rail for every member. PNG, JPEG or WebP.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let picture = self.picture_texture(ui.ctx(), server.icon_url.as_deref());
+            glass::avatar(
+                ui,
+                &server.name,
+                &initials(&server.name),
+                56.0,
+                false,
+                picture.as_ref(),
+            );
+            if ui.add(Button::tonal("Change icon")).clicked() {
+                self.choose_server_icon(server.id);
+            }
+            if server.icon_url.is_some() && ui.add(Button::text("Remove icon")).clicked() {
+                self.net.send(Command::RemoveServerIcon {
+                    server_id: server.id,
+                });
             }
         });
     }
@@ -7635,15 +7835,39 @@ fn role_is_privileged(permissions: Permissions) -> bool {
     (permissions.bits() & PRIVILEGED) != 0
 }
 
-/// A round server button with the server's initials. Returns true when clicked.
-fn server_circle(ui: &mut Ui, server: &Server, selected: bool) -> bool {
+/// The native file picker for a profile picture or server icon (ticket #69).
+/// Only PNG, JPEG and WebP files are offered; the server checks the real
+/// format of whatever is uploaded anyway.
+fn pick_picture_file(title: &str) -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Pictures", &["png", "jpg", "jpeg", "webp"])
+        .pick_file()
+}
+
+/// A round server button with the server's initials, or with its icon when it
+/// has one (ticket #69). Returns true when clicked.
+fn server_circle(
+    ui: &mut Ui,
+    server: &Server,
+    selected: bool,
+    picture: Option<&egui::TextureHandle>,
+) -> bool {
     let label = initials(&server.name);
-    let response = glass::rail(ui, |ui| {
-        ui.add(if selected {
+    let response = glass::rail(ui, |ui| match picture {
+        Some(texture) => ui.add(
+            egui::Image::new(egui::load::SizedTexture::new(
+                texture.id(),
+                Vec2::splat(46.0),
+            ))
+            .corner_radius(23.0)
+            .sense(Sense::click()),
+        ),
+        None => ui.add(if selected {
             Button::filled(label).min_width(46.0)
         } else {
             Button::tonal(label).min_width(46.0)
-        })
+        }),
     });
     glass::shine(ui, response.rect, 23.0);
 

@@ -6,6 +6,8 @@
 //!   CARBONIS_STORAGE_DIR      directory for uploaded files, default "uploads"
 //!   CARBONIS_MAX_UPLOAD_BYTES maximum size of one uploaded file in bytes,
 //!                             default 10485760 (10 MiB)
+//!   CARBONIS_MAX_AVATAR_BYTES maximum size of a profile picture or server
+//!                             icon in bytes, default 2097152 (2 MiB)
 //!   CARBONIS_VOICE_URL        voice media server URL, default ws://localhost:7880
 //!                             (what `livekit-server --dev` listens on)
 //!   LIVEKIT_API_KEY           voice media server API key, default devkey
@@ -20,7 +22,9 @@ use std::sync::Arc;
 
 use carbonis_server::{
     events, routes,
-    state::{open_db, voice_from_env, AppState, Hub, DEFAULT_MAX_UPLOAD_BYTES},
+    state::{
+        open_db, voice_from_env, AppState, Hub, DEFAULT_MAX_AVATAR_BYTES, DEFAULT_MAX_UPLOAD_BYTES,
+    },
 };
 
 #[tokio::main]
@@ -47,9 +51,15 @@ async fn main() {
         std::process::exit(1);
     });
 
+    let max_avatar_bytes = std::env::var("CARBONIS_MAX_AVATAR_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_AVATAR_BYTES);
+
     let db = open_db(&db_path).await.expect("open database");
-    let state =
+    let mut state =
         AppState::with_upload_config(db, Arc::new(Hub::default()), storage_dir, max_upload_bytes);
+    state.max_avatar_bytes = max_avatar_bytes;
 
     // Announce events to their members as they start.
     tokio::spawn(events::run(state.clone()));

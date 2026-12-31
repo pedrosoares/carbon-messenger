@@ -300,7 +300,7 @@ async fn channel_kind(
 
 /// Read a multipart field up to `max` bytes, rejecting anything larger as it
 /// streams so an oversized upload is never fully buffered.
-async fn read_limited(mut field: Field<'_>, max: u64) -> Result<Vec<u8>> {
+pub(crate) async fn read_limited(mut field: Field<'_>, max: u64) -> Result<Vec<u8>> {
     let mut data: Vec<u8> = Vec::new();
     while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
         data.extend_from_slice(&chunk);
@@ -315,7 +315,7 @@ async fn read_limited(mut field: Field<'_>, max: u64) -> Result<Vec<u8>> {
 
 /// Map a multipart parsing error onto our error type, preserving the status
 /// axum/multer chose (e.g. 413 for an over-limit body).
-fn multipart_error(e: axum::extract::multipart::MultipartError) -> AppError {
+pub(crate) fn multipart_error(e: axum::extract::multipart::MultipartError) -> AppError {
     let status = e.status();
     let text = e.body_text();
     if status == StatusCode::PAYLOAD_TOO_LARGE {
@@ -383,7 +383,7 @@ fn content_disposition(filename: &str) -> String {
 }
 
 /// Write `bytes` to `storage_dir/stored_name`, creating the directory if needed.
-fn write_storage(state: &AppState, stored_name: &str, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_storage(state: &AppState, stored_name: &str, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(&state.storage_dir)
         .map_err(|e| AppError::Internal(sqlx::Error::Io(e)))?;
     std::fs::write(state.storage_dir.join(stored_name), bytes)
@@ -391,7 +391,7 @@ fn write_storage(state: &AppState, stored_name: &str, bytes: &[u8]) -> Result<()
 }
 
 /// Read a stored file, mapping a missing file to 404.
-async fn read_storage(state: &AppState, stored_name: &str) -> Result<Vec<u8>> {
+pub(crate) async fn read_storage(state: &AppState, stored_name: &str) -> Result<Vec<u8>> {
     tokio::fs::read(state.storage_dir.join(stored_name))
         .await
         .map_err(|e| {

@@ -167,7 +167,7 @@ async fn update_verification(
 /// Load one server row and build a [`Server`].
 async fn load_server(state: &AppState, server_id: Uuid) -> Result<Server> {
     let row = sqlx::query(
-        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs
+        "SELECT id, name, owner_id, created_at, verification_level, verification_duration_secs, icon_stored_name
          FROM servers WHERE id = ?",
     )
     .bind(server_id.to_string())

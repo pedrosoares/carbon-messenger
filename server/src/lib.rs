@@ -5,6 +5,7 @@ pub mod announcements;
 pub mod audit;
 pub mod auth;
 pub mod automod;
+pub mod avatars;
 pub mod bots;
 pub mod commands;
 pub mod error;

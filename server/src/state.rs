@@ -124,6 +124,9 @@ pub struct AppState {
     /// Maximum size, in bytes, of a single uploaded file. Uploads larger than
     /// this are rejected. Configurable via `CARBONIS_MAX_UPLOAD_BYTES`.
     pub max_upload_bytes: u64,
+    /// Maximum size, in bytes, of a profile picture or server icon (ticket
+    /// #69). Configurable via `CARBONIS_MAX_AVATAR_BYTES`.
+    pub max_avatar_bytes: u64,
     /// Slash commands waiting for their bot to answer.
     pub interactions: Arc<crate::commands::Interactions>,
     /// How long a bot has to answer a slash command.
@@ -132,6 +135,9 @@ pub struct AppState {
 
 /// Default per-file upload limit: 10 MiB.
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Default profile picture / server icon limit: 2 MiB (ticket #69).
+pub const DEFAULT_MAX_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Default time a bot has to answer a slash command.
 pub const DEFAULT_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -178,6 +184,7 @@ impl AppState {
             cloudflare,
             storage_dir: std::path::PathBuf::from("uploads"),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            max_avatar_bytes: DEFAULT_MAX_AVATAR_BYTES,
             interactions: Arc::default(),
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
         }
@@ -201,6 +208,7 @@ impl AppState {
             cloudflare,
             storage_dir: storage_dir.into(),
             max_upload_bytes,
+            max_avatar_bytes: DEFAULT_MAX_AVATAR_BYTES,
             interactions: Arc::default(),
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
         }

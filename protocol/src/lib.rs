@@ -16,6 +16,10 @@ pub struct User {
     pub email: String,
     pub username: String,
     pub created_at: i64,
+    /// The profile picture, as the `GET /api/users/{id}/avatar` path with a
+    /// `?v=` version, or `None` when the user shows initials (ticket #69).
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 /// The verification level a server requires before new members may post.
@@ -49,6 +53,10 @@ pub struct Server {
     /// level. Ignored when [`verification_level`](Self::verification_level)
     /// is [`VerificationLevel::None`].
     pub verification_duration_secs: i64,
+    /// The server icon, as the `GET /api/servers/{id}/icon` path with a
+    /// `?v=` version, or `None` when the server shows initials (ticket #69).
+    #[serde(default)]
+    pub icon_url: Option<String>,
 }
 
 /// The kind of a channel. Text channels carry messages; voice channels are
@@ -536,6 +544,10 @@ pub struct Member {
     /// they are not timed out. Only present while the timeout is active.
     #[serde(default)]
     pub timeout_until: Option<i64>,
+    /// The member's profile picture path with a `?v=` version, or `None`
+    /// (ticket #69).
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
 
 /// Everything the client needs to show one server: its metadata, channels and
@@ -1373,6 +1385,18 @@ pub struct ErrorBody {
 pub enum ServerEvent {
     /// Sent right after the socket is authenticated.
     Ready,
+    /// A user changed or removed their profile picture (ticket #69). Sent to
+    /// the user and to everyone who shares a server with them.
+    UserAvatarUpdated {
+        user_id: Uuid,
+        avatar_url: Option<String>,
+    },
+    /// The owner changed or removed a server icon (ticket #69). Sent to the
+    /// server's members.
+    ServerIconUpdated {
+        server_id: Uuid,
+        icon_url: Option<String>,
+    },
     MessageCreated {
         server_id: Uuid,
         channel_id: Uuid,
