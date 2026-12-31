@@ -1,0 +1,111 @@
+# Release builds of the Carbonis desktop client.
+#
+# Runs only when a release tag (v*, e.g. v0.2.0) is pushed. Pushes to branches
+# do not start it. Each platform is its own job: a failed job marks the run as
+# failed and leaves its asset off the release, and does not affect the other
+# platform's asset. Both jobs attach their file to the GitHub release for the
+# pushed tag, creating the release first if it does not exist yet.
+#
+# Uses only the built-in GITHUB_TOKEN (contents: write). No secrets and no
+# server addresses are configured here.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux AppImage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # System packages the client's build needs on a clean Ubuntu runner:
+      # - build-essential, pkg-config: C toolchain and build-script lookups.
+      # - libasound2-dev: ALSA headers for microphone capture (cpal).
+      # - libgtk-3-dev: GTK 3 for the file picker (rfd) and the gtk crate.
+      # - libwebkit2gtk-4.1-dev: WebKitGTK for the Activities webview (wry).
+      # - libxkbcommon-dev, libwayland-dev, libx11-dev, libxcursor-dev,
+      #   libxrandr-dev, libxi-dev, libxcb1-dev: windowing for eframe/winit
+      #   on X11 and Wayland, and X11 screen capture (x11rb).
+      # - libudev-dev: device enumeration used by the input/camera crates.
+      # - libpipewire-0.3-dev, libspa-0.2-dev, libclang-dev: Wayland screen
+      #   sharing (pipewire crate, bindgen needs libclang).
+      # - libgl1-mesa-dev: OpenGL headers for the glow renderer.
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl \
+            libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libxcb1-dev libudev-dev \
+            libpipewire-0.3-dev libspa-0.2-dev libclang-dev libgl1-mesa-dev
+
+      # NO_STRIP=1: linuxdeploy's bundled strip cannot read the newer
+      # libzstd.so.1 from the runner (".relr.dyn" section) and aborts the
+      # bundle step. Skipping strip only makes the AppImage a bit larger.
+      - name: Build AppImage
+        env:
+          NO_STRIP: "1"
+        run: scripts/package-linux.sh
+
+      - name: Create release if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --verify-tag --generate-notes \
+            || gh release view "$TAG" > /dev/null
+
+      - name: Attach AppImage to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" dist/Carbonis-x86_64.AppImage --clobber
+
+  windows:
+    name: Windows MSI
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The build script needs cargo 1.95+ (rust-version in Cargo.toml);
+      # the runner's preinstalled toolchain may be older.
+      - name: Update Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      # Builds the release client (MSVC, static CRT), installs WiX v6 with
+      # the .NET SDK preinstalled on the runner, and writes
+      # target/installer/Carbonis-<version>-x64.msi. Not code signed.
+      - name: Build MSI
+        shell: pwsh
+        run: ./scripts/build-windows-installer.ps1
+
+      - name: Create release if missing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --verify-tag --generate-notes \
+            || gh release view "$TAG" > /dev/null
+
+      - name: Attach MSI to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          msi=$(ls target/installer/Carbonis-*-x64.msi)
+          echo "Uploading $msi"
+          gh release upload "$TAG" "$msi" --clobber

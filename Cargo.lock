@@ -986,6 +986,7 @@ dependencies = [
 [[package]]
 name = "carbonis-ui"
 version = "0.1.0"
+source = "git+https://github.com/pedrosoares/carbonis-ui.git#9d7c9e340d0432f0844068d80a7328f12ba4b6ab"
 dependencies = [
  "egui",
  "epaint",

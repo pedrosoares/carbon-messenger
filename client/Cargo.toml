@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 carbonis-protocol = { workspace = true }
-carbonis-ui = { path = "/home/pedrosoares/Development/carbonis/rust_ui_crate/crates/carbonis-ui" }
+carbonis-ui = { git = "https://github.com/pedrosoares/carbonis-ui.git" }
 eframe = "0.38"
 egui = "0.38"
 tokio = { workspace = true, features = ["fs"] }
