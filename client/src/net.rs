@@ -673,9 +673,9 @@ pub fn spawn(
 
     // If we have a stored token, queue a restore right away. The channel
     // buffers it until the background task starts reading.
-    if let Some(token) = initial.token.clone() {
+    if let Some(token) = initial.active_token().map(str::to_string) {
         let _ = cmd_tx.try_send(Command::Restore {
-            server_url: initial.server_url.clone(),
+            server_url: initial.active_url(),
             token,
         });
     }
@@ -713,7 +713,7 @@ async fn background(
     let http = reqwest::Client::new();
     let mut state = State {
         http,
-        base_url: initial.server_url.clone(),
+        base_url: initial.active_url(),
         token: None,
         current_server: None,
         current_channel: None,
@@ -797,6 +797,28 @@ enum WsEvent {
     Disconnected,
 }
 
+/// Point the client at `server_url`. When that is a different server, the
+/// connection to the previous one is stopped and the per-server state is
+/// cleared, so nothing from the old server leaks into the new one. Signing in
+/// to the same server again keeps the state.
+fn use_server(
+    state: &mut State,
+    server_url: &str,
+    ws_control_tx: &watch::Sender<Option<(String, String)>>,
+) {
+    if state.base_url == server_url {
+        return;
+    }
+    let _ = ws_control_tx.send(None);
+    state.base_url = server_url.to_string();
+    state.token = None;
+    state.current_server = None;
+    state.current_channel = None;
+    state.last_message_id = 0;
+    state.current_conversation = None;
+    state.last_dm_message_id = 0;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_command(
     state: &mut State,
@@ -813,7 +835,7 @@ async fn handle_command(
 
     match cmd {
         Command::Restore { server_url, token } => {
-            state.base_url = server_url.clone();
+            use_server(state, &server_url, ws_control_tx);
             match validate_token(state, &token).await {
                 Some(user) => {
                     state.token = Some(token.clone());
@@ -833,7 +855,7 @@ async fn handle_command(
             password,
             username,
         } => {
-            state.base_url = server_url;
+            use_server(state, &server_url, ws_control_tx);
             let body = RegisterRequest {
                 email,
                 password,
@@ -857,7 +879,7 @@ async fn handle_command(
             email,
             password,
         } => {
-            state.base_url = server_url;
+            use_server(state, &server_url, ws_control_tx);
             let body = LoginRequest { email, password };
             match post_json::<_, AuthResponse>(
                 &state.http,
@@ -2648,9 +2670,10 @@ async fn ws_reader(
 ) {
     let mut backoff = std::time::Duration::from_millis(500);
     loop {
-        // Wait for a (base_url, token) to connect with.
+        // Wait for a (base_url, token) to connect with. `borrow_and_update`
+        // marks the value as seen, so only a later change interrupts a link.
         let (base_url, token) = loop {
-            let current = control.borrow().clone();
+            let current = control.borrow_and_update().clone();
             if let Some(pair) = current {
                 break pair;
             }
@@ -2659,13 +2682,23 @@ async fn ws_reader(
             }
         };
 
-        let result = stream_ws(&base_url, &token, &evt_tx, &mut frame_rx).await;
+        // The link stays up until it ends or the control value changes (a
+        // switch to another server, or sign-out). A change drops the old
+        // connection at once and reconnects with the new value.
+        let result = tokio::select! {
+            result = stream_ws(&base_url, &token, &evt_tx, &mut frame_rx) => Some(result),
+            _ = control.changed() => None,
+        };
         match result {
-            WsOutcome::Clean => {
+            Some(WsOutcome::Clean) => {
                 backoff = std::time::Duration::from_millis(500);
             }
-            WsOutcome::Failed => {
+            Some(WsOutcome::Failed) => {
                 let _ = evt_tx.send(WsEvent::Disconnected);
+            }
+            None => {
+                backoff = std::time::Duration::from_millis(500);
+                continue;
             }
         }
 
