@@ -105,7 +105,7 @@ Configuration (environment variables):
 | `CARBONIS_STORAGE_DIR` | `uploads` | Directory for uploaded files |
 | `CARBONIS_MAX_UPLOAD_BYTES` | `10485760` | Upload size limit |
 | `CARBONIS_VOICE_URL` | `ws://localhost:7880` | URL clients use to reach the voice media server |
-| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | — | Voice token signing key pair |
+| `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `devkey` / `secret` | Voice token signing key pair |
 
 Example:
 
@@ -115,6 +115,22 @@ CARBONIS_LISTEN=127.0.0.1:8080 CARBONIS_DB=/var/lib/carbonis/carbonis.db \
 ```
 
 The database is created and migrated automatically on first start.
+
+Voice and video also need a LiveKit media server. Without one, chat works but
+joining a voice channel fails with "Connection refused". For local
+development, run LiveKit in dev mode:
+
+```sh
+docker run -d --name carbonis-livekit-dev --network host \
+  livekit/livekit-server:latest --dev --bind 127.0.0.1
+```
+
+Dev mode uses the key pair `devkey` / `secret`, which is also the server's
+default, so no configuration is needed. Those credentials are public: use this
+only on your own machine, and see
+[Self-hosted deployment](#self-hosted-deployment) for a real install. After a
+reboot, start it again with `docker start carbonis-livekit-dev`. Stop it before
+starting the compose stack, which uses the same ports.
 
 ### Client
 
