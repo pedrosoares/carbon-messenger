@@ -50,6 +50,8 @@ RUN mkdir -p protocol/src server/src client/src sample-bot/src \
 COPY protocol/src protocol/src
 COPY server/src server/src
 COPY server/migrations server/migrations
+# Built-in activity pages, embedded with include_str!.
+COPY server/activities server/activities
 RUN touch server/src/main.rs protocol/src/lib.rs \
     && cargo build --release --locked -p carbonis-server
 
