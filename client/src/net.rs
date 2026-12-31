@@ -95,6 +95,27 @@ pub enum Command {
     FetchAttachmentImage {
         id: Uuid,
     },
+    /// Set the signed-in user's profile picture from a file on disk (ticket
+    /// #69). The server checks the format and the size and refuses otherwise.
+    UploadAvatar {
+        path: std::path::PathBuf,
+    },
+    /// Remove the signed-in user's profile picture (ticket #69).
+    RemoveAvatar,
+    /// Set a server's icon from a file on disk. Only the owner may (ticket #69).
+    UploadServerIcon {
+        server_id: Uuid,
+        path: std::path::PathBuf,
+    },
+    /// Remove a server's icon (ticket #69).
+    RemoveServerIcon {
+        server_id: Uuid,
+    },
+    /// Download a profile picture or server icon by its URL path and decode it
+    /// to RGBA, so the UI can show it in place of the initials (ticket #69).
+    FetchPicture {
+        url: String,
+    },
     /// Download an attachment's bytes and save them to `path`, which the UI
     /// picked with a native save dialog (ticket #21).
     DownloadAttachment {
@@ -620,6 +641,14 @@ pub enum Event {
     },
     /// An attachment's preview download failed, so it can be requested again.
     AttachmentImageFailed(Uuid),
+    /// A profile picture or server icon was downloaded and decoded to RGBA
+    /// (ticket #69). `url` is the path it was fetched from.
+    PictureImage {
+        url: String,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
     /// An attachment was downloaded and saved to disk (ticket #21).
     AttachmentDownloaded(String),
     /// The Activities registered on the server (ticket #17).
@@ -1095,6 +1124,61 @@ async fn handle_command(
                     tracing::debug!("attachment preview {id} failed: {e}");
                     send(Event::AttachmentImageFailed(id));
                 }
+            }
+        }
+        Command::UploadAvatar { path } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            if let Err(e) =
+                send_picture_file(state, reqwest::Method::PUT, "/api/me/avatar", &path, &token)
+                    .await
+            {
+                send(Event::Error(e));
+            }
+        }
+        Command::RemoveAvatar => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            if let Err(e) = delete_picture(state, "/api/me/avatar", &token).await {
+                send(Event::Error(e));
+            }
+        }
+        Command::UploadServerIcon { server_id, path } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let api_path = format!("/api/servers/{server_id}/icon");
+            if let Err(e) =
+                send_picture_file(state, reqwest::Method::PUT, &api_path, &path, &token).await
+            {
+                send(Event::Error(e));
+            }
+        }
+        Command::RemoveServerIcon { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let api_path = format!("/api/servers/{server_id}/icon");
+            if let Err(e) = delete_picture(state, &api_path, &token).await {
+                send(Event::Error(e));
+            }
+        }
+        Command::FetchPicture { url } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            match fetch_decoded_image(state, &url, &token).await {
+                Ok(Some((rgba, width, height))) => send(Event::PictureImage {
+                    url,
+                    rgba,
+                    width,
+                    height,
+                }),
+                // Not a picture we can show: the initials stay.
+                Ok(None) => {}
+                Err(e) => tracing::debug!("picture {url} failed: {e}"),
             }
         }
         Command::DownloadAttachment { id, filename, path } => {
@@ -2979,10 +3063,18 @@ async fn fetch_attachment_image(
     id: Uuid,
     token: &str,
 ) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
-    let url = format!(
-        "{}/api/attachments/{id}",
-        state.base_url.trim_end_matches('/')
-    );
+    fetch_decoded_image(state, &format!("/api/attachments/{id}"), token).await
+}
+
+/// Download the image at `path` on the server (an API path such as
+/// `/api/attachments/{id}` or a profile picture) and decode it to RGBA. The
+/// same loader serves attachment previews and profile pictures (ticket #69).
+async fn fetch_decoded_image(
+    state: &State,
+    path: &str,
+    token: &str,
+) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
+    let url = format!("{}{path}", state.base_url.trim_end_matches('/'));
     let resp = state
         .http
         .get(&url)
@@ -3007,6 +3099,59 @@ async fn fetch_attachment_image(
     };
     let (width, height) = rgba.dimensions();
     Ok(Some((rgba.into_raw(), width, height)))
+}
+
+/// Send a profile picture or server icon (ticket #69) as multipart/form-data to
+/// `api_path`, with `method` (PUT sets it). The server checks the format and
+/// the size; its refusal message is returned as the error.
+async fn send_picture_file(
+    state: &State,
+    method: reqwest::Method,
+    api_path: &str,
+    file: &std::path::Path,
+    token: &str,
+) -> Result<(), String> {
+    let bytes = tokio::fs::read(file)
+        .await
+        .map_err(|e| format!("could not read file: {e}"))?;
+    let filename = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "picture".to_string());
+    let part = reqwest::multipart::Part::bytes(bytes)
+        .file_name(filename)
+        .mime_str(guess_content_type(file))
+        .map_err(|e| e.to_string())?;
+    let form = reqwest::multipart::Form::new().part("file", part);
+    let url = format!("{}{api_path}", state.base_url.trim_end_matches('/'));
+    let resp = state
+        .http
+        .request(method, &url)
+        .bearer_auth(token)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    Ok(())
+}
+
+/// Remove a profile picture or server icon (ticket #69).
+async fn delete_picture(state: &State, api_path: &str, token: &str) -> Result<(), String> {
+    let url = format!("{}{api_path}", state.base_url.trim_end_matches('/'));
+    let resp = state
+        .http
+        .delete(&url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(net_err)?;
+    if !resp.status().is_success() {
+        return Err(api_error(resp).await);
+    }
+    Ok(())
 }
 
 /// Download an attachment's bytes and write them to `path`. Returns the server

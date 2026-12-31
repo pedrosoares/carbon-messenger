@@ -387,10 +387,28 @@ pub fn shine(ui: &Ui, rect: Rect, radius: f32) {
     );
 }
 
-/// A round glossy avatar with initials. The signed-in user's is in the brand
-/// colour.
-pub fn avatar(ui: &mut Ui, name: &str, initials: &str, size: f32, own: bool) {
+/// A round glossy avatar with initials, or with the user's or server's picture
+/// when there is one (ticket #69). The signed-in user's is in the brand colour.
+pub fn avatar(
+    ui: &mut Ui,
+    name: &str,
+    initials: &str,
+    size: f32,
+    own: bool,
+    picture: Option<&egui::TextureHandle>,
+) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if let Some(texture) = picture {
+        egui::Image::new(egui::load::SizedTexture::new(
+            texture.id(),
+            Vec2::splat(size),
+        ))
+        .corner_radius(0.5 * size)
+        .paint_at(ui, rect);
+        ui.painter()
+            .circle_stroke(rect.center(), 0.5 * size - 0.5, Stroke::new(1.0, EDGE));
+        return;
+    }
     let fill = if own { BRAND } else { avatar_color(name) };
     let painter = ui.painter();
     painter.circle_filled(rect.center(), 0.5 * size, fill);
@@ -414,11 +432,13 @@ pub fn avatar(ui: &mut Ui, name: &str, initials: &str, size: f32, own: bool) {
 /// One person under a voice channel: avatar, name and what they are doing. The
 /// avatar gets a `ring` while they speak. `marks` are the icons at the right
 /// edge, each with whether it is shown and what it means.
+#[allow(clippy::too_many_arguments)]
 pub fn voice_member(
     ui: &mut Ui,
     name: &str,
     initials: &str,
     own: bool,
+    picture: Option<&egui::TextureHandle>,
     ring: Option<Color32>,
     marks: &[(bool, Icon, &str)],
     live: bool,
@@ -452,7 +472,7 @@ pub fn voice_member(
         Vec2::splat(22.0),
     );
     ui.scope_builder(UiBuilder::new().max_rect(avatar_rect), |ui| {
-        avatar(ui, name, initials, 22.0, own);
+        avatar(ui, name, initials, 22.0, own, picture);
     });
     if let Some(color) = ring {
         ui.painter()

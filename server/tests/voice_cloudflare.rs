@@ -212,6 +212,7 @@ async fn start(db_path: &str, api_url: &str, app_secret: &str) -> TestServer {
         )))),
         storage_dir: storage.path().to_path_buf(),
         max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+        max_avatar_bytes: carbonis_server::state::DEFAULT_MAX_AVATAR_BYTES,
         interactions: Arc::default(),
         command_timeout: DEFAULT_COMMAND_TIMEOUT,
     };

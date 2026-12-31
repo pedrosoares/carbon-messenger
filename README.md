@@ -107,6 +107,7 @@ Configuration (environment variables):
 | `CARBONIS_DB`     | `carbonis.db`   | Path to the SQLite database file |
 | `CARBONIS_STORAGE_DIR` | `uploads` | Directory for uploaded files |
 | `CARBONIS_MAX_UPLOAD_BYTES` | `10485760` | Upload size limit |
+| `CARBONIS_MAX_AVATAR_BYTES` | `2097152` | Size limit for profile pictures and server icons (PNG, JPEG or WebP) |
 | `CARBONIS_VOICE_URL` | `ws://localhost:7880` | URL clients use to reach the voice media server |
 | `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET` | `devkey` / `secret` | Voice token signing key pair |
 

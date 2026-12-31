@@ -221,6 +221,7 @@ async fn add_bot_to_server(
         is_bot: true,
         // A bot that just joined cannot be timed out yet.
         timeout_until: None,
+        avatar_url: crate::avatars::avatar_url_of(&state, bot_id).await?,
     };
 
     // Tell the server a bot arrived, so member lists update live.

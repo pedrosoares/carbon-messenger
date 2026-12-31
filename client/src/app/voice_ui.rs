@@ -118,11 +118,16 @@ impl App {
                     row.name = self.member_name(id);
                 }
             }
+            let picture = match Uuid::parse_str(&row.identity) {
+                Ok(id) => self.user_picture(ui.ctx(), id),
+                Err(_) => None,
+            };
             let response = glass::voice_member(
                 ui,
                 &row.name,
                 &initials(&row.name),
                 row.is_self,
+                picture.as_ref(),
                 row.speaking.then_some(LIVE_GREEN),
                 &[
                     (row.camera, icons::VIDEOCAM, "camera on"),
@@ -385,15 +390,35 @@ impl App {
             ui.label(RichText::new("My Account").heading().size(16.0));
             ui.add_space(6.0);
             if let Some(user) = self.user.clone() {
+                let picture = self.user_picture(ui.ctx(), user.id);
                 Card::new().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        glass::avatar(ui, &user.username, &initials(&user.username), 44.0, true);
+                        glass::avatar(
+                            ui,
+                            &user.username,
+                            &initials(&user.username),
+                            44.0,
+                            true,
+                            picture.as_ref(),
+                        );
                         ui.label(glass::name(&user.username, 16.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(Button::tonal("Sign out").destructive()).clicked() {
                                 self.net.send(Command::Logout);
                             }
                         });
+                    });
+                    // The profile picture (ticket #69): replaces the initials
+                    // for everyone who can see the account.
+                    ui.horizontal(|ui| {
+                        if ui.add(Button::tonal("Change picture")).clicked() {
+                            self.choose_avatar();
+                        }
+                        if user.avatar_url.is_some()
+                            && ui.add(Button::text("Remove picture")).clicked()
+                        {
+                            self.net.send(Command::RemoveAvatar);
+                        }
                     });
                 });
             }
