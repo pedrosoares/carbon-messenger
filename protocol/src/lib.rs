@@ -1080,6 +1080,28 @@ pub struct SetChannelOverridesRequest {
     pub overrides: Vec<ChannelOverride>,
 }
 
+/// One person connected to a voice or stage channel, as shown in the channel
+/// list to everyone who can see the channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceMember {
+    pub user_id: Uuid,
+    pub username: String,
+    /// Their microphone is muted.
+    pub muted: bool,
+    /// Their webcam is on.
+    pub camera: bool,
+    /// They are sharing a screen or a game.
+    pub streaming: bool,
+}
+
+/// Who is connected to one voice or stage channel. Channels with nobody in
+/// them are left out of the server's answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceChannelMembers {
+    pub channel_id: Uuid,
+    pub members: Vec<VoiceMember>,
+}
+
 /// What a client needs to connect to a voice channel's media server.
 ///
 /// The server checks join permission before handing out the token, so a client

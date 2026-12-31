@@ -18,7 +18,8 @@ use carbonis_protocol::{
     SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, SlashCommand,
     StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse,
     TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, VoiceTokenResponse, WelcomeScreen,
+    UpdateWelcomeRequest, User, VerificationLevel, VoiceChannelMembers, VoiceTokenResponse,
+    WelcomeScreen,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
@@ -376,6 +377,10 @@ pub enum Command {
         channel_id: Uuid,
     },
     /// Load the live state of a stage channel (ticket #11).
+    /// Who is connected to the server's voice channels.
+    LoadVoiceMembers {
+        server_id: Uuid,
+    },
     LoadStage {
         server_id: Uuid,
         channel_id: Uuid,
@@ -578,6 +583,11 @@ pub enum Event {
         can_stream: bool,
         /// The media backend the server chose for this join (ticket #10).
         media: crate::voice_cloudflare::VoiceMedia,
+    },
+    /// Who is connected to the server's voice channels.
+    VoiceMembers {
+        server_id: Uuid,
+        channels: Vec<VoiceChannelMembers>,
     },
     /// The live state of a stage channel (ticket #11): speakers, raised
     /// hands and topic. Sent after loading and after every change.
@@ -2239,6 +2249,31 @@ async fn handle_command(
                 }
                 Err(e) => send(Event::Error(e)),
             }
+        }
+        Command::LoadVoiceMembers { server_id } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            // On its own task: this repeats every few seconds, and a slow media
+            // server must not hold up the user's other requests.
+            let (http, base_url) = (state.http.clone(), state.base_url.clone());
+            let (evt_tx, ctx) = (evt_tx.clone(), ctx.clone());
+            tokio::spawn(async move {
+                let path = format!("/api/servers/{server_id}/voice-members");
+                // No error is shown: joining reports a media server that is
+                // down, and an older server does not have this list.
+                let channels = get_json(&http, &base_url, &path, Some(&token))
+                    .await
+                    .unwrap_or_else(|err| {
+                        tracing::debug!(%err, "loading the voice members failed");
+                        Vec::new()
+                    });
+                let _ = evt_tx.send(Event::VoiceMembers {
+                    server_id,
+                    channels,
+                });
+                ctx.request_repaint();
+            });
         }
         Command::LoadStage {
             server_id,

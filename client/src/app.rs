@@ -13,7 +13,7 @@ use carbonis_protocol::{
     OnboardingQuestion, OnboardingStatus, OverrideState, Permissions, PostSort, ReplyReference,
     Role, RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
     ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
-    VerificationLevel, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
+    VerificationLevel, VoiceMember, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
     INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::theme::Colors;
@@ -24,9 +24,12 @@ use carbonis_ui::{
 use egui::{Align, Align2, Color32, FontId, Layout, RichText, Sense, Ui, Vec2};
 use uuid::Uuid;
 
+mod voice_ui;
+
 use crate::activity_window::{ActivityWindow, ActivityWindowEvent, WindowCommand};
 use crate::config::Session;
 use crate::glass;
+use crate::icons;
 use crate::net::{self, Command, Event, NetHandle};
 use crate::ptt::{self, PttHotkeys};
 use crate::screen;
@@ -124,6 +127,8 @@ enum MainView {
     /// The Activities (embedded games and apps) that can be run in the
     /// current channel, and those already running in it (ticket #17).
     Activities,
+    /// The user's own settings: account and voice.
+    UserSettings,
 }
 
 /// The role being edited in the role-management screen.
@@ -630,8 +635,12 @@ pub struct App {
     /// One texture per participant with a live camera, with the frame number
     /// it shows (ticket #9). Entries go when the participant's video does.
     voice_textures: HashMap<String, (u64, egui::TextureHandle)>,
-    /// The voice settings dialog is open.
-    voice_settings_open: bool,
+    /// Who is in each voice channel of the open server, as last reported by it.
+    voice_members: HashMap<Uuid, Vec<VoiceMember>>,
+    /// When that was last asked, and for which server and call.
+    voice_members_asked: Option<((Uuid, Option<Uuid>), std::time::Instant)>,
+    /// "channel / server" of the call, kept because another server may be open.
+    voice_place: Option<String>,
     /// The "Stream a game" dialog, while it is open (ticket #29).
     stream_dialog: Option<StreamDialog>,
     /// The picture of the stream being watched, with the frame number it shows.
@@ -682,6 +691,7 @@ impl App {
             Err(e) => ptt_error = Some(e),
         }
 
+        icons::install(&cc.egui_ctx);
         let voice = VoiceManager::spawn(&handle, cc.egui_ctx.clone(), ptt.clone());
         // Show the persisted noise suppression choice before the first join.
         voice.init_noise_suppression(session.noise_suppression);
@@ -811,7 +821,9 @@ impl App {
             ptt,
             ptt_hotkeys,
             ptt_error,
-            voice_settings_open: false,
+            voice_members: HashMap::new(),
+            voice_members_asked: None,
+            voice_place: None,
             stream_dialog: None,
             watch_texture: None,
             ptt_capturing: false,
@@ -1099,6 +1111,17 @@ impl App {
             // connected to this stage, rejoin so the media server enforces the
             // new publish permission (an audience member must not publish).
             Event::Stage(stage) => self.apply_stage(stage),
+            Event::VoiceMembers {
+                server_id,
+                channels,
+            } => {
+                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
+                    self.voice_members = channels
+                        .into_iter()
+                        .map(|c| (c.channel_id, c.members))
+                        .collect();
+                }
+            }
             // A file upload finished: show it as a pending attachment in the
             // composer, and fetch a preview if it is an image. The upload may
             // have finished after the user switched channels; a file picked in
@@ -2261,6 +2284,7 @@ impl App {
     /// token (NFR-2), so a member without Connect is refused here.
     fn join_voice(&mut self, channel: &Channel) {
         if let Some(server) = &self.current_server {
+            self.voice_place = Some(format!("{} / {}", channel.name, server.name));
             self.net.send(Command::VoiceToken {
                 server_id: server.id,
                 channel_id: channel.id,
@@ -2292,49 +2316,6 @@ impl App {
             {
                 self.join_voice(&channel);
             }
-        }
-    }
-
-    /// The screen share controls in the voice panel and the list of shares in
-    /// the channel (ticket #28). Sharing is offered only when the server said
-    /// the user may stream here.
-    fn ui_screen_share_controls(&mut self, ui: &mut Ui, state: &VoiceState) {
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if state.sharing {
-                if ui
-                    .add(Button::tonal("Stop sharing"))
-                    .on_hover_text("End your screen share for everyone")
-                    .clicked()
-                {
-                    self.voice.stop_share();
-                }
-            } else if state.can_stream
-                && ui
-                    .add(Button::tonal("Share screen"))
-                    .on_hover_text("Show a screen or window to the channel")
-                    .clicked()
-            {
-                self.screen_picker = Some(screen::list_targets());
-            }
-        });
-        if state.sharing {
-            ui.label(RichText::new("You are sharing your screen").small().weak());
-        }
-        for share in state.screen_shares.iter().filter(|s| !s.is_self) {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} is sharing", share.sharer)).small());
-                if self.watching.contains(&share.identity) {
-                    if ui.add(Button::tonal("Stop watching")).clicked() {
-                        self.watching.remove(&share.identity);
-                    }
-                } else if ui.add(Button::tonal("Watch")).clicked() {
-                    self.watching.insert(share.identity.clone());
-                }
-            });
-        }
-        if let Some(err) = &state.error {
-            ui.label(RichText::new(err).small().color(GLASS_COLORS.error));
         }
     }
 
@@ -2488,214 +2469,6 @@ impl App {
         }
         for identity in stop_watching {
             self.watching.remove(&identity);
-        }
-    }
-
-    /// The panel shown under the voice channel list while connected: who is
-    /// in the channel, who is speaking, and the mute/deafen/disconnect
-    /// controls.
-    fn ui_voice_panel(&mut self, ui: &mut Ui) {
-        let state = self.voice.state();
-        let Some(channel_id) = state.channel_id else {
-            // Not connected: say why a join is refused, then surface the last
-            // join error, if any.
-            self.ui_voice_timeout_notice(ui);
-            if let Some(err) = state.error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).small().color(GLASS_COLORS.error));
-            }
-            // The setting can be changed before joining as well; it is kept.
-            self.ui_noise_suppression(ui, state.noise_suppression);
-            return;
-        };
-        let channel_name = self
-            .channels
-            .iter()
-            .find(|c| c.id == channel_id)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "Voice".to_string());
-
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("Voice: {channel_name}"))
-                    .small()
-                    .strong(),
-            );
-            let status = match state.status {
-                VoiceStatus::Connecting => "connecting…",
-                VoiceStatus::Connected => "connected",
-                VoiceStatus::Disconnected => "",
-            };
-            ui.label(RichText::new(status).small().weak());
-        });
-        self.ui_voice_timeout_notice(ui);
-
-        // Participants: the local user first, then everyone else. Speaking
-        // participants are highlighted in the brand colour.
-        for p in &state.participants {
-            let name = if p.is_self {
-                format!("{} (you)", p.name)
-            } else {
-                p.name.clone()
-            };
-            let mut text = RichText::new(name).small();
-            if p.speaking {
-                text = text.color(BRAND).strong();
-            }
-            ui.horizontal(|ui| {
-                ui.label(text);
-                if p.muted {
-                    ui.label(RichText::new("(muted)").small().weak());
-                }
-                if p.streaming {
-                    ui.label(RichText::new("(streaming)").small().weak());
-                }
-            });
-            // Per-user receive volume: how loudly *this* listener hears that
-            // participant. Only for other people; your own voice is not
-            // attenuated for yourself.
-            if !p.is_self {
-                let mut volume = p.volume;
-                let resp = ui.add(
-                    Slider::new(&mut volume, VOLUME_MIN..=VOLUME_MAX, "Volume")
-                        .step(0.05)
-                        .format(|v| format!("{}%", (v * 100.0).round() as i32)),
-                );
-                if resp.changed() {
-                    self.voice.set_volume(p.identity.clone(), volume);
-                }
-            }
-            // Viewers pick whose stream to watch; one at a time (ticket #29).
-            if p.streaming && !p.is_self {
-                let watching_this = state.watching.as_deref() == Some(p.identity.as_str());
-                if watching_this {
-                    if ui.add(Button::tonal("Stop watching")).clicked() {
-                        self.voice.stop_watching();
-                    }
-                } else if ui.add(Button::tonal("Watch stream")).clicked() {
-                    self.voice.watch(p.identity.clone());
-                }
-            }
-        }
-
-        // The stream being watched, shown under the participants (ticket #29).
-        if state.watching.is_some() {
-            self.ui_watched_stream(ui);
-        } else {
-            self.watch_texture = None;
-        }
-
-        // Webcam video (ticket #9): everyone else's cameras, in a grid.
-        self.ui_video_grid(ui, &state.videos);
-
-        // The controls wrap so they never overflow the narrow sidebar: Mute
-        // and Deafen share a row when they fit, Disconnect gets its own row.
-        ui.add_space(4.0);
-        // A listen-only member (no Speak, or a stage audience member) has no
-        // microphone to mute, so Mute is not offered (ticket #54).
-        if state.listen_only {
-            ui.label(
-                RichText::new("Listen only: you can hear others but not speak.")
-                    .small()
-                    .weak(),
-            );
-        }
-        ui.horizontal_wrapped(|ui| {
-            if !state.listen_only {
-                let mute_label = if state.muted { "Unmute" } else { "Mute" };
-                if ui
-                    .add(Button::tonal(mute_label))
-                    .on_hover_text("Stop others hearing you")
-                    .clicked()
-                {
-                    self.voice.set_muted(!state.muted);
-                }
-            }
-            let deafen_label = if state.deafened { "Undeafen" } else { "Deafen" };
-            if ui
-                .add(Button::tonal(deafen_label))
-                .on_hover_text("Stop hearing others")
-                .clicked()
-            {
-                self.voice.set_deafened(!state.deafened);
-            }
-            // Noise suppression is applied to the user's microphone before it
-            // is sent, so listeners hear the difference right away. The choice
-            // is kept between restarts.
-            let enabled = state.noise_suppression;
-            self.ui_noise_suppression(ui, enabled);
-        });
-        // Camera (ticket #9). Without the Video permission the button is
-        // disabled: the server would refuse the publish anyway.
-        ui.horizontal_wrapped(|ui| {
-            let camera_label = if state.camera_on {
-                "Camera off"
-            } else {
-                "Camera on"
-            };
-            let hover = if state.can_publish_video {
-                "Show your webcam to the call"
-            } else {
-                "Your role does not allow sharing video in this channel"
-            };
-            let button = ui
-                .add_enabled(state.can_publish_video, Button::tonal(camera_label))
-                .on_hover_text(hover);
-            if button.clicked() {
-                self.voice.set_camera(!state.camera_on);
-            }
-        });
-        if let Some(err) = &state.camera_error {
-            ui.label(RichText::new(err).small().color(GLASS_COLORS.error));
-        }
-        if ui.add(Button::tonal("Disconnect")).clicked() {
-            self.voice.leave();
-        }
-        self.ui_screen_share_controls(ui, &state);
-
-        // Game streaming (ticket #29): share a running game's window into the
-        // call. Only members the server let stream see the control.
-        if state.can_stream {
-            ui.add_space(4.0);
-            match &state.streaming {
-                Some(info) => {
-                    ui.label(
-                        RichText::new(format!("Streaming {} at {} fps", info.title, info.fps))
-                            .small(),
-                    );
-                    ui.label(RichText::new(stream::SHARE_AUDIO_NOTE).small().weak());
-                    if ui.add(Button::tonal("Stop streaming")).clicked() {
-                        self.voice.stop_stream();
-                    }
-                }
-                None => {
-                    if ui.add(Button::tonal("Stream a game")).clicked() {
-                        self.open_stream_dialog();
-                    }
-                }
-            }
-        }
-        if let Some(err) = &state.stream_error {
-            ui.label(RichText::new(err).small().color(GLASS_COLORS.error));
-        }
-
-        // Push-to-talk hint (ticket #26): tell the user the key is live while
-        // the mode is on, so they know the microphone is gated by the key.
-        if self.ptt.state().enabled {
-            let key_label = if self.session.voice_ptt_key.is_empty() {
-                "no key bound".to_string()
-            } else {
-                ptt::format_hotkey(&self.session.voice_ptt_key)
-            };
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!("Push-to-talk: hold {key_label} to talk"))
-                    .small()
-                    .weak(),
-            );
         }
     }
 
@@ -2872,125 +2645,6 @@ impl App {
                     self.ptt.set_pressed(*pressed);
                 }
             }
-        }
-    }
-
-    /// The voice settings dialog (ticket #26): push-to-talk mode and its key.
-    fn ui_voice_settings(&mut self, ui: &mut Ui) {
-        let mut open = self.voice_settings_open;
-        let mut set_enabled = None;
-        let mut start_capture = false;
-        let mut clear_key = false;
-        let answer = Dialog::new(&mut open, "Voice settings")
-            .action("Done", ())
-            .show_with(ui, |ui| {
-                ui.add_space(4.0);
-
-                // Push-to-talk mode toggle.
-                let mut enabled = self.session.voice_ptt_enabled;
-                if ui
-                    .add(Checkbox::new(
-                        &mut enabled,
-                        "Push-to-talk (send my microphone only while the key is held)",
-                    ))
-                    .changed()
-                {
-                    set_enabled = Some(enabled);
-                }
-
-                ui.add_space(8.0);
-
-                // The bound key.
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Push-to-talk key:").strong());
-                    let key_label = if self.session.voice_ptt_key.is_empty() {
-                        "Not set".to_string()
-                    } else {
-                        ptt::format_hotkey(&self.session.voice_ptt_key)
-                    };
-                    ui.label(RichText::new(key_label).monospace());
-                    let capture_label = if self.ptt_capturing {
-                        "Press a key… (Esc cancels)"
-                    } else {
-                        "Change key"
-                    };
-                    if ui.add(Button::tonal(capture_label)).clicked() {
-                        start_capture = true;
-                    }
-                    if !self.session.voice_ptt_key.is_empty()
-                        && ui
-                            .add(Button::text("Clear"))
-                            .on_hover_text("Remove the push-to-talk key")
-                            .clicked()
-                    {
-                        clear_key = true;
-                    }
-                });
-
-                // Platform note: global hotkeys may not be available under
-                // some Wayland compositors. Say so where that is the case.
-                if self.ptt_hotkeys.is_none() {
-                    ui.add_space(8.0);
-                    let note = if ptt::is_wayland() {
-                        "This session runs under Wayland, which does not allow global hotkeys. \
-                         Push-to-talk only works while the Carbonis window is focused."
-                    } else {
-                        "The system does not allow global hotkeys here, so push-to-talk only \
-                         works while the Carbonis window is focused."
-                    };
-                    ui.colored_label(Color32::from_rgb(0xF2, 0xB8, 0xB5), note);
-                } else if let Some(err) = &self.ptt_error {
-                    ui.add_space(8.0);
-                    ui.colored_label(Color32::from_rgb(0xF2, 0xB8, 0xB5), err);
-                }
-            });
-        if answer.is_some() || !open {
-            self.voice_settings_open = false;
-            self.ptt_capturing = false;
-        }
-
-        if let Some(enabled) = set_enabled {
-            self.session.voice_ptt_enabled = enabled;
-            self.session.save();
-            self.ptt.set_enabled(enabled);
-            // With no key bound, turning the mode on would mute the
-            // microphone forever; say so.
-            if enabled && self.session.voice_ptt_key.is_empty() {
-                self.toasts.add(Toast::new(
-                    "Set a push-to-talk key below, or your microphone stays muted.",
-                ));
-            }
-        }
-        if start_capture {
-            self.ptt_capturing = true;
-        }
-        if clear_key {
-            self.session.voice_ptt_key.clear();
-            self.session.save();
-            if let Some(hotkeys) = self.ptt_hotkeys.as_mut() {
-                hotkeys.clear();
-            }
-        }
-    }
-
-    /// The noise suppression toggle. It is applied to the user's microphone
-    /// before the audio is sent, so listeners hear the difference immediately,
-    /// and the choice is kept between restarts.
-    fn ui_noise_suppression(&mut self, ui: &mut Ui, enabled: bool) {
-        let label = if enabled {
-            "Noise suppression: on"
-        } else {
-            "Noise suppression: off"
-        };
-        if ui
-            .add(Button::tonal(label))
-            .on_hover_text("Reduce background noise on your microphone")
-            .clicked()
-        {
-            let next = !enabled;
-            self.voice.set_noise_suppression(next);
-            self.session.noise_suppression = next;
-            self.session.save();
         }
     }
 
@@ -3239,6 +2893,8 @@ impl App {
         self.replying_to = None;
         self.message_rects.clear();
         self.view = MainView::Chat;
+        self.voice_members.clear();
+        self.voice_members_asked = None;
         self.role_editor = None;
         self.confirm_delete_role = None;
         self.events.clear();
@@ -3471,6 +3127,7 @@ impl App {
 
     /// Open the role-management screen.
     fn open_roles(&mut self) {
+        self.open_conversation = None;
         self.view = MainView::Roles;
         self.role_editor = None;
         if let Some(server) = &self.current_server {
@@ -3535,6 +3192,7 @@ impl App {
     /// Open the server-settings screen, seeded with the server's current
     /// verification level.
     fn open_settings(&mut self) {
+        self.open_conversation = None;
         self.view = MainView::Settings;
         self.welcome_editor = None;
         if let Some(server) = &self.current_server {
@@ -3567,6 +3225,7 @@ impl App {
 
     /// Open the scheduled-events screen.
     fn open_events(&mut self) {
+        self.open_conversation = None;
         self.view = MainView::Events;
         self.event_editor = None;
         self.confirm_delete_event = None;
@@ -3579,6 +3238,7 @@ impl App {
 
     /// Open the onboarding screen.
     fn open_onboarding(&mut self) {
+        self.open_conversation = None;
         self.view = MainView::Onboarding;
         self.onboarding_editor = None;
         self.confirm_delete_question = None;
@@ -3591,12 +3251,14 @@ impl App {
 
     /// Open the message-search screen.
     fn open_search(&mut self) {
+        self.open_conversation = None;
         self.view = MainView::Search;
     }
 
     /// Open the Activities screen for the current channel (ticket #17). It
     /// shows the catalogue of Activities and those already running here.
     fn open_activities(&mut self) {
+        self.open_conversation = None;
         self.view = MainView::Activities;
         // Refresh the catalogue and the running list for this channel.
         self.net.send(Command::ListActivities);
@@ -4058,6 +3720,9 @@ impl App {
 
 impl App {
     fn ui_main(&mut self, ui: &mut egui::Ui) {
+        self.refresh_voice_members(ui.ctx());
+        // Leaving the settings page also stops waiting for a push-to-talk key.
+        self.ptt_capturing &= self.view == MainView::UserSettings;
         glass::paint_backdrop(ui);
         // Panels are added outermost-first; the central panel goes last.
         // Server rail (leftmost)
@@ -4097,8 +3762,11 @@ impl App {
             .frame(glass::panel_frame())
             .show(ui, |ui| {
                 glass::paint_panel(ui);
-                // An open conversation replaces the channel view (ticket #47).
-                if self.open_conversation.is_some() {
+                // The user's settings cover everything; an open conversation
+                // replaces the channel view (ticket #47).
+                if self.view == MainView::UserSettings {
+                    self.ui_user_settings(ui);
+                } else if self.open_conversation.is_some() {
                     self.ui_conversation(ui);
                 } else {
                     match self.view {
@@ -4110,6 +3778,7 @@ impl App {
                         MainView::Settings => self.ui_server_settings(ui),
                         MainView::ChannelOverrides => self.ui_channel_overrides(ui),
                         MainView::Activities => self.ui_activities(ui),
+                        MainView::UserSettings => {}
                     }
                 }
                 self.ui_dialogs(ui);
@@ -4164,9 +3833,20 @@ impl App {
                 ui.separator();
                 self.ui_user_panel(ui);
             });
+        // Above it, the call. As high as its contents.
+        if self.has_voice_panel() {
+            egui::Panel::bottom("voice_panel")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui.separator();
+                    glass::mini(ui, |ui| self.ui_voice_panel(ui));
+                    ui.add_space(4.0);
+                });
+        }
 
-        // The rest scrolls: with a voice panel open, the channels and buttons
-        // can be taller than the window.
+        // The rest scrolls: the channels can be taller than the window.
         scroll_area(ui.ctx())
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -4174,14 +3854,17 @@ impl App {
 
                 // The open server: its name and connection state, in a card at
                 // the top of the sidebar.
-                if let Some(server) = &self.current_server {
+                if let Some(server) = self.current_server.clone() {
                     Card::new().show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             glass::avatar(ui, &server.name, &initials(&server.name), 38.0, true);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.label(glass::name(&server.name, 16.0));
+                                ui.set_width((ui.available_width() - 34.0).max(0.0));
+                                ui.add(
+                                    egui::Label::new(glass::name(&server.name, 16.0)).truncate(),
+                                );
                                 ui.label(
                                     RichText::new(if self.ws_connected {
                                         "connected"
@@ -4198,9 +3881,35 @@ impl App {
                                     ),
                                 );
                             });
+                            let gear = glass::Tool::new(icon::SETTINGS, "Server settings");
+                            if ui.add(gear).clicked() {
+                                self.open_server_settings();
+                            }
                         });
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(4.0);
+
+                    // What applies to the whole server. Every member may search
+                    // and see the events; the screens gate the rest.
+                    if nav_row(ui, icons::EVENT, "Events", self.view == MainView::Events) {
+                        self.open_events();
+                    }
+                    if nav_row(ui, icon::SEARCH, "Search", self.view == MainView::Search) {
+                        self.open_search();
+                    }
+                    // Activities run in a channel; the server checks that the
+                    // caller may view it (NFR-2).
+                    if self.current_channel.is_some()
+                        && nav_row(
+                            ui,
+                            icons::ACTIVITY,
+                            "Activities",
+                            self.view == MainView::Activities,
+                        )
+                    {
+                        self.open_activities();
+                    }
+                    ui.separator();
                 }
 
                 // Direct messages (ticket #48). Shown whatever server is open,
@@ -4215,6 +3924,7 @@ impl App {
                         (None, None) => "Group".to_string(),
                     };
                     if dm_row(ui, &title, Some(conversation.id) == open_id) {
+                        self.view = MainView::Chat;
                         self.open_conversation = Some(conversation.clone());
                         self.dm_messages.clear();
                         self.dm_input = String::new();
@@ -4258,8 +3968,8 @@ impl App {
                     ui.label(RichText::new("No channels yet.").small().weak());
                 }
 
-                // Voice channels: one click joins, and the panel below shows who
-                // is connected and speaking.
+                // Voice channels: one click joins. Who is in each is listed
+                // under it, whether we joined or not.
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     sidebar_header(ui, "VOICE CHANNELS");
@@ -4284,13 +3994,11 @@ impl App {
                             self.join_voice(channel);
                         }
                     }
+                    self.ui_voice_members(ui, channel.id);
                 }
                 if voice_channels.is_empty() && self.current_server.is_some() {
                     ui.label(RichText::new("No voice channels yet.").small().weak());
                 }
-
-                // The connected voice channel: participants, mute and deafen.
-                glass::mini(ui, |ui| self.ui_voice_panel(ui));
 
                 // Stage channels (ticket #11): a larger-talk format where only
                 // invited speakers talk. Clicking one opens the stage panel.
@@ -4323,6 +4031,7 @@ impl App {
                             });
                         }
                     }
+                    self.ui_voice_members(ui, channel.id);
                 }
                 if stage_channels.is_empty() && self.current_server.is_some() {
                     ui.label(RichText::new("No stage channels yet.").small().weak());
@@ -4331,105 +4040,6 @@ impl App {
                 // The open stage channel: speakers, audience, raised hands and
                 // the moderator controls.
                 glass::mini(ui, |ui| self.ui_stage_panel(ui));
-
-                // Message search. Every member may search the messages they can
-                // see; the server filters results by permission.
-                if self.current_server.is_some() {
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    let selected = self.view == MainView::Search;
-                    if ui.add(Button::tonal("Search").full_width()).clicked() {
-                        self.open_search();
-                    }
-                    if selected {
-                        ui.label(RichText::new("open").small().weak());
-                    }
-                }
-
-                // Scheduled events. Every member may see them; creating one needs
-                // MANAGE_EVENTS, which the screen itself gates.
-                if self.current_server.is_some() {
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    let selected = self.view == MainView::Events;
-                    if ui.add(Button::tonal("Events").full_width()).clicked() {
-                        self.open_events();
-                    }
-                    if selected {
-                        ui.label(RichText::new("open").small().weak());
-                    }
-                }
-
-                // Activities (embedded games and apps) for the current channel.
-                // Every member may see and join them; the server checks that the
-                // caller may view the channel before adding them as a
-                // participant (NFR-2).
-                if self.current_channel.is_some() {
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    let selected = self.view == MainView::Activities;
-                    if ui.add(Button::tonal("Activities").full_width()).clicked() {
-                        self.open_activities();
-                    }
-                    if selected {
-                        ui.label(RichText::new("open").small().weak());
-                    }
-                }
-
-                // Member onboarding. Every member may answer the questions; the
-                // screen itself gates the owner-only management controls.
-                if self.current_server.is_some() {
-                    ui.add_space(6.0);
-                    let selected = self.view == MainView::Onboarding;
-                    if ui.add(Button::tonal("Onboarding").full_width()).clicked() {
-                        self.open_onboarding();
-                    }
-                    if selected {
-                        ui.label(RichText::new("open").small().weak());
-                    }
-                }
-
-                // Server settings. Only shown when the caller holds MANAGE_ROLES,
-                // so the screen never offers an action the server would refuse.
-                if self.current_server.is_some() && self.can_manage_roles() {
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    let selected = self.view == MainView::Roles;
-                    if ui
-                        .add(Button::tonal("Roles & Permissions").full_width())
-                        .clicked()
-                    {
-                        self.open_roles();
-                    }
-                    if selected {
-                        ui.label(RichText::new("open").small().weak());
-                    }
-                }
-
-                // Server settings (verification level and audit log). Only shown
-                // when the caller may use one of them, so the screen never offers
-                // something the server would refuse.
-                if self.current_server.is_some()
-                    && (self.can_manage_server() || self.can_view_audit_log())
-                {
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    let selected = self.view == MainView::Settings;
-                    if ui
-                        .add(Button::tonal("Server Settings").full_width())
-                        .clicked()
-                    {
-                        self.open_settings();
-                    }
-                    if selected {
-                        ui.label(RichText::new("open").small().weak());
-                    }
-                }
             });
     }
 
@@ -4439,7 +4049,9 @@ impl App {
                 glass::avatar(ui, &user.username, &initials(&user.username), 34.0, true);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(glass::name(&user.username, 14.0));
+                    // Leave room for the three buttons.
+                    ui.set_width((ui.available_width() - 3.0 * 28.0 - 10.0).max(0.0));
+                    ui.add(egui::Label::new(glass::name(&user.username, 14.0)).truncate());
                     ui.label(
                         RichText::new(if self.ws_connected {
                             "Online"
@@ -4451,21 +4063,9 @@ impl App {
                     );
                 });
             }
-            // Push the buttons to the right edge.
-            ui.add_space(
-                (ui.available_width() - 2.0 * 32.0 - ui.spacing().item_spacing.x).max(0.0),
-            );
-            // Voice settings (ticket #26): push-to-talk mode and its key.
-            if ui
-                .add(IconButton::new(icon::SETTINGS, "Voice settings"))
-                .on_hover_text("Voice settings")
-                .clicked()
-            {
-                self.voice_settings_open = true;
-            }
-            if ui.add(IconButton::new(icon::LOGOUT, "Sign out")).clicked() {
-                self.net.send(Command::Logout);
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.ui_voice_buttons(ui);
+            });
         });
     }
 
@@ -5717,14 +5317,7 @@ impl App {
             return;
         }
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Roles & Permissions").heading().size(18.0));
-            ui.add_space(8.0);
-            if ui.add(Button::text("Back to chat")).clicked() {
-                self.back_to_chat();
-            }
-        });
+        self.ui_server_settings_tabs(ui);
         ui.label(
             RichText::new(format!(
                 "{} — roles below your highest role can be edited",
@@ -6143,14 +5736,7 @@ impl App {
             return;
         }
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Server Settings").heading().size(18.0));
-            ui.add_space(8.0);
-            if ui.add(Button::text("Back to chat")).clicked() {
-                self.back_to_chat();
-            }
-        });
+        self.ui_server_settings_tabs(ui);
         ui.label(RichText::new(server.name.clone()).small().weak());
         ui.separator();
         ui.add_space(6.0);
@@ -6443,14 +6029,7 @@ impl App {
             return;
         };
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Onboarding").heading().size(18.0));
-            ui.add_space(8.0);
-            if ui.add(Button::text("Back to chat")).clicked() {
-                self.back_to_chat();
-            }
-        });
+        self.ui_server_settings_tabs(ui);
         ui.label(
             RichText::new(format!("{} — welcome questions", server.name))
                 .small()
@@ -7045,11 +6624,6 @@ impl App {
 
     fn ui_dialogs(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-
-        // Voice settings (ticket #26): push-to-talk mode and its key.
-        if self.voice_settings_open {
-            self.ui_voice_settings(ui);
-        }
 
         // The welcome screen of a server just joined.
         if let Some(screen) = self.welcome.clone().filter(|w| w.show) {
@@ -8046,9 +7620,19 @@ fn dm_row(ui: &mut Ui, title: &str, selected: bool) -> bool {
 
 /// A clickable channel row. Returns true when clicked.
 fn channel_row(ui: &mut Ui, channel: &Channel, selected: bool) -> bool {
+    if channel.kind == ChannelKind::Voice {
+        return nav_row(ui, icons::VOLUME, &channel.name, selected);
+    }
     // The marker tells the kinds apart at a glance.
     let title = format!("{}  {}", channel_marker(channel.kind), channel.name);
     sidebar_row(ui, title, selected)
+}
+
+/// A clickable row across the sidebar with an icon. Returns true when clicked.
+fn nav_row(ui: &mut Ui, icon: carbonis_ui::Icon, title: &str, selected: bool) -> bool {
+    glass::row(ui, selected, |ui| {
+        ListSection::new().show(ui, |ui| ui.add(ListRow::new(title).icon(icon)).clicked())
+    })
 }
 
 /// The sign shown before a channel's name, telling the kinds apart.

@@ -12,11 +12,12 @@ use carbonis_ui::theme::{
     ButtonStyle, CardStyle, IconButtonStyle, Interaction, ListRowStyle, ListSectionStyle,
     SliderStyle, TextFieldStyle, Theme, Tokens,
 };
-use carbonis_ui::{with_theme, Button, ButtonVariant, Material};
+use carbonis_ui::{with_theme, Button, ButtonVariant, Icon, Material};
 use egui::epaint::{Mesh, RectShape};
+use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align2, Color32, CornerRadius, FontFamily, Frame, Margin, Rect, RichText, Sense, Shadow, Shape,
-    Stroke, StrokeKind, TextStyle, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontFamily, Frame, Margin, Rect, Response, RichText, Role,
+    Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle, Ui, UiBuilder, Vec2, Widget, WidgetInfo,
 };
 
 use crate::app::{BRAND, BRAND_ON, GLASS_COLORS};
@@ -408,6 +409,179 @@ pub fn avatar(ui: &mut Ui, name: &str, initials: &str, size: f32, own: bool) {
         font,
         BRAND_ON,
     );
+}
+
+/// One person under a voice channel: avatar, name and what they are doing. The
+/// avatar gets a `ring` while they speak. `marks` are the icons at the right
+/// edge, each with whether it is shown and what it means.
+pub fn voice_member(
+    ui: &mut Ui,
+    name: &str,
+    initials: &str,
+    own: bool,
+    ring: Option<Color32>,
+    marks: &[(bool, Icon, &str)],
+    live: bool,
+) -> Response {
+    const INDENT: f32 = 26.0;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    response.widget_info(|| {
+        let mut label = name.to_string();
+        if ring.is_some() {
+            label.push_str(", speaking");
+        }
+        for (_, _, meaning) in marks.iter().filter(|m| m.0) {
+            label.push_str(", ");
+            label.push_str(meaning);
+        }
+        if live {
+            label.push_str(", streaming");
+        }
+        WidgetInfo::labeled(Role::Button, true, label)
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let row = rect.with_min_x(rect.left() + INDENT - 6.0);
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(row, 6.0, GLASS_COLORS.control);
+    }
+    let avatar_rect = Rect::from_center_size(
+        egui::pos2(rect.left() + INDENT + 11.0, rect.center().y),
+        Vec2::splat(22.0),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(avatar_rect), |ui| {
+        avatar(ui, name, initials, 22.0, own);
+    });
+    if let Some(color) = ring {
+        ui.painter()
+            .circle_stroke(avatar_rect.center(), 12.0, Stroke::new(2.0, color));
+    }
+
+    let mut right = rect.right() - 6.0;
+    if live {
+        let mut font = TextStyle::Button.resolve(ui.style());
+        font.size = 10.0;
+        let text = ui
+            .painter()
+            .layout_no_wrap("LIVE".into(), font, Color32::WHITE);
+        let pill = Rect::from_min_max(
+            egui::pos2(right - text.size().x - 10.0, rect.center().y - 8.0),
+            egui::pos2(right, rect.center().y + 8.0),
+        );
+        ui.painter().rect_filled(pill, 8.0, GLASS_COLORS.error);
+        let at = pill.center() - 0.5 * text.size();
+        ui.painter().galley(at, text, Color32::WHITE);
+        right = pill.left() - 4.0;
+    }
+    for (_, icon, _) in marks.iter().rev().filter(|m| m.0) {
+        let center = egui::pos2(right - 8.0, rect.center().y);
+        icon.paint(
+            ui.painter(),
+            center,
+            16.0,
+            GLASS_COLORS.on_surface_muted,
+            true,
+        );
+        right -= 20.0;
+    }
+
+    let left = avatar_rect.right() + 8.0;
+    let mut job = LayoutJob::simple_singleline(
+        name.into(),
+        TextStyle::Body.resolve(ui.style()),
+        if ring.is_some() {
+            GLASS_COLORS.on_surface
+        } else {
+            GLASS_COLORS.on_surface_muted
+        },
+    );
+    job.wrap = TextWrapping::truncate_at_width((right - left).max(0.0));
+    let text = ui.painter().layout_job(job);
+    let at = egui::pos2(left, rect.center().y - 0.5 * text.size().y);
+    ui.painter().galley(at, text, GLASS_COLORS.on_surface);
+    response
+}
+
+/// A compact icon button of the call controls. Unlike `IconButton`, it shows
+/// whether what it controls is on, or needs attention.
+pub struct Tool {
+    icon: Icon,
+    label: String,
+    width: Option<f32>,
+    active: bool,
+    danger: bool,
+}
+
+impl Tool {
+    /// The label is the tooltip, and what screen readers read.
+    pub fn new(icon: Icon, label: impl Into<String>) -> Self {
+        Self {
+            icon,
+            label: label.into(),
+            width: None,
+            active: false,
+            danger: false,
+        }
+    }
+
+    /// Fill the button in the brand colour: what it controls is on.
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    /// Show the icon in red.
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
+    }
+
+    /// A button `width` wide that is filled at rest, not just when hovered.
+    pub fn wide(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+}
+
+impl Widget for Tool {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let size = Vec2::new(self.width.unwrap_or(28.0), 28.0);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        response.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, ui.is_enabled(), self.label.as_str())
+        });
+        if ui.is_rect_visible(rect) {
+            let hovered = response.hovered() || response.has_focus();
+            let fill = if self.active {
+                BRAND
+            } else if hovered {
+                SELECTED
+            } else if self.width.is_some() {
+                GLASS_COLORS.control
+            } else {
+                Color32::TRANSPARENT
+            };
+            let color = if self.active {
+                BRAND_ON
+            } else if self.danger {
+                GLASS_COLORS.error
+            } else {
+                GLASS_COLORS.on_surface
+            };
+            ui.painter().rect_filled(rect, 6.0, fill);
+            if response.has_focus() {
+                ui.painter()
+                    .rect_stroke(rect, 6.0, Stroke::new(2.0, BRAND), StrokeKind::Inside);
+            }
+            self.icon
+                .paint(ui.painter(), rect.center(), 19.0, color, true);
+        }
+        response
+            .on_hover_text(self.label.as_str())
+            .on_disabled_hover_text(self.label)
+    }
 }
 
 fn avatar_color(name: &str) -> Color32 {

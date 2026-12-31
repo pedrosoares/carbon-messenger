@@ -366,6 +366,33 @@ impl CloudflareVoice {
         self.joined.lock().unwrap().insert((channel_id, user_id));
     }
 
+    /// Everyone who joined one of `channels`. Cloudflare has no rooms, so the
+    /// join registry stands in for the media server's participant list.
+    pub fn participants(&self, channels: &[Uuid]) -> Vec<crate::voice::RoomParticipant> {
+        let joined = self.joined.lock().unwrap();
+        let published = self.published.lock().unwrap();
+        joined
+            .iter()
+            .filter(|(channel, _)| channels.contains(channel))
+            .map(|(channel, user)| {
+                let publishes = |source: &str| {
+                    published
+                        .get(channel)
+                        .is_some_and(|t| t.contains_key(&(*user, source.to_string())))
+                };
+                crate::voice::RoomParticipant {
+                    room: channel.to_string(),
+                    identity: user.to_string(),
+                    // Muting is not reported to the server on this backend.
+                    muted: false,
+                    camera: publishes(cloudflare_source::CAMERA),
+                    streaming: publishes(cloudflare_source::SCREEN_SHARE)
+                        || publishes(cloudflare_source::GAME_STREAM),
+                }
+            })
+            .collect()
+    }
+
     /// Whether the user passed the join checks for this channel.
     pub fn is_joined(&self, channel_id: Uuid, user_id: Uuid) -> bool {
         self.joined.lock().unwrap().contains(&(channel_id, user_id))

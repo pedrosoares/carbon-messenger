@@ -6,6 +6,7 @@ mod activity_window;
 mod app;
 mod config;
 mod glass;
+mod icons;
 mod net;
 mod ptt;
 mod screen;

@@ -841,8 +841,17 @@ async fn run(
                     | VoiceCommand::StopStream
                     | VoiceCommand::Watch { .. }
                     | VoiceCommand::StopWatching => {}
-                    VoiceCommand::SetMuted(m) => muted = m,
-                    VoiceCommand::SetDeafened(d) => deafened = d,
+                    // Kept for the next join, and shown right away.
+                    VoiceCommand::SetMuted(m) => {
+                        muted = m;
+                        state.lock().unwrap().muted = m;
+                        ctx.request_repaint();
+                    }
+                    VoiceCommand::SetDeafened(d) => {
+                        deafened = d;
+                        state.lock().unwrap().deafened = d;
+                        ctx.request_repaint();
+                    }
                     VoiceCommand::SetCamera(on) => camera_on = on,
                     VoiceCommand::SetVolume { identity, volume } => {
                         let volume = volume.clamp(VOLUME_MIN, VOLUME_MAX);
@@ -1014,6 +1023,7 @@ async fn run(
                                 deafened = d;
                                 apply_deafen(sess, d);
                                 state.lock().unwrap().deafened = d;
+                                ctx.request_repaint();
                             }
                             VoiceCommand::SetCamera(on) => {
                                 camera_on = on;

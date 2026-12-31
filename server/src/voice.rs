@@ -57,6 +57,18 @@ pub struct ParticipantGrant {
     pub can_stream: bool,
 }
 
+/// One participant the media server reports in a room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomParticipant {
+    /// The room they are in; the Carbonis voice channel id.
+    pub room: String,
+    /// Their identity on the media server; the Carbonis user id.
+    pub identity: String,
+    pub muted: bool,
+    pub camera: bool,
+    pub streaming: bool,
+}
+
 /// A voice media backend.
 ///
 /// One interface, chosen by configuration: the server code never names a
@@ -77,6 +89,12 @@ pub trait MediaProvider: Send + Sync {
         identity: &'a str,
         can_publish: bool,
     ) -> MediaFuture<'a, Result<(), String>>;
+
+    /// Who is connected to any of `rooms` right now.
+    fn participants<'a>(
+        &'a self,
+        rooms: &'a [String],
+    ) -> MediaFuture<'a, Result<Vec<RoomParticipant>, String>>;
 }
 
 /// Which voice backend the server runs, chosen by `CARBONIS_VOICE_BACKEND`.
@@ -151,6 +169,98 @@ impl LiveKitProvider {
         };
         base.trim_end_matches('/').to_string()
     }
+
+    /// Call one RoomService method with a short-lived token holding `grant`,
+    /// and return the answer's body.
+    async fn room_service(
+        &self,
+        method: &str,
+        grant: serde_json::Value,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::Response, String> {
+        let now = now_secs();
+        let token = sign_hs256(
+            &self.api_secret,
+            &serde_json::json!({
+                "exp": now + 60,
+                "iss": self.api_key,
+                "nbf": now,
+                "sub": "carbonis-server",
+                "video": grant,
+            }),
+        );
+        let resp = self
+            .http
+            .post(format!(
+                "{}/twirp/livekit.RoomService/{method}",
+                self.http_url()
+            ))
+            .timeout(ROOM_SERVICE_TIMEOUT)
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            Ok(resp)
+        } else {
+            Err(format!("media server answered {}", resp.status()))
+        }
+    }
+}
+
+/// How long the media server may take to answer a RoomService call.
+const ROOM_SERVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The parts of LiveKit's RoomService answers the server reads.
+#[derive(serde::Deserialize)]
+struct ListRoomsAnswer {
+    #[serde(default)]
+    rooms: Vec<RoomInfo>,
+}
+
+#[derive(serde::Deserialize)]
+struct RoomInfo {
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ListParticipantsAnswer {
+    #[serde(default)]
+    participants: Vec<ParticipantInfo>,
+}
+
+#[derive(serde::Deserialize)]
+struct ParticipantInfo {
+    identity: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    tracks: Vec<TrackInfo>,
+}
+
+#[derive(serde::Deserialize)]
+struct TrackInfo {
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    muted: bool,
+}
+
+impl ParticipantInfo {
+    fn into_participant(self, room: &str) -> RoomParticipant {
+        let live = |source: &str| self.tracks.iter().any(|t| t.source == source && !t.muted);
+        RoomParticipant {
+            room: room.to_string(),
+            muted: self
+                .tracks
+                .iter()
+                .any(|t| t.source == "MICROPHONE" && t.muted),
+            camera: live("CAMERA"),
+            streaming: live("SCREEN_SHARE"),
+            identity: self.identity,
+        }
+    }
 }
 
 impl MediaProvider for LiveKitProvider {
@@ -165,18 +275,6 @@ impl MediaProvider for LiveKitProvider {
         can_publish: bool,
     ) -> MediaFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            // The RoomService call needs a short-lived admin grant for the room.
-            let now = now_secs();
-            let admin = sign_hs256(
-                &self.api_secret,
-                &serde_json::json!({
-                    "exp": now + 60,
-                    "iss": self.api_key,
-                    "nbf": now,
-                    "sub": "carbonis-server",
-                    "video": { "roomAdmin": true, "room": room },
-                }),
-            );
             let body = serde_json::json!({
                 "room": room,
                 "identity": identity,
@@ -186,23 +284,56 @@ impl MediaProvider for LiveKitProvider {
                     "canPublishData": true,
                 },
             });
-            let url = format!(
-                "{}/twirp/livekit.RoomService/UpdateParticipant",
-                self.http_url()
-            );
-            let resp = self
-                .http
-                .post(url)
-                .bearer_auth(admin)
-                .json(&body)
-                .send()
+            // The call needs an admin grant for the room.
+            let grant = serde_json::json!({ "roomAdmin": true, "room": room });
+            self.room_service("UpdateParticipant", grant, &body)
+                .await
+                .map(|_| ())
+        })
+    }
+
+    fn participants<'a>(
+        &'a self,
+        rooms: &'a [String],
+    ) -> MediaFuture<'a, Result<Vec<RoomParticipant>, String>> {
+        Box::pin(async move {
+            // LiveKit reads an empty list of names as "every room".
+            if rooms.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Only rooms that are open are asked for their participants, so a
+            // server with many idle voice channels costs one call.
+            let open: ListRoomsAnswer = self
+                .room_service(
+                    "ListRooms",
+                    serde_json::json!({ "roomList": true }),
+                    &serde_json::json!({ "names": rooms }),
+                )
+                .await?
+                .json()
                 .await
                 .map_err(|e| e.to_string())?;
-            if resp.status().is_success() {
-                Ok(())
-            } else {
-                Err(format!("media server answered {}", resp.status()))
+            let mut out = Vec::new();
+            for room in open.rooms {
+                let answer = self
+                    .room_service(
+                        "ListParticipants",
+                        serde_json::json!({ "roomAdmin": true, "room": room.name }),
+                        &serde_json::json!({ "room": room.name }),
+                    )
+                    .await;
+                // The room may have closed since it was listed.
+                let Ok(answer) = answer else { continue };
+                let list: ListParticipantsAnswer =
+                    answer.json().await.map_err(|e| e.to_string())?;
+                out.extend(
+                    list.participants
+                        .into_iter()
+                        .filter(|p| p.state != "DISCONNECTED")
+                        .map(|p| p.into_participant(&room.name)),
+                );
             }
+            Ok(out)
         })
     }
 

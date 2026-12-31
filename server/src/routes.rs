@@ -18,7 +18,8 @@ use carbonis_protocol::{
     RegisterRequest, ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server,
     ServerDetail, SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest,
     StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, User, VoiceTokenResponse,
+    UpdateEventRequest, UpdateRoleRequest, User, VoiceChannelMembers, VoiceMember,
+    VoiceTokenResponse,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -62,6 +63,7 @@ pub fn router(state: AppState) -> Router {
             "/api/servers/{id}/channels/{channel_id}/voice-token",
             post(voice_token),
         )
+        .route("/api/servers/{id}/voice-members", get(voice_members))
         // Cloudflare Realtime voice backend (ticket #10): SDP relay and the
         // published-microphone list. Used only when that backend is configured.
         .route(
@@ -790,6 +792,99 @@ async fn voice_token(
         backend: crate::voice::VoiceBackendKind::LiveKit.as_str().into(),
         ice_servers: Vec::new(),
     }))
+}
+
+/// GET /api/servers/{id}/voice-members
+///
+/// Who is connected to each voice and stage channel, for the channel list.
+/// Only channels the caller may see are included; empty ones are left out.
+async fn voice_members(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<VoiceChannelMembers>>> {
+    let server_id = parse_uuid(&id)?;
+    permissions::check(&state, user.id, Action::ViewServer, server_id, None).await?;
+
+    let rows = sqlx::query(
+        "SELECT id, server_id, name, kind, position, created_at FROM channels
+         WHERE server_id = ? AND kind IN ('voice', 'stage') ORDER BY position, name",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await?;
+    let channels = rows
+        .iter()
+        .map(row_to_channel)
+        .collect::<Result<Vec<_>>>()?;
+    let channels = match permissions::role_context(&state, user.id, server_id).await? {
+        Some(ctx) => permissions::visible_channels(&state, &ctx, server_id, channels).await?,
+        None => Vec::new(),
+    };
+    let channel_ids: Vec<Uuid> = channels.iter().map(|c| c.id).collect();
+
+    let mut participants = if let Some(cf) = &state.cloudflare {
+        // A client that crashed never said it left; without an open socket
+        // the member is not in the call.
+        let mut online = Vec::new();
+        for p in cf.participants(&channel_ids) {
+            if let Ok(id) = Uuid::parse_str(&p.identity) {
+                if state.hub.is_connected(id).await {
+                    online.push(p);
+                }
+            }
+        }
+        online
+    } else {
+        let rooms: Vec<String> = channel_ids.iter().map(Uuid::to_string).collect();
+        state
+            .voice
+            .participants(&rooms)
+            .await
+            .map_err(AppError::MediaFailed)?
+    };
+    if participants.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+
+    let names: HashMap<String, String> = sqlx::query(
+        "SELECT u.id, u.username FROM server_members m JOIN users u ON u.id = m.user_id
+         WHERE m.server_id = ?",
+    )
+    .bind(server_id.to_string())
+    .fetch_all(&state.db)
+    .await?
+    .iter()
+    .filter_map(|r| Some((r.try_get("id").ok()?, r.try_get("username").ok()?)))
+    .collect();
+
+    // A stable order, so the list does not jump between refreshes.
+    participants.sort_by_key(|p| names.get(&p.identity).map(|n| n.to_lowercase()));
+    let out = channel_ids
+        .into_iter()
+        .map(|channel_id| {
+            let room = channel_id.to_string();
+            let members = participants
+                .iter()
+                .filter(|p| p.room == room)
+                .filter_map(|p| {
+                    Some(VoiceMember {
+                        user_id: Uuid::parse_str(&p.identity).ok()?,
+                        username: names.get(&p.identity)?.clone(),
+                        muted: p.muted,
+                        camera: p.camera,
+                        streaming: p.streaming,
+                    })
+                })
+                .collect();
+            VoiceChannelMembers {
+                channel_id,
+                members,
+            }
+        })
+        .filter(|c: &VoiceChannelMembers| !c.members.is_empty())
+        .collect();
+    Ok(Json(out))
 }
 
 /// The checks every voice join passes, whichever backend is configured (NFR-2):
