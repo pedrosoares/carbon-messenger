@@ -150,13 +150,12 @@ impl App {
         if state.channel_id != Some(channel_id) {
             return;
         }
-        // The stream being watched and everyone else's cameras.
+        // The stream being watched. Cameras are shown in the chat area.
         if state.watching.is_some() {
             self.ui_watched_stream(ui);
         } else {
             self.watch_texture = None;
         }
-        self.ui_video_grid(ui, &state.videos);
     }
 
     /// The popup of one person in our call: how loudly we hear them, and what

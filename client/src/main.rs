@@ -6,6 +6,7 @@ mod activity_window;
 mod app;
 mod config;
 mod glass;
+mod graphics;
 mod icons;
 mod net;
 mod ptt;
@@ -63,6 +64,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([820.0, 540.0])
             .with_title("Carbon Messenger")
             .with_icon(icon),
+        wgpu_options: graphics::wgpu_configuration(),
         ..Default::default()
     };
 

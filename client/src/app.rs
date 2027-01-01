@@ -2226,11 +2226,12 @@ impl App {
     }
 
     fn append_messages(&mut self, mut messages: Vec<Message>) {
+        // A message caught up after a reconnect can be older than one that
+        // already arrived live, so each goes where its id belongs.
         messages.sort_by_key(|m| m.id);
-        let last = self.messages.last().map(|m| m.id).unwrap_or(0);
         for m in messages {
-            if m.id > last {
-                self.messages.push(m);
+            if let Err(at) = self.messages.binary_search_by_key(&m.id, |x| x.id) {
+                self.messages.insert(at, m);
             }
         }
         self.request_missing_previews();
@@ -2526,36 +2527,31 @@ impl App {
         }
     }
 
-    /// The grid of other participants' webcam video (ticket #9). Two tiles
-    /// per row when the sidebar is wide enough, one otherwise. A tile shows a
-    /// placeholder until its first frame arrives.
-    fn ui_video_grid(&mut self, ui: &mut Ui, videos: &[VoiceVideo]) {
-        // Drop the textures of anyone whose camera is off now.
-        self.voice_textures
-            .retain(|identity, _| videos.iter().any(|v| &v.identity == identity));
+    /// The other participants' webcams (ticket #9), above the chat. The bottom
+    /// edge can be dragged; the messages keep the rest of the height.
+    fn ui_call_videos(&mut self, ui: &mut Ui, videos: &[VoiceVideo]) {
         if videos.is_empty() {
             return;
         }
-        let columns = if ui.available_width() >= 260.0 { 2 } else { 1 };
-        let spacing = ui.spacing().item_spacing.x;
-        let tile_width = (ui.available_width() - spacing * (columns as f32 - 1.0)) / columns as f32;
-        let tile_size = Vec2::new(tile_width, tile_width * 0.75);
-
-        ui.add_space(6.0);
-        for row in videos.chunks(columns) {
-            ui.horizontal(|ui| {
-                for video in row {
-                    self.ui_video_tile(ui, video, tile_size);
+        let height = ui.available_height();
+        egui::Panel::top("call_videos")
+            .resizable(true)
+            .default_size(height * 0.55)
+            .size_range(120.0..=(height - 220.0).max(120.0))
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 6)))
+            .show(ui, |ui| {
+                let area = ui.available_rect_before_wrap();
+                ui.allocate_rect(area, Sense::hover());
+                for (video, rect) in videos.iter().zip(video_tiles(videos.len(), area)) {
+                    self.ui_video_tile(ui, video, rect);
                 }
             });
-        }
-        ui.add_space(4.0);
     }
 
     /// One participant's video tile: the newest frame, scaled to fit, with
-    /// their name under it.
-    fn ui_video_tile(&mut self, ui: &mut Ui, video: &VoiceVideo, size: Vec2) {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    /// their name over it. A tile shows a placeholder until its first frame
+    /// arrives.
+    fn ui_video_tile(&mut self, ui: &mut Ui, video: &VoiceVideo, rect: egui::Rect) {
         ui.painter()
             .rect_filled(rect, 4.0, Color32::from_rgb(0x12, 0x12, 0x14));
 
@@ -2588,7 +2584,11 @@ impl App {
         match self.voice_textures.get(&video.identity) {
             Some((_, handle)) => {
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                ui.painter().image(handle.id(), rect, uv, Color32::WHITE);
+                // Keep the camera's own shape; the tile is black around it.
+                let size = handle.resolution_vec2();
+                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                let picture = egui::Rect::from_center_size(rect.center(), size * scale);
+                ui.painter().image(handle.id(), picture, uv, Color32::WHITE);
             }
             None => {
                 ui.painter().text(
@@ -3776,6 +3776,33 @@ impl App {
     }
 }
 
+/// Where each of `count` webcams goes inside `area`: equal 4:3 tiles, centred,
+/// in the number of columns that makes them largest.
+fn video_tiles(count: usize, area: egui::Rect) -> Vec<egui::Rect> {
+    const GAP: f32 = 6.0;
+    let tile_width = |columns: usize| {
+        let rows = count.div_ceil(columns);
+        let width = (area.width() - GAP * (columns - 1) as f32) / columns as f32;
+        let height = (area.height() - GAP * (rows - 1) as f32) / rows as f32;
+        width.min(height * 4.0 / 3.0).max(1.0)
+    };
+    let Some(columns) = (1..=count).max_by(|a, b| tile_width(*a).total_cmp(&tile_width(*b))) else {
+        return Vec::new();
+    };
+    let size = Vec2::new(tile_width(columns), tile_width(columns) * 0.75);
+    let rows = count.div_ceil(columns);
+    let top = area.center().y - (size.y * rows as f32 + GAP * (rows - 1) as f32) / 2.0;
+    (0..count)
+        .map(|i| {
+            let (row, column) = (i / columns, i % columns);
+            let in_row = columns.min(count - row * columns) as f32;
+            let left = area.center().x - (size.x * in_row + GAP * (in_row - 1.0)) / 2.0;
+            let offset = Vec2::new(column as f32 * (size.x + GAP), row as f32 * (size.y + GAP));
+            egui::Rect::from_min_size(egui::pos2(left, top) + offset, size)
+        })
+        .collect()
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_events();
@@ -3962,6 +3989,14 @@ impl App {
             .frame(glass::panel_frame())
             .show(ui, |ui| {
                 glass::paint_panel(ui);
+                let videos = self.voice.state().videos;
+                // Drop the textures of anyone whose camera is off now.
+                self.voice_textures
+                    .retain(|identity, _| videos.iter().any(|v| &v.identity == identity));
+                // The call's cameras stay in view while chatting.
+                if self.view == MainView::Chat {
+                    self.ui_call_videos(ui, &videos);
+                }
                 // The user's settings cover everything; an open conversation
                 // replaces the channel view (ticket #47).
                 if self.view == MainView::UserSettings {
@@ -8342,6 +8377,23 @@ fn resolve_activity_url(base_url: &str, url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_tiles_fit_without_overlap() {
+        let area = egui::Rect::from_min_size(egui::pos2(300.0, 60.0), egui::vec2(570.0, 350.0));
+        for count in 0..=9 {
+            let tiles = super::video_tiles(count, area);
+            assert_eq!(tiles.len(), count);
+            for (i, tile) in tiles.iter().enumerate() {
+                assert!(area.expand(0.1).contains_rect(*tile), "{count}: {tile:?}");
+                for other in &tiles[i + 1..] {
+                    assert!(!tile.shrink(0.1).intersects(*other), "{count}");
+                }
+            }
+        }
+        // A single webcam uses the full height.
+        assert!((super::video_tiles(1, area)[0].height() - 350.0).abs() < 0.1);
+    }
 
     #[test]
     fn past_timeout_counts_as_no_timeout() {

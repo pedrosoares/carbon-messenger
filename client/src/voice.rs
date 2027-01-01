@@ -1961,6 +1961,33 @@ fn set_camera_error(state: &Arc<Mutex<VoiceState>>, ctx: &egui::Context, err: St
     ctx.request_repaint();
 }
 
+/// Puts the webcam in a pixel format `nokhwa` knows.
+///
+/// A V4L2 camera keeps the format the last program chose. `nokhwa` reads it
+/// before choosing its own and gives up on one it does not know, such as H264.
+/// Errors are ignored: opening the camera right after reports them.
+#[cfg(target_os = "linux")]
+fn reset_camera_format(index: usize) {
+    use v4l::video::Capture;
+
+    const KNOWN: [&[u8; 4]; 6] = [b"MJPG", b"YUYV", b"NV12", b"GRAY", b"RGB3", b"BGR3"];
+    let known = |format: &v4l::Format| KNOWN.contains(&&format.fourcc.repr);
+
+    let Ok(device) = v4l::Device::new(index) else {
+        return;
+    };
+    if device.format().is_ok_and(|format| known(&format)) {
+        return;
+    }
+    for fourcc in KNOWN {
+        let wanted = v4l::Format::new(CAMERA_WIDTH, CAMERA_HEIGHT, v4l::FourCC::new(fourcc));
+        // The driver answers with what it really set.
+        if device.set_format(&wanted).is_ok_and(|set| known(&set)) {
+            return;
+        }
+    }
+}
+
 /// The capture thread: opens the webcam, reports whether that worked, then
 /// feeds frames into `source` until `stop` is set.
 fn capture_camera(
@@ -1974,6 +2001,8 @@ fn capture_camera(
             FrameFormat::MJPEG,
             CAMERA_FPS,
         )));
+    #[cfg(target_os = "linux")]
+    reset_camera_format(0);
     let mut camera = match Camera::new(CameraIndex::Index(0), format) {
         Ok(camera) => camera,
         Err(err) => {

@@ -739,7 +739,15 @@ async fn background(
     ws_control_tx: watch::Sender<Option<(String, String)>>,
     ws_control_rx: watch::Receiver<Option<(String, String)>>,
 ) {
-    let http = reqwest::Client::new();
+    // Keep-alive notices a connection that died silently (the computer slept,
+    // the network changed); without it a request on one could hang for good.
+    let http = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(std::time::Duration::from_secs(15))
+        .tcp_keepalive_interval(std::time::Duration::from_secs(5))
+        .tcp_keepalive_retries(3u32)
+        .build()
+        .expect("build HTTP client");
     let mut state = State {
         http,
         base_url: initial.active_url(),
@@ -759,8 +767,8 @@ async fn background(
     tokio::spawn(ws_reader(ws_control_rx, ws_evt_tx, frame_rx));
 
     let send = |evt: Event| {
-        ctx.request_repaint();
         let _ = evt_tx.send(evt);
+        ctx.request_repaint();
     };
 
     loop {
@@ -858,8 +866,8 @@ async fn handle_command(
     ctx: &egui::Context,
 ) {
     let send = |evt: Event| {
-        ctx.request_repaint();
         let _ = evt_tx.send(evt);
+        ctx.request_repaint();
     };
 
     match cmd {
@@ -2297,13 +2305,13 @@ async fn handle_command(
                     if let Some(last) = page.messages.last() {
                         state.last_message_id = last.id;
                     }
-                    ctx.request_repaint();
                     let _ = evt_tx.send(Event::MessagesAround {
                         channel_id,
                         messages: page.messages,
                         has_more: page.has_more,
                         target: message_id,
                     });
+                    ctx.request_repaint();
                 }
                 Err(e) => send(Event::Error(e)),
             }
@@ -2637,11 +2645,11 @@ async fn refresh_running_activities(
     if let Ok(activities) =
         get_json::<Vec<RunningActivity>>(&state.http, &state.base_url, &path, Some(&token)).await
     {
-        ctx.request_repaint();
         let _ = evt_tx.send(Event::RunningActivities {
             channel_id,
             activities,
         });
+        ctx.request_repaint();
     }
 }
 
@@ -2668,12 +2676,12 @@ async fn finish_auth(
 ) {
     state.token = Some(auth.token.clone());
     let _ = ws_control_tx.send(Some((state.base_url.clone(), auth.token.clone())));
-    ctx.request_repaint();
     let _ = evt_tx.send(Event::Authenticated {
         user: auth.user,
         token: auth.token,
         server_url: state.base_url.clone(),
     });
+    ctx.request_repaint();
 }
 
 /// Fetch the current channel's messages newer than the watermark.
@@ -2695,13 +2703,13 @@ async fn catch_up(
         get_json::<MessagesResponse>(&state.http, &state.base_url, &path, Some(&token)).await
     {
         if !page.messages.is_empty() {
-            ctx.request_repaint();
             let _ = evt_tx.send(Event::Messages {
                 channel_id,
                 messages: page.messages,
                 has_more: false,
                 prepend: false,
             });
+            ctx.request_repaint();
         }
     }
 }
@@ -2726,12 +2734,12 @@ async fn catch_up_conversation(
             .await
     {
         if !page.messages.is_empty() {
-            ctx.request_repaint();
             let _ = evt_tx.send(Event::ConversationMessages {
                 conversation_id,
                 messages: page.messages,
                 prepend: false,
             });
+            ctx.request_repaint();
         }
     }
 }
@@ -2739,6 +2747,14 @@ async fn catch_up_conversation(
 // ---------------------------------------------------------------------------
 // WebSocket reader
 // ---------------------------------------------------------------------------
+
+/// How long connecting to the server may take.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How often the live connection is pinged.
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+/// With nothing received for this long, not even the answer to a ping, the
+/// live connection is taken for dead and opened again.
+const DEAD_AFTER: std::time::Duration = std::time::Duration::from_secs(25);
 
 enum WsOutcome {
     /// The socket closed but we should keep the token.
@@ -2786,11 +2802,16 @@ async fn ws_reader(
             }
         }
 
-        // If we were told to stop while disconnected, exit.
-        if control.borrow().is_none() {
-            return;
+        // A new sign-in does not have to wait. After a sign-out the loop goes
+        // back to waiting for the next server.
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            changed = control.changed() => {
+                if changed.is_err() {
+                    return; // sender dropped
+                }
+            }
         }
-        tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(std::time::Duration::from_secs(8));
     }
 }
@@ -2806,9 +2827,10 @@ async fn stream_ws(
         None => return WsOutcome::Failed,
     };
 
-    let (ws_stream, response) = match tokio_tungstenite::connect_async(ws_url).await {
-        Ok(pair) => pair,
-        Err(_) => return WsOutcome::Failed,
+    let connect = tokio_tungstenite::connect_async(ws_url);
+    let (ws_stream, response) = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+        Ok(Ok(pair)) => pair,
+        _ => return WsOutcome::Failed,
     };
     // A successful WebSocket upgrade answers 101 Switching Protocols. That is
     // not a 2xx, so `is_success()` would wrongly reject it; check for 101.
@@ -2820,8 +2842,22 @@ async fn stream_ws(
     // Signal that we are connected; the background task will catch up.
     let _ = evt_tx.send(WsEvent::Ready);
 
+    // A connection can die without either side being told. The server answers
+    // every ping, so silence means it is gone.
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    let mut last_received = tokio::time::Instant::now();
+
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                if last_received.elapsed() > DEAD_AFTER {
+                    return WsOutcome::Failed;
+                }
+                let frame = tungstenite::Message::Ping(Default::default());
+                if sink.send(frame).await.is_err() {
+                    return WsOutcome::Failed;
+                }
+            }
             // Frames the UI wants to send (Activity join/leave/message). The
             // socket is otherwise push-only; these drive the Activity relay
             // (ticket #17).
@@ -2839,6 +2875,7 @@ async fn stream_ws(
                 // `frame` is `None`; there is nothing more to send.
             }
             msg = stream.next() => {
+                last_received = tokio::time::Instant::now();
                 match msg {
                     Some(Ok(tungstenite::Message::Text(text))) => {
                         if let Ok(event) = serde_json::from_str::<ServerEvent>(text.as_str()) {
@@ -2885,8 +2922,8 @@ async fn reload_stage(
     if let Ok(stage) =
         get_json::<StageState>(&state.http, &state.base_url, &path, Some(&token)).await
     {
-        ctx.request_repaint();
         let _ = evt_tx.send(Event::Stage(stage));
+        ctx.request_repaint();
     }
 }
 

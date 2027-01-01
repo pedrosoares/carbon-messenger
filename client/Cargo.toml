@@ -66,6 +66,9 @@ x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 pipewire = "0.10"
 futures-executor = "0.3"
+# The webcam's current pixel format, which `nokhwa` cannot read past when it
+# does not know it. The same version `nokhwa` uses.
+v4l = "0.14"
 
 # Screen sharing (ticket #28): GDI desktop capture on Windows.
 [target.'cfg(windows)'.dependencies]
