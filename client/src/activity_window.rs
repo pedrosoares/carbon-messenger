@@ -23,10 +23,11 @@ use carbonis_protocol::ActivityParticipant;
 #[cfg(target_os = "linux")]
 use tao::platform::unix::EventLoopBuilderExtUnix;
 #[cfg(target_os = "windows")]
-use tao::platform::windows::EventLoopBuilderExtWindows;
+use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows};
 use tao::{
     event::{Event, WindowEvent as TaoWindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
+    platform::run_return::EventLoopExtRunReturn,
     window::WindowBuilder,
 };
 use tokio::sync::mpsc;
@@ -147,12 +148,17 @@ fn run_window(
     // and Windows.
     let mut builder = EventLoopBuilder::<()>::new();
     builder.with_any_thread(true);
-    let event_loop = builder.build();
-    let window = match WindowBuilder::new()
+    let mut event_loop = builder.build();
+    let window_builder = WindowBuilder::new()
         .with_title(title)
-        .with_inner_size(tao::dpi::LogicalSize::new(960.0, 720.0))
-        .build(&event_loop)
-    {
+        .with_inner_size(tao::dpi::LogicalSize::new(960.0, 720.0));
+    // tao and winit (the main window) both default to the Win32 class name
+    // "Window Class". The first registration wins, so this window would get
+    // winit's window procedure, which misreads tao's creation data and
+    // crashes. A name of its own keeps the two apart.
+    #[cfg(target_os = "windows")]
+    let window_builder = window_builder.with_window_classname("Carbonis Activity");
+    let window = match window_builder.build(&event_loop) {
         Ok(w) => w,
         Err(_) => {
             fail(&out_tx);
@@ -203,7 +209,9 @@ fn run_window(
     // with it.
     let mut participants = participants;
 
-    event_loop.run(move |event, _, control_flow| {
+    // `run_return`, not `run`: `run` ends the whole process when the loop
+    // exits, so closing the Activity would quit the app.
+    event_loop.run_return(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + POLL_INTERVAL);
 
         // On Linux the webview lives in a GTK window, so GTK's main loop has
