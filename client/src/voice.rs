@@ -106,6 +106,8 @@ pub struct VoiceVideo {
     pub name: String,
     /// The latest frame, or `None` before the first frame arrives.
     pub frame: Arc<Mutex<Option<LatestFrame>>>,
+    /// The local user's own webcam, shown mirrored.
+    pub is_self: bool,
 }
 
 /// One decoded video frame. `seq` counts the frames of one track, so the UI
@@ -161,7 +163,7 @@ pub struct VoiceState {
     /// The last webcam error (no camera found, access denied), shown to the
     /// user. Cleared on the next successful camera start.
     pub camera_error: Option<String>,
-    /// Live webcam video from the other participants, for the grid.
+    /// Live webcam video for the grid, the local user's own first.
     pub videos: Vec<VoiceVideo>,
     /// Whether the server lets the user share a screen or game in this
     /// channel (tickets #28, #29). Set from the voice-token response.
@@ -528,6 +530,8 @@ struct CameraHandle {
     /// The published track's SID, used to unpublish when the camera turns off.
     /// `None` on the Cloudflare backend, which unpublishes by source name.
     sid: Option<TrackSid>,
+    /// What the user sees of their own camera.
+    preview: VoiceVideo,
 }
 
 /// A live connection to one voice channel.
@@ -1868,8 +1872,8 @@ async fn set_camera(
                 _ => {}
             }
         }
-        let mut s = state.lock().unwrap();
-        s.camera_on = false;
+        state.lock().unwrap().camera_on = false;
+        refresh_videos(sess, state, ctx);
         ctx.request_repaint();
         return;
     }
@@ -1893,11 +1897,20 @@ async fn set_camera(
         false,
     );
     let stop = Arc::new(AtomicBool::new(false));
+    let preview = VoiceVideo {
+        // Everyone else's identity is a user id, so this cannot clash.
+        identity: "self".into(),
+        name: "You".into(),
+        frame: Arc::new(Mutex::new(None)),
+        is_self: true,
+    };
     let (opened_tx, opened_rx) = oneshot::channel();
     {
         let source = source.clone();
         let stop = Arc::clone(&stop);
-        std::thread::spawn(move || capture_camera(source, stop, opened_tx));
+        let frame = Arc::clone(&preview.frame);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || capture_camera(source, stop, opened_tx, frame, ctx));
     }
     match opened_rx.await {
         Ok(Ok(())) => {}
@@ -1939,10 +1952,13 @@ async fn set_camera(
     };
     match published {
         Ok(sid) => {
-            sess.camera = Some(CameraHandle { stop, sid });
-            let mut s = state.lock().unwrap();
-            s.camera_on = true;
-            s.camera_error = None;
+            sess.camera = Some(CameraHandle { stop, sid, preview });
+            {
+                let mut s = state.lock().unwrap();
+                s.camera_on = true;
+                s.camera_error = None;
+            }
+            refresh_videos(sess, state, ctx);
         }
         Err(err) => {
             stop.store(true, Ordering::Relaxed);
@@ -1989,11 +2005,14 @@ fn reset_camera_format(index: usize) {
 }
 
 /// The capture thread: opens the webcam, reports whether that worked, then
-/// feeds frames into `source` until `stop` is set.
+/// feeds frames into `source`, and into `preview` for the user's own view,
+/// until `stop` is set.
 fn capture_camera(
     source: NativeVideoSource,
     stop: Arc<AtomicBool>,
     opened: oneshot::Sender<Result<(), String>>,
+    preview: Arc<Mutex<Option<LatestFrame>>>,
+    ctx: egui::Context,
 ) {
     let format =
         RequestedFormat::new::<RgbAFormat>(RequestedFormatType::Closest(CameraFormat::new(
@@ -2016,6 +2035,7 @@ fn capture_camera(
     }
     let _ = opened.send(Ok(()));
 
+    let mut seq = 0u64;
     while !stop.load(Ordering::Relaxed) {
         let Ok(frame) = camera.frame() else {
             // A missed frame is not fatal: try the next one.
@@ -2026,8 +2046,14 @@ fn capture_camera(
             continue;
         };
         let (width, height) = (image.width(), image.height());
-        let i420 = rgba_to_i420(&image.into_raw(), width, height);
+        let rgba = image.into_raw();
+        let i420 = rgba_to_i420(&rgba, width, height);
         source.capture_frame(&VideoFrame::new(VideoRotation::VideoRotation0, i420));
+        let size = [width as usize, height as usize];
+        let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+        seq += 1;
+        *preview.lock().unwrap() = Some(LatestFrame { seq, image });
+        ctx.request_repaint();
     }
     let _ = camera.stop_stream();
 }
@@ -2147,13 +2173,16 @@ fn refresh_videos(sess: &mut Session, state: &Arc<Mutex<VoiceState>>, ctx: &egui
             identity: identity.clone(),
             name,
             frame: Arc::clone(&frame),
+            is_self: false,
         };
         let reader = tokio::spawn(read_video(track, frame, ctx.clone()));
         sess.videos
             .insert(identity, RemoteVideo { sid, view, reader });
     }
 
-    let views: Vec<VoiceVideo> = sess.videos.values().map(|v| v.view.clone()).collect();
+    let own = sess.camera.iter().map(|camera| &camera.preview);
+    let others = sess.videos.values().map(|video| &video.view);
+    let views: Vec<VoiceVideo> = own.chain(others).cloned().collect();
     state.lock().unwrap().videos = views;
 }
 

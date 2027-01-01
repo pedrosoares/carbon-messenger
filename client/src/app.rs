@@ -2527,7 +2527,7 @@ impl App {
         }
     }
 
-    /// The other participants' webcams (ticket #9), above the chat. The bottom
+    /// The webcams of the call (ticket #9), above the chat. The bottom
     /// edge can be dragged; the messages keep the rest of the height.
     fn ui_call_videos(&mut self, ui: &mut Ui, videos: &[VoiceVideo]) {
         if videos.is_empty() {
@@ -2583,7 +2583,13 @@ impl App {
 
         match self.voice_textures.get(&video.identity) {
             Some((_, handle)) => {
-                let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                // People expect to see themselves as in a mirror.
+                let (left, right) = if video.is_self {
+                    (1.0, 0.0)
+                } else {
+                    (0.0, 1.0)
+                };
+                let uv = egui::Rect::from_min_max(egui::pos2(left, 0.0), egui::pos2(right, 1.0));
                 // Keep the camera's own shape; the tile is black around it.
                 let size = handle.resolution_vec2();
                 let scale = (rect.width() / size.x).min(rect.height() / size.y);

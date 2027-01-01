@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "carbonis-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ashpd",
  "carbonis-protocol",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "carbonis-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "carbonis-sample-bot"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "carbonis-protocol",
  "futures-util",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "carbonis-server"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "argon2",
  "axum",
