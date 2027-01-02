@@ -646,6 +646,16 @@ pub struct CreateServerRequest {
     pub name: String,
 }
 
+/// The longest server name, in bytes.
+pub const MAX_SERVER_NAME: usize = 64;
+
+/// The body for renaming a server. The owner (or a member holding
+/// `MANAGE_SERVER`) may.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UpdateServerRequest {
+    pub name: String,
+}
+
 /// The body for changing a server's verification level. The owner (or a
 /// member holding `MANAGE_SERVER`) picks the level new members must meet
 /// before posting. `duration_secs` is required for
@@ -1475,7 +1485,7 @@ pub enum ServerEvent {
         server: Server,
         channels: Vec<Channel>,
     },
-    /// A server's settings changed (for example its verification level). Sent
+    /// A server's settings changed (its name or verification level). Sent
     /// to every member of the server so their view stays in sync.
     ServerUpdated {
         server_id: Uuid,

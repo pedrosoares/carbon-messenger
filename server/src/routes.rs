@@ -18,8 +18,8 @@ use carbonis_protocol::{
     RegisterRequest, ReplyReference, Role, ScheduledEvent, SendMessageRequest, Server,
     ServerDetail, SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest,
     StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, TimeoutMemberRequest,
-    UpdateEventRequest, UpdateRoleRequest, User, VoiceChannelMembers, VoiceMember,
-    VoiceTokenResponse,
+    UpdateEventRequest, UpdateRoleRequest, UpdateServerRequest, User, VoiceChannelMembers,
+    VoiceMember, VoiceTokenResponse, MAX_SERVER_NAME,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -43,7 +43,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me", get(me))
         .route("/api/search", get(search_messages))
         .route("/api/servers", post(create_server).get(list_servers))
-        .route("/api/servers/{id}", get(server_detail))
+        .route("/api/servers/{id}", get(server_detail).patch(update_server))
         .route("/api/servers/{id}/channels", post(create_channel))
         .route(
             "/api/servers/{id}/channels/{channel_id}/messages",
@@ -448,7 +448,7 @@ fn default_username(email: &str) -> String {
 
 pub(crate) fn clean_name(name: &str) -> Option<String> {
     let name = name.trim();
-    if name.is_empty() || name.len() > 64 {
+    if name.is_empty() || name.len() > MAX_SERVER_NAME {
         return None;
     }
     Some(name.to_string())
@@ -623,6 +623,30 @@ async fn create_server(
         )
         .await;
     Ok((StatusCode::CREATED, Json(server)))
+}
+
+/// `PATCH /api/servers/{id}`: rename the server. Needs Manage Server, and
+/// every member sees the new name at once.
+async fn update_server(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(server_id): Path<String>,
+    Json(body): Json<UpdateServerRequest>,
+) -> Result<Json<Server>> {
+    let server_id = parse_uuid(&server_id)?;
+    permissions::check(&state, user.id, Action::ManageServer, server_id, None).await?;
+    let name = clean_name(&body.name).ok_or_else(|| {
+        AppError::BadRequest(format!(
+            "the server name must not be empty or longer than {MAX_SERVER_NAME} bytes"
+        ))
+    })?;
+    sqlx::query("UPDATE servers SET name = ? WHERE id = ?")
+        .bind(&name)
+        .bind(server_id.to_string())
+        .execute(&state.db)
+        .await?;
+    let server = crate::verification::announce_server(&state, server_id).await?;
+    Ok(Json(server))
 }
 
 async fn list_servers(State(state): State<AppState>, user: AuthUser) -> Result<Json<Vec<Server>>> {

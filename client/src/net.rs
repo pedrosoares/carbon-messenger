@@ -17,9 +17,9 @@ use carbonis_protocol::{
     ScheduledEvent, SearchHit, SendMessageRequest, Server, ServerDetail, ServerEvent,
     SetChannelOverridesRequest, SetInterestRequest, SetMemberRolesRequest, SlashCommand,
     StageSpeakerRequest, StageStartRequest, StageState, StartDmRequest, Thread, ThreadsResponse,
-    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, UpdateVerificationRequest,
-    UpdateWelcomeRequest, User, VerificationLevel, VoiceChannelMembers, VoiceTokenResponse,
-    WelcomeScreen,
+    TimeoutMemberRequest, UpdateEventRequest, UpdateRoleRequest, UpdateServerRequest,
+    UpdateVerificationRequest, UpdateWelcomeRequest, User, VerificationLevel, VoiceChannelMembers,
+    VoiceTokenResponse, WelcomeScreen,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
@@ -310,6 +310,11 @@ pub enum Command {
     /// Do not show the welcome screen to the caller again.
     DismissWelcome {
         server_id: Uuid,
+    },
+    /// Rename the server.
+    RenameServer {
+        server_id: Uuid,
+        name: String,
     },
     /// Change the server's verification level: the level new members must
     /// meet before they may post.
@@ -1945,8 +1950,23 @@ async fn handle_command(
         }
 
         // -------------------------------------------------------------------
-        // server settings: verification level
+        // server settings: name and verification level
         // -------------------------------------------------------------------
+        Command::RenameServer { server_id, name } => {
+            let Some(token) = state.token.clone() else {
+                return;
+            };
+            let body = UpdateServerRequest { name };
+            let path = format!("/api/servers/{server_id}");
+            // The new name arrives as ServerUpdated, like the verification
+            // level below.
+            if let Err(e) =
+                patch_json::<_, Server>(&state.http, &state.base_url, &path, &body, Some(&token))
+                    .await
+            {
+                send(Event::Error(e));
+            }
+        }
         Command::UpdateVerification {
             server_id,
             level,

@@ -242,6 +242,7 @@ impl App {
             });
         });
         if let Some(place) = &self.voice_place {
+            let place = format!("{} / {}", place.channel, place.server);
             ui.add(egui::Label::new(RichText::new(place).small().weak()).truncate());
         }
         if !connected {

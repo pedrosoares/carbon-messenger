@@ -3699,6 +3699,68 @@ async fn non_member_cannot_react() {
 }
 
 // ---------------------------------------------------------------------------
+// renaming a server
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn renaming_a_server_needs_manage_server_and_reaches_members_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("test.db");
+    let server = TestServer::start(db_path.to_str().unwrap()).await;
+    let (alice, bob, srv, _) = hidden_channel_setup(&server).await;
+    let mut ws = connect(&server, &bob.token).await;
+
+    let rename = |token: String, name: String| {
+        let url = server.url(&format!("/api/servers/{}", srv.id));
+        async move {
+            reqwest::Client::new()
+                .patch(url)
+                .bearer_auth(token)
+                .json(&serde_json::json!({ "name": name }))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // A plain member is refused, and so are unusable names.
+    let refused = rename(bob.token.clone(), "Bob's".into()).await;
+    assert_eq!(refused.status(), 403);
+    for bad in ["   ".to_owned(), "x".repeat(65)] {
+        let refused = rename(alice.token.clone(), bad).await;
+        assert_eq!(refused.status(), 400);
+    }
+    assert!(drain(&mut ws).await.is_empty());
+
+    // The owner renames it: the name is trimmed, and nothing else changes.
+    let renamed = rename(alice.token.clone(), "  New name ".into()).await;
+    assert_eq!(renamed.status(), 200);
+    let renamed: Server = renamed.json().await.unwrap();
+    assert_eq!(renamed.name, "New name");
+    assert_eq!(renamed.owner_id, srv.owner_id);
+
+    // Bob hears about it live, and it is stored.
+    let events = drain(&mut ws).await;
+    assert!(
+        matches!(&events[..], [ServerEvent::ServerUpdated { server_id, server }]
+            if *server_id == srv.id && server.name == "New name"),
+        "got {events:?}"
+    );
+    let detail: ServerDetail = reqwest::Client::new()
+        .get(server.url(&format!("/api/servers/{}", srv.id)))
+        .bearer_auth(&bob.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail.server.name, "New name");
+
+    server.stop().await;
+}
+
+// ---------------------------------------------------------------------------
 // NFR-2: live events respect View Channel (ticket #39)
 // ---------------------------------------------------------------------------
 

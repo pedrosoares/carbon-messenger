@@ -145,10 +145,14 @@ async fn update_verification(
     .execute(&state.db)
     .await?;
 
-    let server = load_server(&state, server_id).await?;
+    Ok(Json(announce_server(&state, server_id).await?))
+}
 
-    // Tell every member so their view of the server stays in sync.
-    let members = permissions::member_ids(&state, server_id).await;
+/// Tell every member about the server's changed settings, so their view of it
+/// stays in sync. Returns the server as it is now.
+pub(crate) async fn announce_server(state: &AppState, server_id: Uuid) -> Result<Server> {
+    let server = load_server(state, server_id).await?;
+    let members = permissions::member_ids(state, server_id).await;
     state
         .hub
         .send_to_server(
@@ -160,8 +164,7 @@ async fn update_verification(
             },
         )
         .await;
-
-    Ok(Json(server))
+    Ok(server)
 }
 
 /// Load one server row and build a [`Server`].

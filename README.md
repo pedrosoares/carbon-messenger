@@ -550,6 +550,12 @@ New moderation features add their entries with `audit::record` in
 `server/src/audit.rs`, inside the transaction of the action.
 `server/tests/audit.rs` covers the log.
 
+## Renaming a server
+
+The owner, or a member with **Manage Server**, renames a server under
+**Server Settings → General**. Every member sees the new name at once. Over the
+API it is `PATCH /api/servers/{id}` with `{"name": "..."}` (up to 64 bytes).
+
 ## Welcome screen
 
 A manager of a server (the owner, or a role with **Manage Server**) writes a

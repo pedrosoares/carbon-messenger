@@ -14,7 +14,7 @@ use carbonis_protocol::{
     Role, RunningActivity, ScheduledEvent, SearchHit, SearchPlace, Server, ServerDetail,
     ServerEvent, SlashCommand, StageState, Thread, UpdateEventRequest, UpdateWelcomeRequest, User,
     VerificationLevel, VoiceMember, WelcomeScreen, WelcomeSuggestion, CHANNEL_PERMISSION_BITS,
-    INVITE_LINK_PREFIX, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
+    INVITE_LINK_PREFIX, MAX_SERVER_NAME, MAX_WELCOME_CHANNELS, MAX_WELCOME_LINE, PERMISSION_BITS,
 };
 use carbonis_ui::theme::Colors;
 use carbonis_ui::{
@@ -364,6 +364,13 @@ impl OnboardingQuestionEditor {
 /// The answer to "which slash commands can I run here?".
 type CommandList = Result<Vec<SlashCommand>, String>;
 
+/// Where the current call is, for the voice bar.
+struct VoicePlace {
+    server_id: Uuid,
+    channel: String,
+    server: String,
+}
+
 pub struct App {
     // networking
     net: NetHandle,
@@ -542,6 +549,8 @@ pub struct App {
     channel_overrides_editor: Option<ChannelOverridesEditor>,
 
     // server settings
+    /// The server name as typed in the settings screen.
+    settings_name: String,
     /// The verification level picked in the settings screen.
     settings_level: VerificationLevel,
     /// The verification duration picked in the settings screen, in seconds,
@@ -646,7 +655,7 @@ pub struct App {
     /// When that was last asked, and for which server and call.
     voice_members_asked: Option<((Uuid, Option<Uuid>), std::time::Instant)>,
     /// "channel / server" of the call, kept because another server may be open.
-    voice_place: Option<String>,
+    voice_place: Option<VoicePlace>,
     /// The "Stream a game" dialog, while it is open (ticket #29).
     stream_dialog: Option<StreamDialog>,
     /// The picture of the stream being watched, with the frame number it shows.
@@ -790,6 +799,7 @@ impl App {
             view: MainView::Chat,
             role_editor: None,
             channel_overrides_editor: None,
+            settings_name: String::new(),
             settings_level: VerificationLevel::None,
             settings_duration: String::new(),
             welcome: None,
@@ -1448,14 +1458,23 @@ impl App {
                 }
                 let _ = channels; // the join command already loaded the detail
             }
-            // A server's settings changed (for example its verification
-            // level): keep the cached copy in step so the UI reflects it.
+            // A server's settings changed (its name or verification level):
+            // keep the cached copy in step so the UI reflects it.
             ServerEvent::ServerUpdated { server_id, server } => {
                 if let Some(existing) = self.servers.iter_mut().find(|s| s.id == server_id) {
                     *existing = server.clone();
                 }
-                if self.current_server.as_ref().map(|s| s.id) == Some(server_id) {
-                    self.current_server = Some(server);
+                if let Some(place) = self.voice_place.as_mut() {
+                    if place.server_id == server_id {
+                        place.server = server.name.clone();
+                    }
+                }
+                if let Some(current) = self.current_server.as_mut().filter(|s| s.id == server_id) {
+                    // Follow a rename, but keep a name being typed.
+                    if self.settings_name == current.name {
+                        self.settings_name = server.name.clone();
+                    }
+                    *current = server;
                 }
             }
             // Someone changed or removed their profile picture: show it on
@@ -2339,7 +2358,11 @@ impl App {
     /// token (NFR-2), so a member without Connect is refused here.
     fn join_voice(&mut self, channel: &Channel) {
         if let Some(server) = &self.current_server {
-            self.voice_place = Some(format!("{} / {}", channel.name, server.name));
+            self.voice_place = Some(VoicePlace {
+                server_id: server.id,
+                channel: channel.name.clone(),
+                server: server.name.clone(),
+            });
             self.net.send(Command::VoiceToken {
                 server_id: server.id,
                 channel_id: channel.id,
@@ -3250,7 +3273,7 @@ impl App {
     }
 
     /// Open the server-settings screen, seeded with the server's current
-    /// verification level.
+    /// name and verification level.
     fn open_settings(&mut self) {
         self.open_conversation = None;
         self.view = MainView::Settings;
@@ -3259,6 +3282,7 @@ impl App {
             self.net.send(Command::LoadWelcome {
                 server_id: server.id,
             });
+            self.settings_name = server.name.clone();
             self.settings_level = server.verification_level;
             self.settings_duration = if server.verification_duration_secs > 0 {
                 server.verification_duration_secs.to_string()
@@ -5991,7 +6015,7 @@ impl App {
 
     // -- server settings --------------------------------------------------
 
-    /// The server-settings screen: the verification level (owner or
+    /// The server-settings screen: the name and verification level (owner or
     /// MANAGE_SERVER) and the audit log (View Audit Log). Each section is
     /// gated so the 403 the server returns stays out of the interface.
     fn ui_server_settings(&mut self, ui: &mut Ui) {
@@ -6014,6 +6038,10 @@ impl App {
 
         scroll_area(ui.ctx()).show(ui, |ui| {
             if can_manage {
+                self.ui_server_name_settings(ui, &server);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(6.0);
                 // Only the owner sets the server icon (ticket #69).
                 if self.is_server_owner() {
                     self.ui_server_icon_settings(ui, &server);
@@ -6036,6 +6064,35 @@ impl App {
                 self.ui_audit_log(ui);
             }
         });
+    }
+
+    /// The server's name, shown to every member.
+    fn ui_server_name_settings(&mut self, ui: &mut Ui, server: &Server) {
+        ui.label(RichText::new("Server name").heading().size(16.0));
+        ui.add_space(8.0);
+        let name = self.settings_name.trim().to_owned();
+        let problem = if name.is_empty() {
+            Some("Enter a name")
+        } else if name.len() > MAX_SERVER_NAME {
+            Some("This name is too long")
+        } else if name == server.name {
+            Some("Nothing has changed")
+        } else {
+            None
+        };
+        let field = ui.add(TextField::new(&mut self.settings_name, "").hint("My Game"));
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.add_space(8.0);
+        let save = ui
+            .add_enabled(problem.is_none(), Button::filled("Rename"))
+            .on_hover_text("Rename the server for every member")
+            .on_disabled_hover_text(problem.unwrap_or_default());
+        if problem.is_none() && (save.clicked() || entered) {
+            self.net.send(Command::RenameServer {
+                server_id: server.id,
+                name,
+            });
+        }
     }
 
     /// The server icon (ticket #69): the owner sets or removes it. It shows in
